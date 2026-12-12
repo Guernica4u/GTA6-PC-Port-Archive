@@ -226,232 +226,178 @@ fn seat_from(facts: SeatFacts) -> Seat {
     Seat::Driver
 }
 
-/// The title is in play: no front end, pause or map, and a local player.
-///
-/// The larp original also asks its map layer whether the map is open; this
-/// tree has no map-state reader, and the pause globals cover the menus.
-fn in_play(base: usize) -> bool {
-    // SAFETY: `.data` globals of the 1.0.2.1 image, checked against its hash
-    // before `BASE` was set.
-    unsafe {
-        *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
-            && *((base + USER_PAUSE) as *const u8) == 0
-            && *((base + MENU_PAUSE) as *const u8) == 0
-            && *((base + SYS_PAUSE) as *const u8) == 0
-            && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
-    }
-}
+#[cfg(windows)]
+mod seat_read {
+    use super::*;
+    use crate::modules::gameinput::mousehook::{read_u8, read_u16, read_u32, read_u64};
 
-/// # Safety
-/// `map` and `pools` may be any values; every pointer is checked.
-unsafe fn ecs_slot_ptr(
-    ent_idx: usize,
-    stride: usize,
-    map: u64,
-    pools: u64,
-    comp_id: usize,
-) -> Option<u64> {
-    if ent_idx == INVALID_HANDLE_IDX as usize
-        || !(1..=512).contains(&stride)
-        || comp_id >= stride
-        || !ptr_ok_u16(map)
-        || !ptr_ok(pools)
-    {
-        return None;
-    }
-    // SAFETY: pointer-shaped tables, the component below the stride.
-    unsafe {
-        let slot = (map as *const u16)
-            .add(ent_idx * stride + comp_id)
-            .read_unaligned();
-        if slot == 0xffff {
+    pub(super) fn seat_facts(base: usize) -> Option<SeatFacts> {
+        for offset in [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE] {
+            if read_u8(base + offset)? != 0 {
+                return Some(SeatFacts::default());
+            }
+        }
+        let player = read_u64(base + LOCAL_PLAYER)?;
+        if player == 0 {
+            return Some(SeatFacts::default());
+        }
+        if !ptr_ok(player) || read_u8(player as usize + 0x30)? != ENTITY_TYPE_PED {
             return None;
         }
-        let pool_base = ((pools + (comp_id * 16) as u64) as *const u64).read_unaligned();
-        let elem_size = ((pools + (comp_id * 16 + 8) as u64) as *const u64).read_unaligned();
+        let handle = read_u32(player as usize + 0x9c)?;
+        let Some(veh) = vehicle_ped_is_in(base, handle)? else {
+            return Some(SeatFacts { ped: true, ..SeatFacts::default() });
+        };
+        let driver = is_driver_of(base, veh, player)?;
+        Some(SeatFacts {
+            ped: true,
+            in_vehicle: true,
+            driver,
+            aircraft: driver && is_aircraft(veh)?,
+        })
+    }
+
+    /// The outer option is the read result. An empty slot is a successful
+    /// read and lets the caller check the alternate component.
+    fn ecs_slot_ptr(ent_idx: usize, stride: usize, map: u64, pools: u64, comp_id: usize) -> Option<Option<u64>> {
+        if ent_idx == INVALID_HANDLE_IDX as usize
+            || !(1..=512).contains(&stride)
+            || comp_id >= stride
+            || !ptr_ok_u16(map)
+            || !ptr_ok(pools)
+        {
+            return None;
+        }
+        let slot = read_u16(map as usize + (ent_idx * stride + comp_id) * 2)?;
+        if slot == 0xffff {
+            return Some(None);
+        }
+        let pool = pools as usize + comp_id * 16;
+        let pool_base = read_u64(pool)?;
+        let elem_size = read_u64(pool + 8)?;
         if !ptr_ok(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
             return None;
         }
         let comp = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
-        ptr_ok(comp).then_some(comp)
+        ptr_ok(comp).then_some(Some(comp))
     }
-}
 
-/// # Safety
-/// `base` is the mapped 1.0.2.1 image.
-unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
-    // The handle's type bits of a ped entity.
-    if (ped_handle & 0x003e_0000) != 0x0006_0000 {
-        return None;
-    }
-    // SAFETY: `.data` globals of the image.
-    unsafe {
-        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
-        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
-        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
-        ecs_slot_ptr(
-            (ped_handle & INVALID_HANDLE_IDX) as usize,
-            stride,
-            map,
-            pools,
-            comp_id,
-        )
-    }
-}
-
-/// # Safety
-/// `base` is the mapped 1.0.2.1 image.
-unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
-    let idx = ped_ref & INVALID_HANDLE_IDX;
-    if idx == INVALID_HANDLE_IDX {
-        return None;
-    }
-    // SAFETY: the ped pool (a `.data` global), its fields pointer-checked.
-    unsafe {
-        let mut pool = ((base + PED_POOL) as *const u64).read_unaligned();
-        if !ptr_ok(pool) {
-            pool = ((base + ENTITY_POOL_PED) as *const u64).read_unaligned();
-        }
-        if !ptr_ok(pool) {
+    fn vehicle_ped_is_in(base: usize, handle: u32) -> Option<Option<u64>> {
+        if (handle & 0x003e_0000) != 0x0006_0000 {
             return None;
         }
-        let storage = (pool as *const u64).read_unaligned();
-        let elem_size = u64::from(((pool + 0x08) as *const u32).read_unaligned());
-        let flags_ptr = ((pool + 0x28) as *const u64).read_unaligned();
-        let occ_mask = ((pool + 0x30) as *const u32).read_unaligned();
-        if !ptr_ok(storage)
-            || !ptr_ok(flags_ptr)
-            || occ_mask == 0
-            || !(1..=0x4_0000).contains(&elem_size)
+        let idx = (handle & INVALID_HANDLE_IDX) as usize;
+        let stride = read_u32(base + PED_COMP_STRIDE)? as usize;
+        let map = read_u64(base + PED_COMP_MAP)?;
+        let pools = read_u64(base + PED_COMP_POOLS)?;
+        if let Some(comp) = ecs_slot_ptr(idx, stride, map, pools, PED_COMP_VEHICLE)?
+            && read_u32(comp as usize + 0x10)? & PED_IN_VEHICLE_BIT != 0
         {
+            return checked_vehicle(read_u64(comp as usize + 0x898)?).map(Some);
+        }
+        if let Some(comp) = ecs_slot_ptr(idx, stride, map, pools, PED_COMP_VEH_ALT)?
+            && read_u8(comp as usize + 0xdb2)? & 1 != 0
+        {
+            return checked_vehicle(read_u64(comp as usize + 0xda0)?).map(Some);
+        }
+        Some(None)
+    }
+
+    fn checked_vehicle(veh: u64) -> Option<u64> {
+        (ptr_ok(veh) && read_u8(veh as usize + 0x30)? == ENTITY_TYPE_VEHICLE).then_some(veh)
+    }
+
+    fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
+        let idx = ped_ref & INVALID_HANDLE_IDX;
+        let mut pool = read_u64(base + PED_POOL)?;
+        if !ptr_ok(pool) {
+            pool = read_u64(base + ENTITY_POOL_PED)?;
+        }
+        if !ptr_ok(pool) {
             return None;
         }
-        let flag = ((flags_ptr + u64::from(idx) * 4) as *const u32).read_unaligned();
+        let pool = pool as usize;
+        let storage = read_u64(pool)?;
+        let elem_size = u64::from(read_u32(pool + 0x08)?);
+        let flags_ptr = read_u64(pool + 0x28)?;
+        let occ_mask = read_u32(pool + 0x30)?;
+        if !ptr_ok(storage) || !ptr_ok(flags_ptr) || occ_mask == 0 || !(1..=0x4_0000).contains(&elem_size) {
+            return None;
+        }
+        let flag = read_u32(flags_ptr as usize + idx as usize * 4)?;
         if (flag & occ_mask) != occ_mask || (flag & 0x07fe_0000) != (ped_ref & 0xfffe_0000) {
             return None;
         }
         let ped = storage.checked_add(u64::from(idx).checked_mul(elem_size)?)?;
-        (ptr_ok(ped) && ((ped + 0x30) as *const u8).read() == ENTITY_TYPE_PED).then_some(ped)
+        (ptr_ok(ped) && read_u8(ped as usize + 0x30)? == ENTITY_TYPE_PED).then_some(ped)
     }
-}
 
-/// # Safety
-/// `base` is the mapped 1.0.2.1 image; `player` a checked pointer.
-unsafe fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option<u64> {
-    // SAFETY: the player checked a ped, then its vehicle components.
-    unsafe {
-        if ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+    fn is_driver_of(base: usize, veh: u64, player: u64) -> Option<bool> {
+        let handle = read_u32(veh as usize + 0x9c)?;
+        if (handle & 0x003e_0000) != 0x0004_0000 {
             return None;
         }
-        if let Some(comp) = ped_comp(base, ped_handle, PED_COMP_VEHICLE) {
-            let flags = ((comp + 0x10) as *const u32).read_unaligned();
-            let veh = ((comp + 0x898) as *const u64).read_unaligned();
-            if flags & PED_IN_VEHICLE_BIT != 0
-                && ptr_ok(veh)
-                && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE
-            {
-                return Some(veh);
-            }
-        }
-        if let Some(comp) = ped_comp(base, ped_handle, PED_COMP_VEH_ALT)
-            && ((comp + 0xdb2) as *const u8).read() & 1 != 0
-        {
-            let veh = ((comp + 0xda0) as *const u64).read_unaligned();
-            if ptr_ok(veh) && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE {
-                return Some(veh);
-            }
-        }
-        None
-    }
-}
-
-/// # Safety
-/// `base` is the mapped 1.0.2.1 image.
-unsafe fn veh_seat_comp(base: usize, veh_handle: u32) -> Option<u64> {
-    // The handle's type bits of a vehicle entity.
-    if (veh_handle & 0x003e_0000) != 0x0004_0000 {
-        return None;
-    }
-    let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
-    let type_idx = ((veh_handle >> 17) & 0x1f) as usize;
-    // SAFETY: the registry, in the image's `.data` (32 entries).
-    unsafe {
-        let reg = base + GLOBAL_COMP_REGISTRY + type_idx * GLOBAL_COMP_REG_STRIDE;
-        let stride = ((reg + 0x14) as *const u32).read_unaligned() as usize;
-        let comp_slot = ((reg + VEH_SEAT_COMP_SLOT_OFF) as *const u8).read() as usize;
-        if comp_slot == 0xff {
-            return None;
-        }
-        let map = ((reg + 0x20) as *const u64).read_unaligned();
-        let pools = ((reg + 0x30) as *const u64).read_unaligned();
-        ecs_slot_ptr(ent_idx, stride, map, pools, comp_slot)
-    }
-}
-
-/// # Safety
-/// `base` is the mapped 1.0.2.1 image; `veh` a checked vehicle.
-unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
-    // SAFETY: the vehicle's seat manager (`seat_comp + 0x40`) and its driver's
-    // ped, each pointer-checked.
-    unsafe {
-        let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
-        let Some(seat_comp) = veh_seat_comp(base, veh_handle) else {
-            return false;
-        };
-        let seat_mgr = seat_comp + 0x40;
-        let driver_seat = (seat_mgr as *const u8).read() as usize;
+        let idx = (handle & INVALID_HANDLE_IDX) as usize;
+        let ty = ((handle >> 17) & 0x1f) as usize;
+        let reg = base + GLOBAL_COMP_REGISTRY + ty * GLOBAL_COMP_REG_STRIDE;
+        let stride = read_u32(reg + 0x14)? as usize;
+        let comp_slot = read_u8(reg + VEH_SEAT_COMP_SLOT_OFF)? as usize;
+        let map = read_u64(reg + 0x20)?;
+        let pools = read_u64(reg + 0x30)?;
+        let seat_comp = ecs_slot_ptr(idx, stride, map, pools, comp_slot)??;
+        let seat_mgr = seat_comp as usize + 0x40;
+        let driver_seat = read_u8(seat_mgr)? as usize;
         if driver_seat > 0x0f {
-            return false;
+            return None;
         }
-        let ped_ref = ((seat_mgr + 0x44 + (driver_seat * 4) as u64) as *const u32).read_unaligned();
-        ped_from_pool_ref(base, ped_ref) == Some(player)
+        let ped_ref = read_u32(seat_mgr + 0x44 + driver_seat * 4)?;
+        if ped_ref & INVALID_HANDLE_IDX == INVALID_HANDLE_IDX {
+            return Some(false);
+        }
+        Some(ped_from_pool_ref(base, ped_ref)? == player)
     }
-}
 
-/// # Safety
-/// `veh` may be any value; its pointers are checked.
-unsafe fn is_aircraft(veh: u64) -> bool {
-    let veh = veh & !0x0f;
-    if !ptr_ok(veh) {
-        return false;
-    }
-    // SAFETY: the vehicle's model info, pointer-checked.
-    unsafe {
-        let model_info = ((veh + 0x20) as *const u64).read_unaligned();
+    fn is_aircraft(veh: u64) -> Option<bool> {
+        let model_info = read_u64((veh & !0x0f) as usize + 0x20)?;
         if !ptr_ok(model_info)
-            || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
+            || read_u8(model_info as usize + 0x99)? & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
         {
-            return false;
+            return None;
         }
-        let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-        veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+        let veh_type = read_u32(model_info as usize + VEH_MODEL_TYPE_OFF as usize)?;
+        Some(veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0)
     }
-}
 
-/// The raw seat fields of the local player, read from the title.
-///
-/// # Safety
-/// `base` is the mapped, build-checked 1.0.2.1 image; every pointer read
-/// through is range- and alignment-checked first.
-unsafe fn seat_facts(base: usize) -> SeatFacts {
-    // SAFETY: the local player global, then its entity state.
-    unsafe {
-        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
-            return SeatFacts::default();
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        // The last aligned address in the supported x64 user range cannot
+        // supply an eight-byte field.
+        const UNREADABLE: u64 = 0x7fff_ffff_fffc;
+
+        #[test]
+        fn empty_component_is_distinct_from_an_unreadable_pool() {
+            let map = [0xffff_u16, 0];
+            let map = map.as_ptr() as u64;
+            assert_eq!(ecs_slot_ptr(0, 1, map, UNREADABLE, 0), Some(None));
+            assert_eq!(ecs_slot_ptr(1, 1, map, UNREADABLE, 0), None);
         }
-        let handle = ((player + 0x9c) as *const u32).read_unaligned();
-        let Some(veh) = vehicle_ped_is_in(base, player, handle) else {
-            return SeatFacts {
-                ped: true,
-                ..SeatFacts::default()
+
+        #[test]
+        fn failed_model_reads_do_not_classify_as_a_road_vehicle() {
+            let classify = |model: u64| {
+                let veh = [0, 0, u128::from(model), 0];
+                is_aircraft(veh.as_ptr() as u64)
             };
-        };
-        SeatFacts {
-            ped: true,
-            in_vehicle: true,
-            driver: is_driver_of(base, veh, player),
-            aircraft: is_aircraft(veh),
+            assert_eq!(classify(0), None);
+            assert_eq!(classify(UNREADABLE), None);
+
+            let mut model = [0_u32; 128];
+            model[0x99 / 4] = u32::from(MODEL_TYPE_VEHICLE) << 8;
+            assert_eq!(classify(model.as_ptr() as u64), Some(false));
+            model[VEH_MODEL_TYPE_OFF as usize / 4] = 5;
+            assert_eq!(classify(model.as_ptr() as u64), Some(true));
         }
     }
 }
@@ -459,13 +405,21 @@ unsafe fn seat_facts(base: usize) -> SeatFacts {
 /// Where the local player sits: [`Seat::None`] on foot, out of play, or when
 /// neither feature is on (nothing of the title is read then).
 pub fn seat() -> Seat {
+    #[cfg(not(windows))]
+    return Seat::None;
+
+    #[cfg(windows)]
+    current_seat()
+}
+
+#[cfg(windows)]
+fn current_seat() -> Seat {
     static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || !in_play(base) {
+    let seat = if base == 0 {
         Seat::None
     } else {
-        // SAFETY: `BASE` is set only for build 1.0.2.1, in play.
-        seat_from(unsafe { seat_facts(base) })
+        seat_read::seat_facts(base).map_or(Seat::None, seat_from)
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {

@@ -352,19 +352,19 @@ fn read<const N: usize>(at: usize) -> Option<[u8; N]> {
     (ok != 0 && done == N).then_some(out)
 }
 
-fn read_u8(at: usize) -> Option<u8> {
+pub(crate) fn read_u8(at: usize) -> Option<u8> {
     read::<1>(at).map(|b| b[0])
 }
 
-fn read_u16(at: usize) -> Option<u16> {
+pub(crate) fn read_u16(at: usize) -> Option<u16> {
     read::<2>(at).map(u16::from_le_bytes)
 }
 
-fn read_u32(at: usize) -> Option<u32> {
+pub(crate) fn read_u32(at: usize) -> Option<u32> {
     read::<4>(at).map(u32::from_le_bytes)
 }
 
-fn read_u64(at: usize) -> Option<u64> {
+pub(crate) fn read_u64(at: usize) -> Option<u64> {
     read::<8>(at).map(u64::from_le_bytes)
 }
 
