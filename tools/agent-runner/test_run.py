@@ -17,7 +17,7 @@ class RunnerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.binary = self.root / "runtime" / "layer.exe"
         self.binary.parent.mkdir()
         self.title = self.root / "input with spaces.exe"
