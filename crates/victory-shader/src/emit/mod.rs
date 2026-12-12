@@ -724,28 +724,105 @@ pub struct UserData {
 /// ([`structure`]), reach a lane test of a constant mask the lowering cannot
 /// make is translated once more with them leaving at the kill, as before
 /// (`structure::without_live_quads`): 13 of the title's programs.
+///
+/// The stages before structurisation (container, decoded program, IR) do not
+/// depend on a fallback switch, and structurisation, the resources traced
+/// through it and the I/O depend only on the live-quads setting: both are
+/// computed once and a fallback reruns only what it changes.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_retried(container) {
+    let prepared = prepare(container)?;
+    let mut analysis = None;
+    match translate_prepared(&prepared, true, &mut analysis) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
-            structure::without_live_quads(|| translate_retried(container))
+            structure::without_live_quads(|| translate_prepared(&prepared, false, &mut analysis))
         }
         other => other,
     }
 }
 
-fn translate_retried(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+/// The stages that do not depend on a fallback switch: the container, its
+/// decoded program, and the IR built from it.
+struct Prepared<'a> {
+    c: Container<'a>,
+    native: NativeProgram,
+    p: ir::Program,
+}
+
+/// The stages that depend on the live-quads setting: structurisation, the
+/// resources traced through it, and the I/O.
+struct Analysis {
+    live_quads: bool,
+    st: structure::Structured,
+    res: resource::Resources,
+    io: io::Io,
+}
+
+fn translate_prepared(
+    prepared: &Prepared<'_>,
+    live_quads: bool,
+    analysis: &mut Option<Analysis>,
+) -> Result<HostShader, ShaderError> {
+    match attempt(prepared, live_quads, analysis) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
-            lower::with_first_half_pairs(|| translate_plain(container))
+            lower::with_first_half_pairs(|| attempt(prepared, live_quads, analysis))
         }
         Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
-            lower::with_mask_ops_on_numbers(|| translate_plain(container))
+            lower::with_mask_ops_on_numbers(|| attempt(prepared, live_quads, analysis))
         }
         other => other,
     }
 }
 
-fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+/// One lowering attempt over the prepared stages, with the analysis built
+/// under `live_quads` (reused when it is already cached for that setting).
+fn attempt(
+    prepared: &Prepared<'_>,
+    live_quads: bool,
+    analysis: &mut Option<Analysis>,
+) -> Result<HostShader, ShaderError> {
+    let analysis = analyse(prepared, live_quads, analysis)?;
+    emit(
+        &prepared.c,
+        &prepared.native,
+        &prepared.p,
+        &analysis.st,
+        &analysis.io,
+        &analysis.res,
+    )
+}
+
+fn analyse<'a>(
+    prepared: &Prepared<'_>,
+    live_quads: bool,
+    analysis: &'a mut Option<Analysis>,
+) -> Result<&'a Analysis, ShaderError> {
+    if analysis
+        .as_ref()
+        .is_some_and(|cached| cached.live_quads == live_quads)
+    {
+        return Ok(analysis.as_ref().expect("checked above"));
+    }
+    // Structurisation first: tracing per-lane descriptors needs it (its
+    // failure is reported after the earlier stages').
+    let st = structure::structure(&prepared.p);
+    let res = resource::track(
+        &prepared.p,
+        &prepared.native.layout,
+        prepared.native.stage,
+        st.as_ref().ok(),
+    )?;
+    let io = io::raise(&prepared.p, &prepared.native)?;
+    let st = st?;
+    *analysis = Some(Analysis {
+        live_quads,
+        st,
+        res,
+        io,
+    });
+    Ok(analysis.as_ref().expect("just set"))
+}
+
+fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -771,13 +848,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // by 1.0, before the program is lowered.
     postfx::apply(&mut native, container, !dark_edges_on());
     let p = crate::spill::build(&native)?;
-    // Structurisation first: tracing per-lane descriptors needs it (its
-    // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
-    let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    Ok(Prepared { c, native, p })
 }
 
 /// [`emit`] with the same second tries as [`translate`] (first halves of
