@@ -52,6 +52,11 @@
   <releases>
     <release version="@VERSION@" date="2026-12-12">
       <description>
+        <p>Improve diagnostic crash reports to highlight startup hang-watch and title watchdog aborts, prefer underlying exception or watchdog lines over generic Wine exit wrappers in issue titles, and keep full title crash addresses visible.</p>
+      </description>
+    </release>
+    <release version="0.3.1" date="2026-12-12">
+      <description>
         <p>Auto-detect 8 GB AMD GPUs with a pre-tuned Series S compact VRAM profile (Title VRAM cap 1024 MiB, Texture VRAM soft/hard limits 80%/86% with line eviction, Mip Drop 1, RT and Frame Generation off without forcing a shader re-warm), expose the VRAM budget switches in Game Settings, and proactively flag existing 8 GB users after updating Xmemlauncher with a one-time side-by-side review prompt.</p>
       </description>
     </release>
