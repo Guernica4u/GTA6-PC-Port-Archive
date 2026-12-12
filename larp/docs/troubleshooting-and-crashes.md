@@ -287,6 +287,7 @@ If your issue isn't solved above, bundle your logs with the following steps. The
    ```powershell
    & "C:\path\to\Larp\bin\larp.exe" zip-logs
    ```
+   On Linux/Proton, run `./linux/run.sh --zip-logs` from the extracted Linux package root instead. Do not invoke `bin/larp.exe zip-logs` directly: the wrapper sets the Wine paths and writable Pressure Vessel mounts needed for collection.
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
 3. Open a new issue at **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)** and attach:
    - The `larp-logs-*.zip` file
