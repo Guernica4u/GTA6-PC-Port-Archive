@@ -466,6 +466,7 @@ impl Meter {
             let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
             // Copies in the card's memory (`crate::shadow::cards`).
             let card = crate::shadow::card_stats();
+            let [[upload_bytes, upload_us], [gpu_upload_bytes, gpu_upload_us]] = super::send::placement_fill();
             #[cfg(feature = "diagnostics")]
             let slow = crate::watch::slow_asks();
             // Over the same frames as the counts above.
@@ -600,6 +601,26 @@ impl Meter {
                     slow[0] as f64 / frames,
                     slow[1] as f64 / 1e3 / frames,
                     slow[2] as f64 / 1e3
+                );
+                let [carded_window_bytes, mapped_window_bytes] = crate::shadow::window_placement_bytes();
+                tracing::info!(
+                    target: victory_core::logging::STATS_TARGET,
+                    frames,
+                    class = ?super::made_host().map(|host| host.memory_class),
+                    carded_window_bytes,
+                    mapped_window_bytes,
+                    upload_fill_bytes_per_frame = upload_bytes as f64 / frames,
+                    upload_fill_us_per_frame = upload_us as f64 / frames,
+                    gpu_upload_fill_bytes_per_frame = gpu_upload_bytes as f64 / frames,
+                    gpu_upload_fill_us_per_frame = gpu_upload_us as f64 / frames,
+                    card_sent_bytes_per_frame = card[0] as f64 / frames,
+                    card_fetched_bytes_per_frame = card[4] as f64 / frames,
+                    card_wait_us_per_frame = card[6] as f64 / frames,
+                    texture_mb_per_frame = texture_mb,
+                    texture_ms_per_frame = texture_ms,
+                    submit_ms_per_frame = cpu,
+                    gpu_wait_ms_per_frame = gpu,
+                    "UMA_STREAM"
                 );
                 if crate::shadow::cards() {
                     let per_frame = |i: usize| card[i] as f64 / frames;

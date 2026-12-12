@@ -75,6 +75,7 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     pub(crate) adapter: Option<IDXGIAdapter3>,
+    memory_class: uma::MemoryClass,
     /// Shader-visible heaps of one slot, bound where a list sets no view or
     /// no sampler heap ([`fallback_heaps`]).
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
@@ -1695,6 +1696,7 @@ fn create() -> windows::core::Result<Host> {
                  and only a newer D3D12 runtime (the Agility SDK) takes them"
             );
         }
+        let (memory_class, tile_based) = uma::MemoryClass::query(&device);
         let host = Host {
             device,
             queue,
@@ -1715,6 +1717,7 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            memory_class,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             timestamp_freq: OnceLock::new(),
@@ -1726,9 +1729,16 @@ fn create() -> windows::core::Result<Host> {
         // player sees whether the ReBAR fast path is there. Not on the
         // software adapter, which has no GPU upload heaps: "check the BIOS"
         // would be wrong there.
-        if !warp {
-            let _ = host.mapped_card_memory();
-        }
+        let upload_heap = !warp && host.mapped_card_memory();
+        let shared_system_bytes = host.adapter.as_ref().and_then(|adapter| adapter.GetDesc1().ok())
+            .map(|desc| desc.SharedSystemMemory as u64);
+        tracing::info!(
+            class = ?memory_class,
+            tile_based = ?tile_based,
+            shared_system_bytes = ?shared_system_bytes,
+            upload_heap,
+            "UMA_ADAPTER"
+        );
         Ok(host)
     }
 }
@@ -5419,6 +5429,7 @@ pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
+mod uma;
 pub(crate) mod upcheck;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rtstamps;

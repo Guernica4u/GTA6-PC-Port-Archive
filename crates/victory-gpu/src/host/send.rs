@@ -108,6 +108,7 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 
 /// Memory a submission's sends come from, mapped.
 pub(super) struct Memory {
+    gpu_upload: bool,
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
@@ -150,12 +151,14 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let gpu_upload = mapped.is_some();
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
+        gpu_upload,
         buffer,
         data: data as usize,
         size,
@@ -211,6 +214,13 @@ pub(super) struct Own {
 
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
+
+static FILL_STATS: [[std::sync::atomic::AtomicU64; 2]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+
+pub(super) fn placement_fill() -> [[u64; 2]; 2] {
+    FILL_STATS.each_ref().map(|heap| heap.each_ref().map(|n| n.swap(0, Ordering::Relaxed)))
+}
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -277,11 +287,19 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
+    let fill_started = victory_core::logging::stats_enabled().then(std::time::Instant::now);
     crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+    let bytes = moves.iter().map(|m| m.2 as u64).sum::<u64>();
+    let pairs = copies.iter().map(|c| u64::from(c.pairs.1)).sum::<u64>();
+    STATS[0].fetch_add(bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    STATS[2].fetch_add(pairs, Ordering::Relaxed);
     crate::shadow::copy_all(moves);
+    if let Some(started) = fill_started {
+        let [written, micros] = &FILL_STATS[usize::from(memory.gpu_upload)];
+        written.fetch_add(bytes + pairs * 8, Ordering::Relaxed);
+        micros.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })
 }

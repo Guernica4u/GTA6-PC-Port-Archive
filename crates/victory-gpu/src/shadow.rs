@@ -528,6 +528,10 @@ pub(crate) fn live_span_bytes() -> u64 {
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
+pub(crate) fn window_placement_bytes() -> [u64; 2] {
+    [WINDOW_CARD_BYTES.load(Ordering::Relaxed), WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)]
+}
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
 pub(crate) fn card_stats() -> [u64; 10] {
