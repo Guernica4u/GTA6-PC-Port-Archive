@@ -497,12 +497,14 @@ const PENDING_SHARDS: usize = 32;
 /// way round.
 static PENDING: [std::sync::Mutex<std::collections::BTreeMap<usize, u64>>; PENDING_SHARDS] =
     [const { std::sync::Mutex::new(std::collections::BTreeMap::new()) }; PENDING_SHARDS];
+static PENDING_NONEMPTY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[inline]
 fn pending_shard_index(page: usize) -> usize {
-    ((page >> 4) ^ (page >> 9)) & (PENDING_SHARDS - 1)
+    (page >> 8) & (PENDING_SHARDS - 1)
 }
 
+#[cfg(test)]
 #[inline]
 fn pending_shard(page: usize) -> &'static std::sync::Mutex<std::collections::BTreeMap<usize, u64>> {
     &PENDING[pending_shard_index(page)]
@@ -510,14 +512,17 @@ fn pending_shard(page: usize) -> &'static std::sync::Mutex<std::collections::BTr
 
 #[inline]
 fn pending_shard_mask_for_range(first: usize, last: usize) -> u32 {
-    let mut b = first >> 4;
-    let last_b = (last - 1) >> 4;
+    if first >= last {
+        return 0;
+    }
+    let mut b = first >> 8;
+    let last_b = (last - 1) >> 8;
     if last_b - b >= PENDING_SHARDS - 1 {
         return u32::MAX;
     }
     let mut mask = 0u32;
     while b <= last_b {
-        mask |= 1u32 << ((b ^ (b >> 5)) & (PENDING_SHARDS - 1));
+        mask |= 1u32 << (b & (PENDING_SHARDS - 1));
         b += 1;
     }
     mask
@@ -942,9 +947,11 @@ fn pending(pages: &[usize]) {
         return;
     }
     if let &[page] = pages {
-        let mut set = pending_shard(page).lock().unwrap_or_else(|e| e.into_inner());
+        let shard = pending_shard_index(page);
+        let mut set = PENDING[shard].lock().unwrap_or_else(|e| e.into_inner());
         set.insert(page, NOTICES.fetch_add(1, Ordering::Relaxed) + 1);
         WAITING.set(page, true);
+        PENDING_NONEMPTY.fetch_or(1u32 << shard, Ordering::Release);
         return;
     }
     let mut by_shard: Vec<(usize, usize)> = pages
@@ -965,6 +972,7 @@ fn pending(pages: &[usize]) {
             set.insert(page, base_notice + offset as u64 + 1);
             WAITING.set(page, true);
         }
+        PENDING_NONEMPTY.fetch_or(1u32 << shard, Ordering::Release);
         i = end;
     }
 }
@@ -982,10 +990,18 @@ fn waiting(first: usize, last: usize) -> Vec<(usize, u64)> {
         return Vec::new();
     }
     if last - first == 1 {
-        let set = pending_shard(first).lock().unwrap_or_else(|e| e.into_inner());
+        let shard = pending_shard_index(first);
+        if (PENDING_NONEMPTY.load(Ordering::Acquire) & (1u32 << shard)) == 0 {
+            return Vec::new();
+        }
+        let set = PENDING[shard].lock().unwrap_or_else(|e| e.into_inner());
         return set.get(&first).map(|&n| vec![(first, n)]).unwrap_or_default();
     }
-    let mut mask = pending_shard_mask_for_range(first, last);
+    let nonempty = PENDING_NONEMPTY.load(Ordering::Acquire);
+    let mut mask = pending_shard_mask_for_range(first, last) & nonempty;
+    if mask == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut contributing_shards = 0usize;
     while mask != 0 {
@@ -1009,7 +1025,11 @@ fn waiting(first: usize, last: usize) -> Vec<(usize, u64)> {
 
 /// Batched [`waiting`] acquiring touched [`PENDING`] shards once across non-empty page ranges.
 fn waiting_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, u64)> {
-    let mut need_lock: Vec<(usize, usize)> = Vec::new();
+    let nonempty = PENDING_NONEMPTY.load(Ordering::Acquire);
+    if nonempty == 0 {
+        return Vec::new();
+    }
+    let mut need_lock: Vec<(usize, usize, u32)> = Vec::new();
     let check_bits = bits_first();
     let mut mask = 0u32;
     for &(first, last) in ranges {
@@ -1019,24 +1039,29 @@ fn waiting_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, u64)> {
         if last - first <= BITS_MOST && check_bits && !WAITING.any_in(first, last) {
             continue;
         }
-        if mask != u32::MAX {
-            mask |= pending_shard_mask_for_range(first, last);
+        let r_mask = pending_shard_mask_for_range(first, last) & nonempty;
+        if r_mask == 0 {
+            continue;
         }
-        need_lock.push((first, last));
+        mask |= r_mask;
+        need_lock.push((first, last, r_mask));
     }
-    if need_lock.is_empty() {
+    if mask == 0 || need_lock.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut contributing_shards = 0usize;
     while mask != 0 {
         let shard = mask.trailing_zeros() as usize;
+        let shard_bit = 1u32 << shard;
         mask &= mask - 1;
         let before = out.len();
         let set = PENDING[shard].lock().unwrap_or_else(|e| e.into_inner());
         if !set.is_empty() {
-            for &(first, last) in &need_lock {
-                out.extend(set.range(first..last).map(|(&page, &n)| (page, n)));
+            for &(first, last, r_mask) in &need_lock {
+                if (r_mask & shard_bit) != 0 {
+                    out.extend(set.range(first..last).map(|(&page, &n)| (page, n)));
+                }
             }
         }
         drop(set);
@@ -1061,10 +1086,14 @@ fn settle(waiting: &[(usize, u64)], keep: impl Fn(usize) -> bool) {
         if keep(page) {
             return;
         }
-        let mut set = pending_shard(page).lock().unwrap_or_else(|e| e.into_inner());
+        let shard = pending_shard_index(page);
+        let mut set = PENDING[shard].lock().unwrap_or_else(|e| e.into_inner());
         if set.get(&page) == Some(&n) {
             set.remove(&page);
             WAITING.set(page, false);
+            if set.is_empty() {
+                PENDING_NONEMPTY.fetch_and(!(1u32 << shard), Ordering::Release);
+            }
         }
         return;
     }
@@ -1092,7 +1121,21 @@ fn settle(waiting: &[(usize, u64)], keep: impl Fn(usize) -> bool) {
                 WAITING.set(page, false);
             }
         }
+        if set.is_empty() {
+            PENDING_NONEMPTY.fetch_and(!(1u32 << shard), Ordering::Release);
+        }
         i = end;
+    }
+}
+
+#[cfg(test)]
+fn clear_pending_page_for_test(page: usize) {
+    let shard = pending_shard_index(page);
+    let mut set = PENDING[shard].lock().unwrap_or_else(|e| e.into_inner());
+    set.remove(&page);
+    WAITING.set(page, false);
+    if set.is_empty() {
+        PENDING_NONEMPTY.fetch_and(!(1u32 << shard), Ordering::Release);
     }
 }
 

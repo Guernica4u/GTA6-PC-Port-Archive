@@ -579,6 +579,23 @@ pub(crate) fn locked<T>(m: &Mutex<T>, cost: Cost) -> std::sync::MutexGuard<'_, T
     }
 }
 
+const COST_SHORT_NAMES: [&str; 14] = [
+    "texture",
+    "buffer",
+    "staging",
+    "mapped",
+    "lock",
+    "tex_queue",
+    "slot",
+    "placed",
+    "mapping",
+    "readback",
+    "windows",
+    "views",
+    "dynamic",
+    "placed_spans",
+];
+
 /// Times the scope it lives in, on a translating thread only.
 pub(crate) struct Timed(Option<(Cost, std::time::Instant)>);
 
@@ -586,10 +603,16 @@ impl Drop for Timed {
     fn drop(&mut self) {
         if let Some((cost, since)) = self.0 {
             let us = since.elapsed().as_micros() as u64;
-            let c = &COSTS[cost as usize];
+            let idx = cost as usize;
+            let c = &COSTS[idx];
             c[0].fetch_add(1, Relaxed);
             c[1].fetch_add(us, Relaxed);
             c[2].fetch_max(us, Relaxed);
+            WAITED_BY_COST.with(|w| {
+                let mut arr = w.get();
+                arr[idx] += us;
+                w.set(arr);
+            });
             if matches!(
                 cost,
                 Cost::Lock
@@ -613,6 +636,7 @@ std::thread_local! {
     /// times, since it began: what of a list's time went to them
     /// ([`LONGEST`]).
     static WAITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static WAITED_BY_COST: std::cell::Cell<[u64; 14]> = const { std::cell::Cell::new([0; 14]) };
 }
 
 /// [`Timed`] for `cost`.
@@ -1017,6 +1041,8 @@ pub(crate) struct Recording {
     /// Slowest single op `(op_code, us)` observed while `VICTORY_PANEL_LOG=1` is active.
     max_op: AtomicU32,
     max_op_us: AtomicU64,
+    /// Per-`Cost` microseconds observed on threads translating this recording.
+    wait_by_cost: [AtomicU64; 14],
 }
 
 /// Since the last line, of the recordings translated to their end: the one
@@ -1178,6 +1204,7 @@ impl Recording {
             close_us: AtomicU64::new(0),
             max_op: AtomicU32::new(0),
             max_op_us: AtomicU64::new(0),
+            wait_by_cost: [const { AtomicU64::new(0) }; 14],
         }
     }
 
@@ -1592,6 +1619,7 @@ impl Recording {
                 self.began.store(micros_now(), Relaxed);
             }
             let waited = WAITED.get();
+            let waited_by_cost = WAITED_BY_COST.get();
             #[cfg(windows)]
             let _submitted_guard = SubmittedTlsGuard::enter(
                 &self.submitted_at as *const std::sync::atomic::AtomicU64,
@@ -1620,6 +1648,13 @@ impl Recording {
             }
             self.work.fetch_add(work, Relaxed);
             self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
+            let now_by_cost = WAITED_BY_COST.get();
+            for (dst, (now, before)) in self.wait_by_cost.iter().zip(now_by_cost.into_iter().zip(waited_by_cost)) {
+                let delta = now.saturating_sub(before);
+                if delta != 0 {
+                    dst.fetch_add(delta, Relaxed);
+                }
+            }
             if let Some(began) = began {
                 let elapsed_ns = began.elapsed().as_nanos() as u64;
                 if TRANSLATOR.get() {
@@ -1731,6 +1766,22 @@ impl Recording {
                                 let reset_us = self.reset_us.load(Relaxed);
                                 let close_us = self.close_us.load(Relaxed);
                                 let ops_us = busy_us.saturating_sub(reset_us + close_us);
+                                let mut max_wait_cost = "none";
+                                let mut max_wait_us = 0u64;
+                                let mut waits_str = String::new();
+                                for (idx, val) in self.wait_by_cost.iter().enumerate() {
+                                    let us = val.load(Relaxed);
+                                    if us > 0 {
+                                        if !waits_str.is_empty() {
+                                            waits_str.push(',');
+                                        }
+                                        waits_str.push_str(&format!("{}={us}", COST_SHORT_NAMES[idx]));
+                                        if us > max_wait_us {
+                                            max_wait_us = us;
+                                            max_wait_cost = COST_SHORT_NAMES[idx];
+                                        }
+                                    }
+                                }
                                 tracing::warn!(
                                     frame = crate::frame::current(),
                                     tid,
@@ -1744,6 +1795,9 @@ impl Recording {
                                     waited_us = self.waited.load(Relaxed),
                                     max_op = self.max_op.load(Relaxed),
                                     max_op_us = self.max_op_us.load(Relaxed),
+                                    max_wait_cost,
+                                    max_wait_us,
+                                    waits = %waits_str,
                                     "THIN_CONVOY_SUB"
                                 );
                             }
@@ -1838,6 +1892,11 @@ fn start() {
         std::thread::available_parallelism().map_or(8, |n| n.get()),
     );
     let threads = match crate::cores::list_other_cpus() {
+        Some(cap) if cap >= 12 && requested > cap - 4 => {
+            let capped = cap - 4;
+            tracing::info!(requested, cap, capped, "capping list translators with 4-thread CCD1 headroom (VICTORY_LIST_OTHER=1)");
+            capped
+        }
         Some(cap) if cap >= 8 && requested > cap - 2 => {
             let capped = cap - 2;
             tracing::info!(requested, cap, capped, "capping list translators with CCD1 headroom (VICTORY_LIST_OTHER=1)");

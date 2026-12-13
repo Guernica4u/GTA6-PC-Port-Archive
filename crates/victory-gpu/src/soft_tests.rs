@@ -1465,7 +1465,7 @@ fn every_change_of_a_table_page_reaches_the_copies_and_the_texture_pass() {
     // play-20261128-000452.)
     let kernel = crate::watch::kernel_writing(pool, 8);
     drop(kernel);
-    pending_shard(page).lock().unwrap().remove(&page);
+    clear_pending_page_for_test(page);
     guard_for_upload(heap, heap + PAGE);
     TOLD.lock().unwrap().retain(|&p| p != page);
     // SAFETY: as above.
@@ -1825,8 +1825,7 @@ fn resting_pending_page_stays_pending_without_reguard_and_notifies_textures() {
         );
     }
 
-    pending_shard(page).lock().unwrap().remove(&page);
-    WAITING.set(page, false);
+    clear_pending_page_for_test(page);
     crate::watch::title_memory_unmapping(heap, PAGE);
     title_memory_soft(heap, PAGE, false);
     crate::watch::title_memory_unmapping(pool, PAGE);
@@ -1863,10 +1862,37 @@ fn look_again_overflow_pages_stay_pending_without_stamping() {
     );
 
     for &p in &pages {
-        let mut pending = pending_shard(p).lock().unwrap();
-        pending.remove(&p);
-        WAITING.set(p, false);
+        clear_pending_page_for_test(p);
     }
     unstamp(base, COUNT * PAGE);
     title_memory_soft(base, COUNT * PAGE, false);
+}
+
+#[test]
+fn pending_nonempty_bitmask_tracks_insert_and_settle() {
+    let _one = crate::watch::one_test_at_a_time();
+    let p0 = 0x7bd0_0000_0000usize / PAGE;
+    let p1 = p0 + 0x200; // distinct 16 MiB shard from p0
+    let (s0, s1) = (pending_shard_index(p0), pending_shard_index(p1));
+    assert_ne!(s0, s1);
+
+    clear_pending_page_for_test(p0);
+    clear_pending_page_for_test(p1);
+    pending(&[p0, p1]);
+    let mask_after_insert = PENDING_NONEMPTY.load(Ordering::Acquire);
+    assert_ne!(mask_after_insert & (1u32 << s0), 0);
+    assert_ne!(mask_after_insert & (1u32 << s1), 0);
+
+    let got = waiting_ranges(&[(p0, p0 + 1), (p1, p1 + 1), (p1 + 0x1000, p1 + 0x1002)]);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].0, p0);
+    assert_eq!(got[1].0, p1);
+
+    settle(&got, |p| p == p1);
+    let mask_after_partial = PENDING_NONEMPTY.load(Ordering::Acquire);
+    assert_eq!(mask_after_partial & (1u32 << s0), 0);
+    assert_ne!(mask_after_partial & (1u32 << s1), 0);
+
+    settle(&[got[1]], |_| false);
+    assert_eq!(PENDING_NONEMPTY.load(Ordering::Acquire) & (1u32 << s1), 0);
 }

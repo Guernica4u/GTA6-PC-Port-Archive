@@ -1702,8 +1702,8 @@ const IDLE_EVICT_FRAMES: u64 = 1_800;
 /// Minimum table size before periodic or on-insert idle eviction runs.
 const EVICT_HIGH_WATER: usize = 65_536;
 /// Minimum/maximum table entries inspected per sliced idle-eviction sweep.
-const SWEEP_SLICE: usize = 4_096;
-const SWEEP_SLICE_MAX: usize = 32_768;
+const SWEEP_SLICE: usize = 512;
+const SWEEP_SLICE_MAX: usize = 1_024;
 /// Minimum frames between periodic background sweep slices in `sync_heaps`.
 const SWEEP_PERIOD_FRAMES: u64 = 4;
 
@@ -2199,27 +2199,6 @@ fn words_for(view: &mut View) -> [u32; 2] {
     views_write().entry(view.clone(), now)
 }
 
-struct ViewsWriteGuard {
-    guard: std::sync::RwLockWriteGuard<'static, Views>,
-    #[cfg(windows)]
-    _prio: crate::inplace::HighPriorityGuard,
-}
-
-impl std::ops::Deref for ViewsWriteGuard {
-    type Target = Views;
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.guard
-    }
-}
-
-impl std::ops::DerefMut for ViewsWriteGuard {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
-    }
-}
-
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
     match VIEWS.try_read() {
         Ok(guard) => guard,
@@ -2231,21 +2210,14 @@ fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
     }
 }
 
-fn views_write() -> ViewsWriteGuard {
-    #[cfg(windows)]
-    let _prio = crate::inplace::HighPriorityGuard::enter();
-    let guard = match VIEWS.try_write() {
+fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
+    match VIEWS.try_write() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let _wait = crate::list::thin::timed(crate::list::thin::Cost::Views);
             VIEWS.write().unwrap_or_else(|e| e.into_inner())
         }
-    };
-    ViewsWriteGuard {
-        guard,
-        #[cfg(windows)]
-        _prio,
     }
 }
 

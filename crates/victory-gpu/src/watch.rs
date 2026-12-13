@@ -2448,11 +2448,7 @@ pub(crate) fn note_our_write(at: usize, len: usize) {
 /// Coalesced [`note_our_write`] over multiple `spans` and pre-collected peer
 /// `alias_pages` under a single epoch increment.
 fn note_our_write_batch(spans: &[(usize, usize)], alias_pages: &[usize]) {
-    for &(at, len) in spans {
-        if len != 0 {
-            crate::finals::written(at, len);
-        }
-    }
+    crate::finals::written_batch(spans);
     if spans.is_empty() || !our_writes_noted() {
         return;
     }
@@ -3459,6 +3455,14 @@ impl Claims {
     fn release_block(&mut self, block: usize) {
         if let Some(idx) = self.0.iter().rposition(|&b| b == block) {
             self.0.swap_remove(idx);
+            BUSY.clear(block);
+            claim_wake(block);
+        }
+    }
+
+    /// Releases all currently held claims immediately.
+    fn release_all(&mut self) {
+        for block in self.0.drain(..) {
             BUSY.clear(block);
             claim_wake(block);
         }
@@ -6424,6 +6428,9 @@ fn flush_run(g: &Guards, from: usize, to: usize, hint: &mut UncommittedHint) {
 /// budget is exhausted, populating `g.absent` / `KNOWN_HOLES` without calling
 /// `VirtualProtect` or mutating `PROTECTED`.
 fn probe_unshown_holes(g: &Guards, from: usize, to: usize, hint: &mut UncommittedHint) {
+    if !STREAMED.any(from, to) {
+        return;
+    }
     let holes = known_holes();
     let single_here;
     let multi_here;
@@ -6436,7 +6443,7 @@ fn probe_unshown_holes(g: &Guards, from: usize, to: usize, hint: &mut Uncommitte
     };
     let mut claims = Claims::none();
     for &(sub_from, sub_to, in_view) in sub_ranges {
-        if in_view {
+        if in_view || !STREAMED.any(sub_from, sub_to) {
             continue;
         }
         let mut run_start = None;
@@ -6446,19 +6453,22 @@ fn probe_unshown_holes(g: &Guards, from: usize, to: usize, hint: &mut Uncommitte
                     claims.release_last(block);
                     if let Some(s) = run_start.take() {
                         let mut lo = s;
-                        skip_uncommitted_here_opt(g, holes, &mut lo, block, hint, true, false);
+                        skip_uncommitted_here_opt(g, holes, &mut lo, block, hint, true, false, true);
+                        claims.release_all();
                     }
                 } else {
                     run_start.get_or_insert(block);
                 }
             } else if let Some(s) = run_start.take() {
                 let mut lo = s;
-                skip_uncommitted_here_opt(g, holes, &mut lo, block, hint, true, false);
+                skip_uncommitted_here_opt(g, holes, &mut lo, block, hint, true, false, true);
+                claims.release_all();
             }
         }
         if let Some(s) = run_start {
             let mut lo = s;
-            skip_uncommitted_here_opt(g, holes, &mut lo, sub_to, hint, true, false);
+            skip_uncommitted_here_opt(g, holes, &mut lo, sub_to, hint, true, false, true);
+            claims.release_all();
         }
     }
 }
@@ -6785,9 +6795,9 @@ fn protect_aliases_batch_with_hint(
     }
     debug_assert_eq!(sr_idx, split_runs.len());
     multi_runs.sort_unstable_by_key(|&(lo, hi, _)| hi - lo);
-    let mut stack: Vec<(usize, usize, bool)> = Vec::with_capacity(single_runs.len() + multi_runs.len());
-    stack.extend(single_runs.into_iter().rev());
-    stack.extend(multi_runs);
+    let mut stack: Vec<(usize, usize, bool, bool)> = Vec::with_capacity(single_runs.len() + multi_runs.len());
+    stack.extend(single_runs.into_iter().rev().map(|(lo, hi, iv)| (lo, hi, iv, false)));
+    stack.extend(multi_runs.into_iter().map(|(lo, hi, iv)| (lo, hi, iv, false)));
 
     let release_slice = |sub_vp: &[(usize, bool)], range: std::ops::Range<usize>, claims: &mut Option<&mut Claims>| {
         if let Some(c) = claims.as_deref_mut() {
@@ -6886,18 +6896,19 @@ fn protect_aliases_batch_with_hint(
 
     // Phase 4: claim, mark `PROTECTED`, and VirtualProtect one view sub-run at
     // a time so no `Claims` or `PROTECTED` bits outlive each sub-run or wait across `VIEWS`.
-    const MAX_SUB_VP_BLOCKS: usize = 32;
+    const MAX_SUB_VP_BLOCKS: usize = 256;
     let _vp_guard = (!stack.is_empty()).then(VpActiveGuard::enter);
     let mut sub_vp: Vec<(usize, bool)> = Vec::new();
     let mut sub_stack: Vec<(usize, usize)> = Vec::new();
-    while let Some((sub_lo, sub_hi, in_view)) = stack.pop() {
-        let sub_hi = if sub_hi - sub_lo > MAX_SUB_VP_BLOCKS {
+    while let Some((sub_lo, sub_hi, in_view, mut run_charged)) = stack.pop() {
+        let split_tail = if sub_hi - sub_lo > MAX_SUB_VP_BLOCKS {
             let split = sub_lo + MAX_SUB_VP_BLOCKS;
-            stack.push((split, sub_hi, in_view));
-            split
+            stack.push((split, sub_hi, in_view, run_charged));
+            Some(split)
         } else {
-            sub_hi
+            None
         };
+        let sub_hi = split_tail.unwrap_or(sub_hi);
         sub_vp.clear();
         for &pos in &cand[sub_lo..sub_hi] {
             let block = blocks[pos];
@@ -6979,7 +6990,16 @@ fn protect_aliases_batch_with_hint(
                 continue;
             }
             let run_len = hi - lo;
-            if !vp_budget_take() {
+            let has_budget = if !run_charged {
+                let ok = vp_budget_take();
+                if ok {
+                    run_charged = true;
+                }
+                ok
+            } else {
+                vp_budget_has_room()
+            };
+            if !has_budget {
                 for &(pos, _) in &sub_vp[lo..hi] {
                     let b = blocks[pos];
                     PROTECTED.clear(b);
@@ -7111,6 +7131,13 @@ fn protect_aliases_batch_with_hint(
                         sub_stack.push((lo, mid));
                     }
                 }
+            }
+            if !budget_exhausted
+                && run_charged
+                && let (Some(split), Some(top)) = (split_tail, stack.last_mut())
+                && top.0 == split
+            {
+                top.3 = true;
             }
         }
         if budget_exhausted {
@@ -8276,9 +8303,10 @@ fn skip_uncommitted_here(
     hint: &mut UncommittedHint,
     force_probe: bool,
 ) -> usize {
-    skip_uncommitted_here_opt(g, holes, lo, hi, hint, force_probe, true)
+    skip_uncommitted_here_opt(g, holes, lo, hi, hint, force_probe, true, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn skip_uncommitted_here_opt(
     g: &Guards,
     holes: bool,
@@ -8287,6 +8315,7 @@ fn skip_uncommitted_here_opt(
     hint: &mut UncommittedHint,
     force_probe: bool,
     clear_protected: bool,
+    vad_only: bool,
 ) -> usize {
     let mark_absent = |block: usize, ph: bool| {
         #[cfg(test)]
@@ -8312,7 +8341,7 @@ fn skip_uncommitted_here_opt(
         if !force_probe && !(*lo == hint.until && hint.until > hint.from) {
             break;
         }
-        let (start, end, ph) = query_uncommitted(*lo);
+        let (start, end, ph) = query_uncommitted_opt(*lo, vad_only);
         #[cfg(feature = "diagnostics")]
         tally(9, 1);
         if end <= *lo {
@@ -8495,6 +8524,10 @@ fn protect_each(
 /// walks every 4 KiB PTE to the region's end and costs 1-2 ms per call in the
 /// title's 24 GiB graphics pools).
 fn query_uncommitted(block: usize) -> (usize, usize, bool) {
+    query_uncommitted_opt(block, false)
+}
+
+fn query_uncommitted_opt(block: usize, vad_only: bool) -> (usize, usize, bool) {
     if let Some(region) = query_region(block) {
         let is_placeholder = region.region_type & REGION_PLACEHOLDER != 0;
         let start = (region.allocation_base / BLOCK).min(block);
@@ -8515,6 +8548,9 @@ fn query_uncommitted(block: usize) -> (usize, usize, bool) {
         {
             return (block, block, false);
         }
+    }
+    if vad_only {
+        return (block, block, false);
     }
     let vq_end = uncommitted_end_vq(block);
     if vq_end > block
@@ -9913,16 +9949,16 @@ fn update_soft_remapped_holes(
     last: usize,
     track_holes: bool,
     in_views: &impl Fn(usize) -> bool,
-) {
+) -> bool {
     if first >= last {
-        return;
+        return false;
     }
     if track_holes {
         if !g.absent.any(first, last)
             && !g.held.any(first, last)
             && crate::soft::all(first * BLOCK, last * BLOCK)
         {
-            return;
+            return false;
         }
         let has_soft = crate::soft::any_soft();
         let has_leaves = crate::soft::leaving_any();
@@ -9962,12 +9998,10 @@ fn update_soft_remapped_holes(
                 }
             }
         }
-        if any_changed {
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        }
+        any_changed
     } else {
         if !g.absent.any(first, last) {
-            return;
+            return false;
         }
         let mut any_changed = false;
         for word in first / 64..last.div_ceil(64) {
@@ -9982,9 +10016,7 @@ fn update_soft_remapped_holes(
                 }
             }
         }
-        if any_changed {
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        }
+        any_changed
     }
 }
 
@@ -10127,17 +10159,21 @@ pub fn title_memory_soft_remapped_batch(
         let g = guards_shared();
         let mut aliased_to_clear: Vec<usize> = Vec::new();
         let mut prot_to_clear: Vec<usize> = Vec::new();
+        let mut any_hole_changed = false;
         for &(at, len) in unmapped_runs {
             if len == 0 {
                 continue;
             }
             let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
             guards_settled(&g, first, last);
-            update_soft_remapped_holes(&g, first, last, track_holes, &in_views);
+            any_hole_changed |= update_soft_remapped_holes(&g, first, last, track_holes, &in_views);
             g.foreign.0.clear_range(first, last);
             aliased_to_clear.extend(g.aliased.range(first..last));
             prot_to_clear.extend(PROTECTED.set_in(first, last));
             prot_to_clear.extend(g.protected.range(first..last));
+        }
+        if any_hole_changed {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         }
         if !aliased_to_clear.is_empty() || !prot_to_clear.is_empty() {
             aliased_to_clear.sort_unstable();
@@ -10203,12 +10239,13 @@ pub fn title_memory_soft_remapped_batch(
         return;
     }
     let g = guards();
+    let mut any_hole_changed = false;
     for &(at, len) in unmapped_runs {
         if len == 0 {
             continue;
         }
         let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-        update_soft_remapped_holes(&g, first, last, track_holes, &in_views);
+        any_hole_changed |= update_soft_remapped_holes(&g, first, last, track_holes, &in_views);
         let foreign: Vec<usize> = g.foreign.range(first..last).collect();
         for block in foreign {
             g.foreign.remove(block);
@@ -10226,6 +10263,9 @@ pub fn title_memory_soft_remapped_batch(
             }
             PROTECTED.clear(block);
         }
+    }
+    if any_hole_changed {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
     if view_guard() && !peer_runs.is_empty() {
         mark_peers_aliased(&g, &peer_runs, false);

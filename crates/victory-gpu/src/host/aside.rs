@@ -369,6 +369,13 @@ pub(crate) fn texture_pass(heap: usize) -> bool {
             .name("victory-textures".into())
             .spawn(|| {
                 crate::cores::keep_on_other_cores("victory-textures");
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                }
                 loop {
                     #[cfg(all(windows, feature = "diagnostics"))]
                     crate::diag_state::set_textures(crate::diag_state::WorkerBusyState::Idle);

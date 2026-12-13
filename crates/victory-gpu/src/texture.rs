@@ -2664,33 +2664,6 @@ impl Staging {
         }
         // (Pages the runtime shows through its table, `crate::soft`, are not
         // mapped: read through it, never in place, which would map them.)
-        let mut precheck_changed = false;
-        if !through_copy()
-            && let Some(prev_hash) = last.hash
-            && crate::soft::all(start, start + size)
-        {
-            let mut hasher = DigestHasher::new();
-            let mut visited_bytes = 0usize;
-            if let Some(true) = crate::soft::visit_read_all(start, size, &mut |_, data, n| {
-                match data {
-                    Some(slice) => hasher.update_slice(slice),
-                    None => hasher.update_zeros(n),
-                }
-                visited_bytes += n;
-            }) && visited_bytes == size
-            {
-                let (hash, _) = hasher.finish();
-                if raced_coming(last) {
-                    return 0;
-                }
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if hash == prev_hash {
-                    return size;
-                }
-                precheck_changed = true;
-            }
-        }
         if use_copy || crate::soft::any(start, start + size) {
             return with_read(size, |tiled| {
                 let soft_copied = !through_copy() && crate::soft::all(start, start + size) && {
@@ -2713,7 +2686,7 @@ impl Staging {
                     return 0;
                 }
                 let (hash, digests) =
-                    digest_maybe_levels(&self.layout, self.first, tiled, last.hash.is_none() || precheck_changed);
+                    digest_maybe_levels(&self.layout, self.first, tiled, last.hash.is_none());
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {

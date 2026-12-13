@@ -259,6 +259,53 @@ pub(crate) fn written(at: usize, len: usize) {
     }
 }
 
+/// Coalesced [`written`] over multiple byte spans `[at, at + len)`:
+/// skips lockless when disabled or disjoint from [`SPAN`], otherwise merges
+/// overlaps and performs at most one `FINALS.read()` and one `FINALS.write()`.
+pub(crate) fn written_batch(spans: &[(usize, usize)]) {
+    if !on() || spans.is_empty() {
+        return;
+    }
+    let mut touched: Vec<(usize, usize)> = Vec::new();
+    for &(at, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        let to = at.saturating_add(len);
+        if touches(at, to) {
+            touched.push((at, to));
+        }
+        if let Some(bound) = stream_alias(at) {
+            let bto = bound.saturating_add(len);
+            if touches(bound, bto) {
+                touched.push((bound, bto));
+            }
+        }
+    }
+    if touched.is_empty() {
+        return;
+    }
+    touched.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(touched.len());
+    for (a, b) in touched {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let any = {
+        let map = finals_read();
+        merged.iter().any(|&(a, b)| has_overlap(&map, a, b))
+    };
+    if !any {
+        return;
+    }
+    let mut map = finals_write();
+    for &(a, b) in &merged {
+        end_in(&mut map, a, b);
+    }
+}
+
 /// Batched invalidation for soft-page writes, remaps, and view opens (`soft::note_as`).
 /// Takes zero locks when disabled or when none of `pages` (nor their Window-B aliases) overlaps `SPAN`.
 pub(crate) fn end_pages(pages: &[usize], page_size: usize) {

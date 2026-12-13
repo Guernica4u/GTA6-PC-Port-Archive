@@ -4024,8 +4024,6 @@ impl HostHeap {
         if whole == 0 || self.free.load(Relaxed) < CHUNK * 4 {
             return None;
         }
-        #[cfg(windows)]
-        let _prio = crate::inplace::HighPriorityGuard::enter();
         let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         let (cursors, taken) = &mut *guard;
         if cursors[lane] == u32::MAX {
@@ -4048,8 +4046,6 @@ impl HostHeap {
         if out.fetch_sub(n, AcqRel) != n {
             return;
         }
-        #[cfg(windows)]
-        let _prio = crate::inplace::HighPriorityGuard::enter();
         let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         if (c as usize) < (self.dynamic / CHUNK) as usize {
             let given = guard.1.clear_chunk(c as usize);
@@ -4097,8 +4093,6 @@ impl HostHeap {
             crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
             return Some(first);
         }
-        #[cfg(windows)]
-        let _prio = crate::inplace::HighPriorityGuard::enter();
         let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         let (cursors, taken) = &mut *guard;
         // A lane starts its own part of the slots (the first at 0).
@@ -4668,7 +4662,6 @@ impl HostHeap {
         };
         let mut remade = 0;
         for slot in slots {
-            let _made = self.made.lock(slot);
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
                 continue;
             };
@@ -4684,6 +4677,22 @@ impl HostHeap {
             // (A sampler's record in a heap of views is not made:
             // [`sampler_in_views`].)
             if !self.sampler && sampler_in_views(&view, "a slot made again") {
+                continue;
+            }
+            match &view {
+                View::Shader(res, _) => {
+                    let r = crate::resource::direct_alias_of(*res as _).unwrap_or(*res as _);
+                    let _ = crate::resource::host_resource(r);
+                }
+                View::Placed(false, resource, _) if resource[0] != 1 => {
+                    if let Some(View::Shader(res, _)) = placed_texture(&view) {
+                        let _ = crate::resource::host_resource(res as _);
+                    }
+                }
+                _ => {}
+            }
+            let _made = self.made.lock(slot);
+            if self.made.get(slot) != Some(key) || self.kept_moved(slot, key) {
                 continue;
             }
             if let Some(kept) = make(&view, self.at(slot)) {
@@ -4839,29 +4848,42 @@ impl HostHeap {
     /// texture ([`keep_moved`]); if so it is watched from now on. Asked
     /// again by each draw that reads the slot while it waits: answered from
     /// the watch then, without reading memory again.
-    fn keep_safely(&self, index: u32, (shown, old): (u64, &View), (new, view): (u64, &View), handle: u64) -> bool {
+    fn keep_safely_cached(&self, index: u32, shown: u64, new: u64) -> Option<bool> {
+        let own = std::ptr::from_ref(self) as usize;
+        let now = crate::host::now_ms();
+        let kept = safe_kept_shard((own, index)).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = kept.get(&(own, index)).filter(|k| k.shown == shown && k.new == new) {
+            // A refusal is asked again after a while: the new place may
+            // be filled by then.
+            if k.kept || now.saturating_sub(k.at) < REFUSED_MS {
+                let keeps = k.holds_now(now);
+                #[cfg(feature = "diagnostics")]
+                keep_said(index, || format!("moved: asked before, kept {} intact {}", k.kept, k.intact()));
+                return Some(keeps);
+            }
+        }
+        None
+    }
+
+    fn keep_safely_compute(
+        &self,
+        index: u32,
+        (shown, old): (u64, &View),
+        (new, view): (u64, &View),
+        handle: u64,
+        shows: *mut std::ffi::c_void,
+    ) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         use crate::texture::HeldThere;
         let own = std::ptr::from_ref(self) as usize;
         let now = crate::host::now_ms();
-        {
-            let kept = safe_kept_shard((own, index)).lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(k) = kept.get(&(own, index)).filter(|k| k.shown == shown && k.new == new) {
-                // A refusal is asked again after a while: the new place may
-                // be filled by then.
-                if k.kept || now.saturating_sub(k.at) < REFUSED_MS {
-                    let keeps = k.holds_now(now);
-                    #[cfg(feature = "diagnostics")]
-                    keep_said(index, || format!("moved: asked before, kept {} intact {}", k.kept, k.intact()));
-                    return keeps;
-                }
-            }
+        if let Some(keeps) = self.keep_safely_cached(index, shown, new) {
+            return keeps;
         }
         let (View::Placed(false, resource, from), View::Placed(false, _, to)) = (old, view) else {
             return false;
         };
         let (a, b) = (placed_address(from), placed_address(to));
-        let shows = self.kept.get(index as usize).map_or(std::ptr::null_mut(), |p| p.load(std::sync::atomic::Ordering::Acquire));
         if shows.is_null() {
             return false;
         }
@@ -4947,6 +4969,17 @@ impl HostHeap {
         let entry = SafeKeep { shown, new, handle, copy, kept, at: now, until };
         safe_kept_shard((own, index)).lock().unwrap_or_else(|e| e.into_inner()).insert((own, index), entry);
         kept
+    }
+
+    fn keep_safely(&self, index: u32, (shown, old): (u64, &View), (new, view): (u64, &View), handle: u64) -> bool {
+        if let Some(keeps) = self.keep_safely_cached(index, shown, new) {
+            return keeps;
+        }
+        let shows = self
+            .kept
+            .get(index as usize)
+            .map_or(std::ptr::null_mut(), |p| p.load(std::sync::atomic::Ordering::Acquire));
+        self.keep_safely_compute(index, (shown, old), (new, view), handle, shows)
     }
 
     /// Whether slot `index`, made from the record `shown`, keeps it by
@@ -5126,15 +5159,19 @@ impl HostHeap {
         }
     }
 
-    /// Whether slot `index`, currently showing `old` (`shown`), can safely keep
-    /// showing `old` while `view` (`new`) waits for its upload or prior lists.
-    fn can_keep_previous(&self, index: u32, (shown, old): (u64, &View), (new, view): (u64, &View), handle: u64) -> (Kin, bool) {
+    fn can_keep_previous_fast(
+        &self,
+        index: u32,
+        (shown, old): (u64, &View),
+        (new, view): (u64, &View),
+        handle: u64,
+    ) -> (Kin, Option<bool>) {
         let kin = kin(old, view);
         if kin == Kin::Same {
-            return (kin, true);
+            return (kin, Some(true));
         }
         if !is_texture_view(old) {
-            return (kin, false);
+            return (kin, Some(false));
         }
         let tabled_keep = is_texture_view(view)
             && self.tabled_within(index, crate::frame::current(), 4)
@@ -5143,12 +5180,25 @@ impl HostHeap {
                 .kept
                 .get(index as usize)
                 .is_some_and(|p| !p.load(std::sync::atomic::Ordering::Acquire).is_null());
-        let kept = tabled_keep
-            || match kin {
-                Kin::Moved if keep_moved() => self.keep_safely(index, (shown, old), (new, view), handle),
-                Kin::Sized | Kin::Other => self.keep_other(index, (shown, old), (new, view), handle) || keeps_shown(kin),
-                _ => keeps_shown(kin),
-            };
+        if tabled_keep {
+            return (kin, Some(true));
+        }
+        let kept = match kin {
+            Kin::Moved if keep_moved() => return (kin, self.keep_safely_cached(index, shown, new)),
+            Kin::Sized | Kin::Other => self.keep_other(index, (shown, old), (new, view), handle) || keeps_shown(kin),
+            _ => keeps_shown(kin),
+        };
+        (kin, Some(kept))
+    }
+
+    /// Whether slot `index`, currently showing `old` (`shown`), can safely keep
+    /// showing `old` while `view` (`new`) waits for its upload or prior lists.
+    fn can_keep_previous(&self, index: u32, (shown, old): (u64, &View), (new, view): (u64, &View), handle: u64) -> (Kin, bool) {
+        let (kin, kept) = self.can_keep_previous_fast(index, (shown, old), (new, view), handle);
+        let kept = match kept {
+            Some(k) => k,
+            None => self.keep_safely(index, (shown, old), (new, view), handle),
+        };
         (kin, kept)
     }
 
@@ -5269,18 +5319,17 @@ impl HostHeap {
         let mut flipped = 0;
         let mut retry_flips = Vec::new();
         for mut f in ready {
-            let _made = self.made.lock(f.index);
-            let Some(shown) = self.made.get(f.index) else {
+            let Some(shown_pre) = self.made.get(f.index) else {
                 continue;
             };
-            if shown == f.key {
+            if shown_pre == f.key {
                 continue;
             }
             // Written again since, or made null: that write is in the queue.
             // (A slot shown late is null until now.)
             let view = view_at(f.key as u32, (f.key >> 32) as u32);
-            let there = shown != 0 || f.late.is_some();
-            let (true, true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, there, view) else {
+            let there_pre = shown_pre != 0 || f.late.is_some();
+            let (true, true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, there_pre, view) else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 continue;
@@ -5326,6 +5375,31 @@ impl HostHeap {
                     }
                     Some(_) => {}
                 }
+            }
+            match &view {
+                View::Shader(res, _) => {
+                    let r = crate::resource::direct_alias_of(*res as _).unwrap_or(*res as _);
+                    let _ = crate::resource::host_resource(r);
+                }
+                View::Placed(false, resource, _) if resource[0] != 1 => {
+                    if let Some(View::Shader(res, _)) = placed_texture(&view) {
+                        let _ = crate::resource::host_resource(res as _);
+                    }
+                }
+                _ => {}
+            }
+            let _made = self.made.lock(f.index);
+            let Some(shown) = self.made.get(f.index) else {
+                continue;
+            };
+            if shown == f.key {
+                continue;
+            }
+            let there = shown != 0 || f.late.is_some();
+            if record_key(f.handle) != f.key || !there {
+                FLIPPED[1].fetch_add(1, Relaxed);
+                LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
+                continue;
             }
             if let Some(kept) = make(&view, self.at(f.index)) {
                 #[cfg(feature = "diagnostics")]
@@ -6107,8 +6181,6 @@ impl HostHeap {
         if (at as usize) >= end {
             return;
         }
-        #[cfg(windows)]
-        let _prio = crate::inplace::HighPriorityGuard::enter();
         let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         let given = guard.1.clear_range(at as usize, end);
         if given > 0 {
@@ -6149,8 +6221,6 @@ impl HostHeap {
             return;
         }
         let whole_chunks = (self.dynamic / CHUNK) as usize;
-        #[cfg(windows)]
-        let _prio = crate::inplace::HighPriorityGuard::enter();
         let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         let mut total_given = 0u32;
         for c in freed_chunks {
@@ -7836,6 +7906,25 @@ impl HostHeap {
             } else {
                 None
             };
+            if for_draw && !self.sampler && pre_begun.is_none() && self.made.get(index) != Some(key) {
+                match &view {
+                    &View::Constant(address, size) => {
+                        let _ = crate::shadow::find_with(address, u64::from(size), |_| ());
+                    }
+                    View::Shader(res, _)
+                        if tlas_view_va(&view).is_none() && crate::resource::buffer_bytes(*res as _).is_none() =>
+                    {
+                        let r = crate::resource::direct_alias_of(*res as _).unwrap_or(*res as _);
+                        let _ = crate::resource::host_copy(r);
+                    }
+                    View::Placed(false, resource, _) if resource[0] != 1 => {
+                        if let Some(View::Shader(res, _)) = placed_texture(&view) {
+                            let _ = crate::resource::host_resource(res as _);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             return self.mirror_inner_locked(index, handle, key, for_draw, note_change, tabled_read, Some(view), pre_begun);
         }
         self.mirror_inner_locked(index, handle, key, for_draw, note_change, tabled_read, None, None)
@@ -8133,279 +8222,337 @@ impl HostHeap {
             return None;
         };
         if shown != key {
-            // Handle any waiting texture action cleanly: if synchronous
-            // `host_copy` is triggered (`WaitForAction::Make`), release `held`
-            // before allocating GPU resources and re-validate on re-acquire.
-            let waiting = if for_draw { None } else { view.waiting_texture() };
-            if let Some(texture) = waiting {
-                let action = super::note_wait_for(texture, handle, matches!(view, View::Unordered(..)));
-                if matches!(action, Some(super::WaitForAction::Make { .. })) {
-                    drop(held);
-                    super::finish_wait_for(action);
-                    held = self.made.lock(index);
-                    shown = self.made.get(index).unwrap_or(0);
-                    if shown == key {
-                        return Some(view);
+            let mut keep_retries = 0u8;
+            let mut wait_checked = false;
+            loop {
+                // Handle any waiting texture action cleanly: if synchronous
+                // `host_copy` is triggered (`WaitForAction::Make`), release `held`
+                // before allocating GPU resources and re-validate on re-acquire.
+                let waiting = if for_draw { None } else { view.waiting_texture() };
+                if !wait_checked {
+                    wait_checked = true;
+                    if let Some(texture) = waiting {
+                        let action = super::note_wait_for(texture, handle, matches!(view, View::Unordered(..)));
+                        if matches!(action, Some(super::WaitForAction::Make { .. })) {
+                            drop(held);
+                            super::finish_wait_for(action);
+                            held = self.made.lock(index);
+                            shown = self.made.get(index).unwrap_or(0);
+                            if shown == key {
+                                return Some(view);
+                            }
+                            if key != 0 && !super::record_live(key as u32, (key >> 32) as u32) {
+                                return None;
+                            }
+                        } else {
+                            pending_wait.0 = action;
+                        }
                     }
-                    if key != 0 && !super::record_live(key as u32, (key >> 32) as u32) {
-                        return None;
-                    }
-                } else {
-                    pending_wait.0 = action;
                 }
-            }
-            // Views of other textures in the memory this one describes
-            // are stale: their host slots read nothing from here on, and
-            // let go of the host copies they held.
-            // (When this slot's lock is let go: a lock at a time.)
-            let stale = self.note_buffer_with(index, Some(&view), for_draw, note_change, tabled_read);
-            let waits = !for_draw && (view.is_buffer() || waiting.is_some());
-            let known = if waits { self.known_now(index, &view) } else { None };
-            // A buffer view written into a slot that a draw of this frame
-            // has read through the title's table: the draws that read it
-            // may all be translated, with none to come that would make
-            // it. Made now (`crate::tablewrite`).
-            let at_once = waits && waiting.is_none() && self.table_read_now(index) && crate::tablewrite::on();
-            let later = waits && known != Some(crate::resource::There::Yes) && !at_once;
-            // Another view of the placed texture the slot shows already (a
-            // title that streams a texture in writes its view again with
-            // more mips each time some arrive): the slot goes on showing
-            // the old view until a draw or the texture pass makes the new
-            // one and uploads what it shows. Made null here, the texture
-            // read as nothing for as long as it waited in the queue, every
-            // time it got sharper.
-            if later
-                && keep_views()
-                && shown != 0
-                && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
-            {
-                let kin = kin(&old, &view);
-                let another = kin == Kin::Same && known == Some(crate::resource::There::Changed) && holds_other(&view);
-                if kin == Kin::Same && !another {
-                    KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    drop(held);
-                    self.unmake_stale(index, stale);
-                    return Some(view);
-                }
-                // And of another texture that can stand for it
-                // ([`keep_shown`]): black, then grey for a frame or two is
-                // what popped.
-                if is_texture_view(&old) && !another {
-                    let (kin, kept) = self.can_keep_previous(index, (shown, &old), (key, &view), handle);
-                    rewritten(kin, kept);
-                    if kept {
+                // Views of other textures in the memory this one describes
+                // are stale: their host slots read nothing from here on, and
+                // let go of the host copies they held.
+                // (When this slot's lock is let go: a lock at a time.)
+                let stale = self.note_buffer_with(index, Some(&view), for_draw, note_change, tabled_read);
+                let waits = !for_draw && (view.is_buffer() || waiting.is_some());
+                let known = if waits { self.known_now(index, &view) } else { None };
+                // A buffer view written into a slot that a draw of this frame
+                // has read through the title's table: the draws that read it
+                // may all be translated, with none to come that would make
+                // it. Made now (`crate::tablewrite`).
+                let at_once = waits && waiting.is_none() && self.table_read_now(index) && crate::tablewrite::on();
+                let later = waits && known != Some(crate::resource::There::Yes) && !at_once;
+                // Another view of the placed texture the slot shows already (a
+                // title that streams a texture in writes its view again with
+                // more mips each time some arrive): the slot goes on showing
+                // the old view until a draw or the texture pass makes the new
+                // one and uploads what it shows. Made null here, the texture
+                // read as nothing for as long as it waited in the queue, every
+                // time it got sharper.
+                if later
+                    && keep_views()
+                    && shown != 0
+                    && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+                {
+                    let kin = kin(&old, &view);
+                    let another = kin == Kin::Same && known == Some(crate::resource::There::Changed) && holds_other(&view);
+                    if kin == Kin::Same && !another {
+                        KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some(view);
                     }
+                    // And of another texture that can stand for it
+                    // ([`keep_shown`]): black, then grey for a frame or two is
+                    // what popped.
+                    if is_texture_view(&old) && !another {
+                        let (kin, opt_kept) = self.can_keep_previous_fast(index, (shown, &old), (key, &view), handle);
+                        let kept = match opt_kept {
+                            Some(kept) => kept,
+                            None if keep_retries < 2 => {
+                                let shows = self
+                                    .kept
+                                    .get(index as usize)
+                                    .map_or(std::ptr::null_mut(), |p| p.load(std::sync::atomic::Ordering::Acquire));
+                                drop(held);
+                                self.unmake_stale(index, stale);
+                                let _ = self.keep_safely_compute(index, (shown, &old), (key, &view), handle, shows);
+                                held = self.made.lock(index);
+                                shown = self.made.get(index).unwrap_or(0);
+                                if shown == key {
+                                    return Some(view);
+                                }
+                                if key != 0 && !super::record_live(key as u32, (key >> 32) as u32) {
+                                    return None;
+                                }
+                                keep_retries += 1;
+                                continue;
+                            }
+                            None => self.can_keep_previous(index, (shown, &old), (key, &view), handle).1,
+                        };
+                        rewritten(kin, kept);
+                        if kept {
+                            drop(held);
+                            self.unmake_stale(index, stale);
+                            return Some(view);
+                        }
+                    }
                 }
-            }
-            // A texture made while lists sent before it may still run: those
-            // read this slot by index, and must not find it ([`show_new_later`]).
-            // The slot shows what it showed (or the neutral texture), and the
-            // new view when they have all run.
-            if !later
-                && !self.sampler
-                && show_new_later()
-                && is_texture_view(&view)
-                && let Some(after) = pre_begun.unwrap_or_else(|| begun_before(&view))
-            {
-                // Asked again (each draw that reads the slot, each pass)
-                // while it waits: nothing more to do.
-                let own = (std::ptr::from_ref(self) as usize, index, key);
-                if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
+                // A texture made while lists sent before it may still run: those
+                // read this slot by index, and must not find it ([`show_new_later`]).
+                // The slot shows what it showed (or the neutral texture), and the
+                // new view when they have all run.
+                if !later
+                    && !self.sampler
+                    && show_new_later()
+                    && is_texture_view(&view)
+                    && let Some(after) = pre_begun.unwrap_or_else(|| begun_before(&view))
+                {
+                    let kept = if shown != 0
+                        && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+                    {
+                        let (_, opt_kept) = self.can_keep_previous_fast(index, (shown, &old), (key, &view), handle);
+                        match opt_kept {
+                            Some(kept) => kept,
+                            None if keep_retries < 2 => {
+                                let shows = self
+                                    .kept
+                                    .get(index as usize)
+                                    .map_or(std::ptr::null_mut(), |p| p.load(std::sync::atomic::Ordering::Acquire));
+                                drop(held);
+                                self.unmake_stale(index, stale);
+                                let _ = self.keep_safely_compute(index, (shown, &old), (key, &view), handle, shows);
+                                held = self.made.lock(index);
+                                shown = self.made.get(index).unwrap_or(0);
+                                if shown == key {
+                                    return Some(view);
+                                }
+                                if key != 0 && !super::record_live(key as u32, (key >> 32) as u32) {
+                                    return None;
+                                }
+                                keep_retries += 1;
+                                continue;
+                            }
+                            None => self.can_keep_previous(index, (shown, &old), (key, &view), handle).1,
+                        }
+                    } else {
+                        false
+                    };
+                    // Asked again (each draw that reads the slot, each pass)
+                    // while it waits: nothing more to do.
+                    let own = (std::ptr::from_ref(self) as usize, index, key);
+                    if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
+                        drop(held);
+                        self.unmake_stale(index, stale);
+                        return Some(view);
+                    }
+                    if shown == 0 || !kept {
+                        #[cfg(feature = "diagnostics")]
+                        note_before(index, shown, "neutral, new texture");
+                        #[cfg(feature = "diagnostics")]
+                        self.unshown(index, shown, Unshown::NewLater);
+                        self.quick_is(index, 0);
+                        self.made.set(index, 0);
+                        self.note_tlas_slot(index, None);
+                        let kept = neutral_for(&view, self.at(index));
+                        self.put(index);
+                        self.clear_twin(index);
+                        self.neutral_given(index, kept.is_some(), texture_shown(shown), Gave::Lists);
+                        #[cfg(feature = "diagnostics")]
+                        swapped(index, shown, key, "lists");
+                        self.keep(index, kept);
+                    }
+                    let late = Some(crate::frame::current());
+                    let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::coarse_ms() };
+                    FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+                    NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(held);
                     self.unmake_stale(index, stale);
                     return Some(view);
                 }
-                let kept = shown != 0
-                    && view_at(shown as u32, (shown >> 32) as u32)
-                        .is_some_and(|old| self.can_keep_previous(index, (shown, &old), (key, &view), handle).1);
-                if shown == 0 || !kept {
-                    #[cfg(feature = "diagnostics")]
-                    note_before(index, shown, "neutral, new texture");
-                    #[cfg(feature = "diagnostics")]
-                    self.unshown(index, shown, Unshown::NewLater);
-                    self.quick_is(index, 0);
-                    self.made.set(index, 0);
-                    self.note_tlas_slot(index, None);
-                    let kept = neutral_for(&view, self.at(index));
+                #[cfg(feature = "diagnostics")]
+                if !self.sampler && is_texture_view(&view) {
+                    note_before(index, shown, if later { "null, waits" } else { "at once" });
+                }
+                #[cfg(feature = "diagnostics")]
+                if later && !self.sampler && flap_texture(&view) {
+                    self.unshown(index, shown, Unshown::Waits);
+                    if flap_on() {
+                        flap_next(std::ptr::from_ref(self) as usize, index, &view);
+                    }
+                }
+                self.quick_is(index, 0);
+                self.made.set(index, if later { 0 } else { key });
+                let tlas_va = if later { None } else { tlas_view_va(&view) };
+                self.note_tlas_slot(index, tlas_va);
+                if !self.sampler
+                    && crate::hwrt::requested()
+                    && let Some(console_va) = tlas_va
+                    && crate::hwrt::ready()
+                    && let Some((host_va, kept, pin)) = crate::hwrt::tlas_for_descriptor(console_va)
+                    && let Some(host) = host()
+                {
+                    let desc = tlas_srv(host_va);
+                    // SAFETY: a slot of this heap and a live host structure.
+                    unsafe {
+                        host.device
+                            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index));
+                    }
                     self.put(index);
                     self.clear_twin(index);
-                    self.neutral_given(index, kept.is_some(), texture_shown(shown), Gave::Lists);
-                    #[cfg(feature = "diagnostics")]
-                    swapped(index, shown, key, "lists");
-                    self.keep(index, kept);
+                    self.keep_tlas(index, kept, pin);
+                    self.quick_is(index, key);
+                    drop(held);
+                    self.unmake_stale(index, stale);
+                    return Some(view);
                 }
-                let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::coarse_ms() };
-                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
-                NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                drop(held);
-                self.unmake_stale(index, stale);
-                return Some(view);
-            }
-            #[cfg(feature = "diagnostics")]
-            if !self.sampler && is_texture_view(&view) {
-                note_before(index, shown, if later { "null, waits" } else { "at once" });
-            }
-            #[cfg(feature = "diagnostics")]
-            if later && !self.sampler && flap_texture(&view) {
-                self.unshown(index, shown, Unshown::Waits);
-                if flap_on() {
-                    flap_next(std::ptr::from_ref(self) as usize, index, &view);
-                }
-            }
-            self.quick_is(index, 0);
-            self.made.set(index, if later { 0 } else { key });
-            let tlas_va = if later { None } else { tlas_view_va(&view) };
-            self.note_tlas_slot(index, tlas_va);
-            if !self.sampler
-                && crate::hwrt::requested()
-                && let Some(console_va) = tlas_va
-                && crate::hwrt::ready()
-                && let Some((host_va, kept, pin)) = crate::hwrt::tlas_for_descriptor(console_va)
-                && let Some(host) = host()
-            {
-                let desc = tlas_srv(host_va);
-                // SAFETY: a slot of this heap and a live host structure.
-                unsafe {
-                    host.device
-                        .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index));
-                }
-                self.put(index);
-                self.clear_twin(index);
-                self.keep_tlas(index, kept, pin);
-                self.quick_is(index, key);
-                drop(held);
-                self.unmake_stale(index, stale);
-                return Some(view);
-            }
-            // (What the slot keeps, kept as soon as it is made: lent by this
-            // thread's cache of made views where it can be, `keep_lent`.)
-            let dst_twin = (index < self.twins.len() as u32).then(|| self.cpu(self.raw + index));
-            // (A sampler's record in a heap of views is not made, and the
-            // slot gets a null view below: [`sampler_in_views`].)
-            let made_in = if later || (!self.sampler && sampler_in_views(&view, "a title slot mirrored")) {
-                MadeIn::None
-            } else if at_once {
-                // (Not from this thread's cache of made views, which a
-                // title thread would begin for a view a frame.)
-                let twin = dst_twin.map(|twin| staged(self.sampler, 1).unwrap_or(twin));
-                let mut keep = |kept: KeepIt<'_>| match kept {
-                    KeepIt::Owned(kept) => self.keep(index, kept),
-                    KeepIt::Lent(kept) => self.keep_ref(index, kept),
-                };
-                if make_twinned_keep(&view, self.at(index), twin, &mut keep) {
-                    MadeIn::Staged
-                } else {
+                // (What the slot keeps, kept as soon as it is made: lent by this
+                // thread's cache of made views where it can be, `keep_lent`.)
+                let dst_twin = (index < self.twins.len() as u32).then(|| self.cpu(self.raw + index));
+                // (A sampler's record in a heap of views is not made, and the
+                // slot gets a null view below: [`sampler_in_views`].)
+                let made_in = if later || (!self.sampler && sampler_in_views(&view, "a title slot mirrored")) {
                     MadeIn::None
-                }
-            } else {
-                made_view_keep(key, &view, self.sampler, self.cpu(index), dst_twin, |kept| match kept {
-                    KeepIt::Owned(kept) => self.keep(index, kept),
-                    KeepIt::Lent(kept) => self.keep_ref(index, kept),
-                })
-            };
-            let made = made_in != MadeIn::None;
-            // ([`waits_gray`]: a texture slot left to wait, or whose texture
-            // cannot be made, shows the gray stand-in rather than nothing;
-            // [`shown_standin`]: so does one that showed a texture until now,
-            // and goes from it to the stand-in and to its new one, not through
-            // black.)
-            let standin = !made
-                && !self.sampler
-                && is_texture_view(&view)
-                && (waits_gray(&view)
-                    || later
-                        && shown_standin()
-                        && shown != 0
-                        && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| is_texture_view(&old)));
-            let already_null = later && !self.sampler && !standin && self.is_null.contains(index);
-            // When a direct-table buffer ring slot is recycled on `for_draw = false`,
-            // `quick`/`made` are cleared so the draw re-commits it cleanly; keeping the
-            // prior live COM resource pinned avoids `keep(None)` -> `AddRef`/`null_for` thrash.
-            let keep_ring_buffer = later
-                && !self.sampler
-                && !standin
-                && view.is_buffer()
-                && self.tabled_lately(index, crate::frame::current())
-                && !self.is_null.contains(index);
-            let skip_null = already_null || keep_ring_buffer;
-            let mut stand = None;
-            if !made && !self.sampler && !skip_null {
-                if standin {
-                    stand = neutral_for(&view, self.at(index));
-                } else {
-                    null_for(&view, self.at(index));
-                }
-            }
-            match made_in {
-                MadeIn::Direct { twinned } => {
-                    self.is_null.remove(index);
-                    #[cfg(feature = "diagnostics")]
-                    if !self.written.is_empty() {
-                        let now = crate::host::coarse_ms() as u32;
-                        if let Some(written) = self.written.get(index as usize) {
-                            written.store(now, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        if twinned
-                            && let Some(written) = self.written.get((self.raw + index) as usize)
-                        {
-                            written.store(now, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                    if twinned {
-                        if let Some(shown) = self.twins.get(index as usize) {
-                            shown.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
+                } else if at_once {
+                    // (Not from this thread's cache of made views, which a
+                    // title thread would begin for a view a frame.)
+                    let twin = dst_twin.map(|twin| staged(self.sampler, 1).unwrap_or(twin));
+                    let mut keep = |kept: KeepIt<'_>| match kept {
+                        KeepIt::Owned(kept) => self.keep(index, kept),
+                        KeepIt::Lent(kept) => self.keep_ref(index, kept),
+                    };
+                    if make_twinned_keep(&view, self.at(index), twin, &mut keep) {
+                        MadeIn::Staged
                     } else {
-                        self.clear_twin(index);
+                        MadeIn::None
+                    }
+                } else {
+                    made_view_keep(key, &view, self.sampler, self.cpu(index), dst_twin, |kept| match kept {
+                        KeepIt::Owned(kept) => self.keep(index, kept),
+                        KeepIt::Lent(kept) => self.keep_ref(index, kept),
+                    })
+                };
+                let made = made_in != MadeIn::None;
+                // ([`waits_gray`]: a texture slot left to wait, or whose texture
+                // cannot be made, shows the gray stand-in rather than nothing;
+                // [`shown_standin`]: so does one that showed a texture until now,
+                // and goes from it to the stand-in and to its new one, not through
+                // black.)
+                let standin = !made
+                    && !self.sampler
+                    && is_texture_view(&view)
+                    && (waits_gray(&view)
+                        || later
+                            && shown_standin()
+                            && shown != 0
+                            && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| is_texture_view(&old)));
+                let already_null = later && !self.sampler && !standin && self.is_null.contains(index);
+                // When a direct-table buffer ring slot is recycled on `for_draw = false`,
+                // `quick`/`made` are cleared so the draw re-commits it cleanly; keeping the
+                // prior live COM resource pinned avoids `keep(None)` -> `AddRef`/`null_for` thrash.
+                let keep_ring_buffer = later
+                    && !self.sampler
+                    && !standin
+                    && view.is_buffer()
+                    && self.tabled_lately(index, crate::frame::current())
+                    && !self.is_null.contains(index);
+                let skip_null = already_null || keep_ring_buffer;
+                let mut stand = None;
+                if !made && !self.sampler && !skip_null {
+                    if standin {
+                        stand = neutral_for(&view, self.at(index));
+                    } else {
+                        null_for(&view, self.at(index));
                     }
                 }
-                MadeIn::Staged => {
-                    self.put(index);
-                    self.twin_made(index, twinned(&view));
-                }
-                MadeIn::None => {
-                    if !skip_null {
-                        if !self.sampler {
-                            self.put(index);
-                            if !standin {
-                                self.is_null.put(index);
+                match made_in {
+                    MadeIn::Direct { twinned } => {
+                        self.is_null.remove(index);
+                        #[cfg(feature = "diagnostics")]
+                        if !self.written.is_empty() {
+                            let now = crate::host::coarse_ms() as u32;
+                            if let Some(written) = self.written.get(index as usize) {
+                                written.store(now, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if twinned
+                                && let Some(written) = self.written.get((self.raw + index) as usize)
+                            {
+                                written.store(now, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
-                        self.clear_twin(index);
-                    }
-                }
-            }
-            if !made {
-                if standin {
-                    self.neutral_given(index, stand.is_some(), texture_shown(shown), Gave::Written);
-                    // (A table's slot waits for the draw that reads it.)
-                    if !for_draw && !self.tabled_lately(index, crate::frame::current()) {
-                        let waiting = FRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        // Wake `victory-textures` proactively mid-frame once a small batch
-                        // of bindless texture writes accumulates, rather than leaving slots
-                        // on grey until the end of the next `sync_heaps` round.
-                        if waiting >= 16 {
-                            fresh_textures(super::view_heap_at);
+                        if twinned {
+                            if let Some(shown) = self.twins.get(index as usize) {
+                                shown.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        } else {
+                            self.clear_twin(index);
                         }
                     }
-                    #[cfg(feature = "diagnostics")]
-                    swapped(index, shown, key, "written");
+                    MadeIn::Staged => {
+                        self.put(index);
+                        self.twin_made(index, twinned(&view));
+                    }
+                    MadeIn::None => {
+                        if !skip_null {
+                            if !self.sampler {
+                                self.put(index);
+                                if !standin {
+                                    self.is_null.put(index);
+                                }
+                            }
+                            self.clear_twin(index);
+                        }
+                    }
                 }
-                if !skip_null {
-                    self.keep(index, stand);
+                if !made {
+                    if standin {
+                        self.neutral_given(index, stand.is_some(), texture_shown(shown), Gave::Written);
+                        // (A table's slot waits for the draw that reads it.)
+                        if !for_draw && !self.tabled_lately(index, crate::frame::current()) {
+                            let waiting = FRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            // Wake `victory-textures` proactively mid-frame once a small batch
+                            // of bindless texture writes accumulates, rather than leaving slots
+                            // on grey until the end of the next `sync_heaps` round.
+                            if waiting >= 16 {
+                                fresh_textures(super::view_heap_at);
+                            }
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        swapped(index, shown, key, "written");
+                    }
+                    if !skip_null {
+                        self.keep(index, stand);
+                    }
                 }
-            }
-            self.quick_is(index, if later { 0 } else { key });
-            drop(held);
-            self.unmake_stale(index, stale);
-            // What it views is brought up to date with the submissions
-            // that follow.
-            if at_once && made {
-                crate::tablewrite::made(handle, key);
+                self.quick_is(index, if later { 0 } else { key });
+                drop(held);
+                self.unmake_stale(index, stale);
+                // What it views is brought up to date with the submissions
+                // that follow.
+                if at_once && made {
+                    crate::tablewrite::made(handle, key);
+                }
+                break;
             }
         }
         Some(view)

@@ -1446,13 +1446,16 @@ impl Batch {
         let started = track_time.then(std::time::Instant::now);
         let copy_sum_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         due.retain(|(shadow, from, to)| !shadow.nothing_new_fast(*from, *to - *from));
+        let mut guard_started_elapsed_us = 0u64;
         let _soft_preguarded = if !due.is_empty() {
             let sr: Vec<(usize, usize)> = due.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
             if !sr.is_empty() {
                 let guard_started = track_time.then(std::time::Instant::now);
                 let guard = crate::soft::guard_views_ranges_scoped(&sr);
                 if let Some(guard_started) = guard_started {
-                    SOFT_GUARD_US.fetch_add(guard_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    let g_us = guard_started.elapsed().as_micros() as u64;
+                    guard_started_elapsed_us = g_us;
+                    SOFT_GUARD_US.fetch_add(g_us, Ordering::Relaxed);
                 }
                 due.retain(|(shadow, from, to)| !shadow.nothing_new_fast(*from, *to - *from));
                 Some(guard)
@@ -1485,9 +1488,10 @@ impl Batch {
                 });
             }
         }
-        // The time counted is the time it took, not the threads' sum.
+        // The time counted is the time it took, not the threads' sum (excluding pre-guarding).
         if let Some(started) = started {
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let guard_us = guard_started_elapsed_us;
+            PREPARING[0].fetch_add((started.elapsed().as_micros() as u64).saturating_sub(guard_us), Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -1860,11 +1864,53 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize, initial_fail
         // wholly-uncommitted or wholly-committed private VADs, and mapped views.
         match crate::watch::query_region_addr(at_usize) {
             None => {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::Unmapped, remaining as u64);
-                // SAFETY: writable host destination.
-                unsafe { to.write_bytes(0, remaining) };
-                return;
+                // `at` lies outside tracked reserved/committed VADs (e.g. a `MEM_FREE` gap).
+                // Query `VirtualQuery` once to find only this gap's end instead of
+                // zeroing the entire tail `remaining`, in case live allocations follow.
+                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: bounded Win32 query on untracked gap.
+                let q = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
+                if q != size_of_val(&info) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::Unmapped, remaining as u64);
+                    // SAFETY: writable host destination.
+                    unsafe { to.write_bytes(0, remaining) };
+                    return;
+                }
+                let n = (info.BaseAddress as usize)
+                    .saturating_add(info.RegionSize)
+                    .saturating_sub(at_usize)
+                    .min(remaining)
+                    .max(4096usize.min(remaining));
+                if info.State != MEM_COMMIT || (info.Protect & PAGE_NOACCESS) != 0 {
+                    if crate::soft::any(at_usize, at_usize + n) {
+                        for_pieces(at_usize, n, 64 << 10, |piece, k| {
+                            let into = to.wrapping_add(piece - at_usize);
+                            if crate::soft::any(piece, piece + k) {
+                                if !read(piece as *const u8, into, k) {
+                                    read_pieces(piece as *const u8, into, k, true);
+                                }
+                            } else {
+                                // SAFETY: writable host destination.
+                                unsafe { into.write_bytes(0, k) };
+                            }
+                        });
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+                        // SAFETY: writable host destination.
+                        unsafe { to.write_bytes(0, n) };
+                    }
+                    offset += n;
+                    continue;
+                }
+                if read(at, to, n) {
+                    offset += n;
+                    continue;
+                }
+                read_pieces(at, to, n, n <= (64 << 10));
+                offset += n;
+                continue;
             }
             Some(region) => {
                 let n = region
@@ -1907,7 +1953,7 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize, initial_fail
                             continue;
                         }
                         already_failed = true;
-                        let piece_limit = if is_mapped { 4 << 20 } else { 512 << 10 };
+                        let piece_limit = 512 << 10;
                         if n <= piece_limit {
                             read_pieces(at, to, n, already_failed && n <= (64 << 10));
                             offset += n;
@@ -1986,8 +2032,24 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize, initial_fail
 pub(super) fn read_pieces(src: *const u8, dst: *mut u8, len: usize, initial_failed: bool) {
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros for what cannot be read.
-    for_pieces(src as usize, len, 64 << 10, |at, n| {
-        let to = dst.wrapping_add(at - src as usize);
+    let src_end = (src as usize).saturating_add(len);
+    let mut skip_until = 0usize;
+    for_pieces(src as usize, len, 64 << 10, |mut at, mut n| {
+        let mut to = dst.wrapping_add(at - src as usize);
+        if at < skip_until {
+            let z = (skip_until - at).min(n);
+            if !crate::soft::any(at, at + z) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::Unmapped, z as u64);
+                zero(to, z);
+                if z == n {
+                    return;
+                }
+                at += z;
+                to = to.wrapping_add(z);
+                n -= z;
+            }
+        }
         if n == (64 << 10)
             && (at & ((64 << 10) - 1)) == 0
             && !crate::soft::any(at, at + n)
@@ -2002,43 +2064,45 @@ pub(super) fn read_pieces(src: *const u8, dst: *mut u8, len: usize, initial_fail
         if piece_failed {
             let mut zeroed = 0usize;
             if !crate::soft::any(at, at + n) {
-                let whole_hole = match crate::watch::query_region_addr(at) {
-                    None => true,
-                    Some(region) => {
-                        let reg_end = region.allocation_base.saturating_add(region.region_size);
-                        let is_placeholder = region.region_type & crate::watch::REGION_PLACEHOLDER != 0;
-                        let is_uncommitted_private =
-                            region.region_type & crate::watch::REGION_PRIVATE != 0 && region.commit_size == 0;
-                        let is_uncommitted_mapped =
-                            region.region_type & crate::watch::REGION_MAPPED_PAGEFILE != 0 && region.commit_size == 0;
-                        reg_end >= at.saturating_add(n)
-                            && (is_placeholder || is_uncommitted_private || is_uncommitted_mapped)
-                    }
-                };
-                if whole_hole {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-                    zero(to, n);
-                    return;
-                }
-                use windows_sys::Win32::System::Memory::{
-                    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
-                };
-                let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-                // SAFETY: bounded query on one failed <=64 KiB piece; fills `mbi`.
-                let queried = unsafe { VirtualQuery(at as *const _, &mut mbi, size_of_val(&mbi)) };
-                if queried == size_of_val(&mbi)
-                    && (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)
-                {
-                    let z = (mbi.BaseAddress as usize)
-                        .saturating_add(mbi.RegionSize)
-                        .saturating_sub(at)
-                        .min(n);
-                    if z > 0 {
+                if let Some(region) = crate::watch::query_region_addr(at) {
+                    let reg_end = region.allocation_base.saturating_add(region.region_size);
+                    let is_placeholder = region.region_type & crate::watch::REGION_PLACEHOLDER != 0;
+                    let is_uncommitted_private =
+                        region.region_type & crate::watch::REGION_PRIVATE != 0 && region.commit_size == 0;
+                    let is_uncommitted_mapped =
+                        region.region_type & crate::watch::REGION_MAPPED_PAGEFILE != 0 && region.commit_size == 0;
+                    if reg_end >= at.saturating_add(n)
+                        && (is_placeholder || is_uncommitted_private || is_uncommitted_mapped)
+                    {
+                        skip_until = skip_until.max(reg_end);
                         #[cfg(feature = "diagnostics")]
-                        crate::copystat::add(crate::copystat::C::Unmapped, z as u64);
-                        zero(to, z);
-                        zeroed = z;
+                        crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+                        zero(to, n);
+                        return;
+                    }
+                }
+                // Only query `VirtualQuery` once when at least 128 KiB remains so we
+                // can skip the entire contiguous uncommitted span via `skip_until`
+                // without calling `VirtualQuery` per 64 KiB piece.
+                if src_end.saturating_sub(at) >= (128 << 10) {
+                    use windows_sys::Win32::System::Memory::{
+                        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+                    };
+                    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                    // SAFETY: once-per-uncommitted-region Win32 query on remaining >= 128 KiB tail.
+                    let queried = unsafe { VirtualQuery(at as *const _, &mut mbi, size_of_val(&mbi)) };
+                    if queried == size_of_val(&mbi)
+                        && (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)
+                    {
+                        let reg_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+                        skip_until = skip_until.max(reg_end);
+                        let z = reg_end.saturating_sub(at).min(n);
+                        if z > 0 {
+                            #[cfg(feature = "diagnostics")]
+                            crate::copystat::add(crate::copystat::C::Unmapped, z as u64);
+                            zero(to, z);
+                            zeroed = z;
+                        }
                     }
                 }
             }
@@ -2500,6 +2564,27 @@ mod read_sparse_tests {
         assert!(dst[2 * PAGE..].iter().all(|&b| b == 0), "trailing hole must zero-fill");
 
         // SAFETY: releases our test reservation.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn read_sparse_across_unallocated_gap_preserves_trailing_live_allocation() {
+        const PAGE: usize = 64 << 10;
+        // SAFETY: reserve 4 contiguous 64 KiB pages (untracked in `watch::REGIONS`, so
+        // `query_region_addr` returns `None`) and commit only the trailing page so
+        // `read_sparse` must advance past the gap rather than zeroing the entire tail.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
+        assert!(!base.is_null());
+        let tail = unsafe { VirtualAlloc(base.add(3 * PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert_eq!(tail, unsafe { base.add(3 * PAGE) });
+        unsafe { std::ptr::write_bytes(tail, 0xA7, PAGE) };
+
+        let mut dst = vec![0xFFu8; 4 * PAGE];
+        read_sparse(base.cast_const(), dst.as_mut_ptr(), dst.len(), false);
+        assert!(dst[..3 * PAGE].iter().all(|&b| b == 0), "leading reserved gap zeroed");
+        assert!(dst[3 * PAGE..].iter().all(|&b| b == 0xA7), "trailing committed tail copied");
+
+        // SAFETY: releases test reservation.
         unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }
 }

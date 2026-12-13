@@ -891,15 +891,7 @@ fn dyn_release_queue() -> &'static std::sync::Arc<DynReleaseQueue> {
         let q = queue.clone();
         let _ = std::thread::Builder::new().name("victory-dyn-release".into()).spawn(move || {
             #[cfg(windows)]
-            {
-                use windows_sys::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-                };
-                // SAFETY: raises this worker thread's own priority so it is never
-                // preempted while releasing dynamic descriptor chunks or sweeping slots.
-                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-                crate::cores::keep_on_other_cores("victory-dyn-release");
-            }
+            crate::cores::keep_on_other_cores("victory-dyn-release");
             loop {
                 let job = {
                     let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -5502,6 +5494,7 @@ impl State {
                         && crate::resource::alias_of(resource).is_none();
                     let prep = if non_alias_texture {
                         if crate::texture::ahead::pending(resource) {
+                            tells.tell(index, write, Told::Later(frame, 1));
                             continue;
                         }
                         if crate::texture::handed_staged_full() {
@@ -5533,6 +5526,7 @@ impl State {
                     prepared_used = Some(prep.clone());
                 } else {
                     if handed_back && crate::texture::ahead::pending(resource) {
+                        tells.tell(index, write, Told::Later(frame, 1));
                         continue;
                     }
                     if let Some(view) = &view {

@@ -383,14 +383,14 @@ impl<W> State<W> {
 /// Auto-reset Win32 event paired with a thread-local high-resolution waitable
 /// timer so `STOOD_VALUE` waits wake in microseconds on `push`/`wake`/`drain`
 /// instead of sleeping blindly for up to 250 us.
-struct WakeEvent(OnceLock<usize>);
+pub(crate) struct WakeEvent(OnceLock<usize>);
 
 impl WakeEvent {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(OnceLock::new())
     }
 
-    fn raw(&self) -> usize {
+    pub(crate) fn raw(&self) -> usize {
         *self.0.get_or_init(|| {
             use windows_sys::Win32::System::Threading::CreateEventW;
             // SAFETY: unnamed auto-reset event, initially non-signaled.
@@ -399,7 +399,7 @@ impl WakeEvent {
         })
     }
 
-    fn signal(&self) {
+    pub(crate) fn signal(&self) {
         if let Some(&h) = self.0.get()
             && h != 0
         {
@@ -410,7 +410,7 @@ impl WakeEvent {
         }
     }
 
-    fn wait_high_res_us(&self, us: u64) {
+    pub(crate) fn wait_high_res_us(&self, us: u64) {
         sleep_high_res_or_event_us(us, self.raw());
     }
 }

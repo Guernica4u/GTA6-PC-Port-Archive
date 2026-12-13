@@ -1024,6 +1024,7 @@ pub(crate) fn replace_soft_views_batch(
         gone_bases: Vec<usize>,
         frags: Vec<(usize, usize, usize, u64)>,
         removed_subranges: Vec<(usize, usize)>,
+        in_place_items: Vec<bool>,
     }
     impl ReplaceScratch {
         fn reset_capped(&mut self) {
@@ -1066,6 +1067,10 @@ pub(crate) fn replace_soft_views_batch(
             self.removed_subranges.clear();
             if self.removed_subranges.capacity() > 8192 {
                 self.removed_subranges.shrink_to(8192);
+            }
+            self.in_place_items.clear();
+            if self.in_place_items.capacity() > 8192 {
+                self.in_place_items.shrink_to(8192);
             }
         }
     }
@@ -1226,6 +1231,14 @@ pub(crate) fn replace_soft_views_batch(
                 let need = 65_536usize.saturating_sub(v.pages.len());
                 v.pages.reserve(need);
             }
+            let items_sorted = items.len() <= 1 || items.windows(2).all(|w| w[0].0 < w[1].0);
+            if items_sorted && !items.is_empty() && !v.views.is_empty() && !s.merged_unmap.is_empty() {
+                s.in_place_items.resize(items.len(), false);
+                s.in_place_items.fill(false);
+            }
+            let mut clear_bits = ShownWordAccum::new(&SHOWN_BITS, false);
+            let mut clear_starts = ShownWordAccum::new(&SHOWN_STARTS, false);
+            let mut frag_starts = ShownWordAccum::new(&SHOWN_STARTS, true);
             if !v.views.is_empty() && !s.merged_unmap.is_empty() {
                 s.gone_bases.clear();
                 for &(u_from, u_stop) in &s.merged_unmap {
@@ -1243,7 +1256,7 @@ pub(crate) fn replace_soft_views_batch(
                 s.gone_bases.dedup();
                 for base_idx in 0..s.gone_bases.len() {
                     let base = s.gone_bases[base_idx];
-                    let Some((bytes, section, offset)) = v.views.remove(&base) else {
+                    let Some(&(bytes, section, offset)) = v.views.get(&base) else {
                         continue;
                     };
                     let base_end = base.saturating_add(bytes);
@@ -1270,28 +1283,48 @@ pub(crate) fn replace_soft_views_batch(
                     if cursor < base_end {
                         s.frags.push((cursor, base_end - cursor, section, offset + (cursor - base) as u64));
                     }
-                    // Preserve un-unmapped prefix/gap/suffix slices of coalesced views without mutating their `v.pages` entries.
-                    for &(f_at, f_len, f_sec, f_off) in &s.frags {
-                        v.views.insert(f_at, (f_len, f_sec, f_off));
-                    }
-                    let exact_subranges = is_k64_trackable(base, bytes)
-                        && s.frags.iter().all(|&(fa, fl, _, _)| is_k64_trackable(fa, fl))
-                        && s.removed_subranges
-                            .iter()
-                            .all(|&(rf, rs)| rf < rs && is_k64_trackable(rf, rs - rf));
-                    if exact_subranges {
-                        for &(r_from, r_stop) in &s.removed_subranges {
-                            SHOWN_BITS.set_page_range(r_from / K64, r_stop / K64, false);
-                            SHOWN_STARTS.set_page_range(r_from / K64, r_stop / K64, false);
-                        }
-                        for &(f_at, _, _, _) in &s.frags {
-                            let f_p = f_at / K64;
-                            SHOWN_STARTS.set_page_range(f_p, f_p + 1, true);
+                    let in_place_idx = if items_sorted && !items.is_empty() && s.frags.is_empty() && is_k64_trackable(base, bytes) {
+                        items
+                            .binary_search_by_key(&base, |&(at, _, _, _)| at)
+                            .ok()
+                            .filter(|&idx| items[idx].1 == bytes && !s.in_place_items[idx])
+                    } else {
+                        None
+                    };
+                    if let Some(idx) = in_place_idx {
+                        s.in_place_items[idx] = true;
+                        let (_, _, new_sec, new_off) = items[idx];
+                        if let Some(slot) = v.views.get_mut(&base) {
+                            *slot = (bytes, new_sec, new_off);
                         }
                     } else {
-                        shown_bits_note_remove(base, bytes);
-                        for &(f_at, f_len, _, _) in &s.frags {
-                            shown_bits_note_insert(f_at, f_len);
+                        let _ = v.views.remove(&base);
+                        // Preserve un-unmapped prefix/gap/suffix slices of coalesced views without mutating their `v.pages` entries.
+                        for &(f_at, f_len, f_sec, f_off) in &s.frags {
+                            v.views.insert(f_at, (f_len, f_sec, f_off));
+                        }
+                        let exact_subranges = is_k64_trackable(base, bytes)
+                            && s.frags.iter().all(|&(fa, fl, _, _)| is_k64_trackable(fa, fl))
+                            && s.removed_subranges
+                                .iter()
+                                .all(|&(rf, rs)| rf < rs && is_k64_trackable(rf, rs - rf));
+                        if exact_subranges {
+                            for &(r_from, r_stop) in &s.removed_subranges {
+                                clear_bits.push_page_range(r_from / K64, r_stop / K64);
+                                clear_starts.push_page_range(r_from / K64, r_stop / K64);
+                            }
+                            for &(f_at, _, _, _) in &s.frags {
+                                let f_p = f_at / K64;
+                                frag_starts.push_page_range(f_p, f_p + 1);
+                            }
+                        } else {
+                            clear_bits.flush();
+                            clear_starts.flush();
+                            frag_starts.flush();
+                            shown_bits_note_remove(base, bytes);
+                            for &(f_at, f_len, _, _) in &s.frags {
+                                shown_bits_note_insert(f_at, f_len);
+                            }
                         }
                     }
                     for &(r_from, r_stop) in &s.removed_subranges {
@@ -1309,6 +1342,9 @@ pub(crate) fn replace_soft_views_batch(
                     }
                 }
             }
+            clear_bits.flush();
+            clear_starts.flush();
+            frag_starts.flush();
             flush_bulk_removals(
                 &mut v.pages,
                 &mut v.pages_twice,
@@ -1318,31 +1354,50 @@ pub(crate) fn replace_soft_views_batch(
                 immediate_solo_unmap,
             );
             flush_removed_addrs(&mut s.removed_addrs, &mut s.forget_pages);
-            for &(at, len, section, offset) in items {
-                if let Some((bytes, old_section, old_offset)) = v.views.insert(at, (len, section, offset)) {
-                    shown_bits_note_remove(at, bytes);
-                    let mut state = RemoveViewState {
-                        pages: &mut v.pages,
-                        pages_twice: &mut v.pages_twice,
-                        old_alias_pages: &mut old_alias_pages,
-                        removed_addrs: &mut s.removed_addrs,
-                        dirty_alias_keys: &mut s.dirty_alias_keys,
-                        bulk_removals: &mut s.bulk_removals,
-                        forget_pages: &mut s.forget_pages,
-                        immediate_solo_unmap: false,
-                    };
-                    remove_view_pages_in(&mut state, at, at, at.saturating_add(bytes), old_section, old_offset);
-                    flush_bulk_removals(
-                        &mut v.pages,
-                        &mut v.pages_twice,
-                        &mut s.bulk_removals,
-                        &mut s.dirty_alias_keys,
-                        &mut s.forget_pages,
-                        false,
-                    );
-                    flush_removed_addrs(&mut s.removed_addrs, &mut s.forget_pages);
+            let mut add_bits = ShownWordAccum::new(&SHOWN_BITS, true);
+            let mut add_starts = ShownWordAccum::new(&SHOWN_STARTS, true);
+            let mut clear_ins_starts = ShownWordAccum::new(&SHOWN_STARTS, false);
+            for (item_idx, &(at, len, section, offset)) in items.iter().enumerate() {
+                let in_place = s.in_place_items.get(item_idx).copied().unwrap_or(false);
+                if !in_place {
+                    if let Some((bytes, old_section, old_offset)) = v.views.insert(at, (len, section, offset)) {
+                        clear_ins_starts.flush();
+                        add_bits.flush();
+                        add_starts.flush();
+                        shown_bits_note_remove(at, bytes);
+                        let mut state = RemoveViewState {
+                            pages: &mut v.pages,
+                            pages_twice: &mut v.pages_twice,
+                            old_alias_pages: &mut old_alias_pages,
+                            removed_addrs: &mut s.removed_addrs,
+                            dirty_alias_keys: &mut s.dirty_alias_keys,
+                            bulk_removals: &mut s.bulk_removals,
+                            forget_pages: &mut s.forget_pages,
+                            immediate_solo_unmap: false,
+                        };
+                        remove_view_pages_in(&mut state, at, at, at.saturating_add(bytes), old_section, old_offset);
+                        flush_bulk_removals(
+                            &mut v.pages,
+                            &mut v.pages_twice,
+                            &mut s.bulk_removals,
+                            &mut s.dirty_alias_keys,
+                            &mut s.forget_pages,
+                            false,
+                        );
+                        flush_removed_addrs(&mut s.removed_addrs, &mut s.forget_pages);
+                    }
+                    if is_k64_trackable(at, len) {
+                        let first = at / K64;
+                        let end = (at + len) / K64;
+                        add_bits.push_page_range(first, end);
+                        add_starts.push_page_range(first, first + 1);
+                        if first + 1 < end {
+                            clear_ins_starts.push_page_range(first + 1, end);
+                        }
+                    } else {
+                        SHOWN_SUBPAGE_VIEWS.fetch_add(1, Ordering::Release);
+                    }
                 }
-                shown_bits_note_insert(at, len);
                 for k in 0..len.div_ceil(K64) {
                     let page_at = at + k * K64;
                     let page_off = offset + (k * K64) as u64;
@@ -1382,6 +1437,9 @@ pub(crate) fn replace_soft_views_batch(
                     }
                 }
             }
+            clear_ins_starts.flush();
+            add_bits.flush();
+            add_starts.flush();
             if !s.quiet_peer_keys.is_empty() {
                 s.quiet_peer_keys.sort_unstable();
                 s.quiet_peer_keys.dedup();
@@ -1908,6 +1966,53 @@ impl ShownBits {
 
 static SHOWN_BITS: ShownBits = ShownBits([const { AtomicPtr::new(std::ptr::null_mut()) }; SHOWN_PIECES]);
 static SHOWN_STARTS: ShownBits = ShownBits([const { AtomicPtr::new(std::ptr::null_mut()) }; SHOWN_PIECES]);
+
+struct ShownWordAccum {
+    bits: &'static ShownBits,
+    set: bool,
+    cur_word: usize,
+    mask: u64,
+}
+
+impl ShownWordAccum {
+    fn new(bits: &'static ShownBits, set: bool) -> Self {
+        Self { bits, set, cur_word: usize::MAX, mask: 0 }
+    }
+
+    fn flush(&mut self) {
+        if self.mask != 0 {
+            if let Some(word) = self.bits.word(self.cur_word, self.set) {
+                if self.set {
+                    word.fetch_or(self.mask, Ordering::Release);
+                } else {
+                    word.fetch_and(!self.mask, Ordering::Release);
+                }
+            }
+            self.mask = 0;
+        }
+    }
+
+    fn push_page_range(&mut self, first_page: usize, end_page: usize) {
+        if first_page >= end_page || end_page > SHOWN_MAX_PAGES {
+            return;
+        }
+        let mut page = first_page;
+        while page < end_page {
+            let word_idx = page / 64;
+            if self.cur_word != word_idx {
+                self.flush();
+                self.cur_word = word_idx;
+            }
+            let bit_lo = page % 64;
+            let word_end_page = (word_idx + 1) * 64;
+            let bit_hi = end_page.min(word_end_page) - word_idx * 64;
+            let count = bit_hi - bit_lo;
+            let mask = if count == 64 { u64::MAX } else { ((1u64 << count) - 1) << bit_lo };
+            self.mask |= mask;
+            page = word_end_page;
+        }
+    }
+}
 static SHOWN_SUBPAGE_VIEWS: AtomicUsize = AtomicUsize::new(0);
 static SHOWN_VIEW_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -3719,5 +3824,60 @@ pub(crate) mod tests {
         );
         views_gone(base, 2 * K64);
         assert_eq!(shown_bytes(base, 2 * K64), None);
+    }
+
+    #[test]
+    fn replace_soft_views_batch_inplace_same_va_and_partial_preserve_bitmaps_and_aliases() {
+        let _one = crate::watch::one_test_at_a_time();
+        let base = 0x7_e000_0000usize;
+        let peer = 0x7_e100_0000usize;
+        let sec_old = 95usize;
+        let sec_new = 96usize;
+        let sec_split = 97usize;
+        let p0 = base / K64;
+
+        // Register a peer view at `peer` for `sec_new` page 0, plus initial multi-page views at `base`.
+        replace_soft_views_batch(
+            &[],
+            &[
+                (peer, K64, sec_new, 0),
+                (base, 3 * K64, sec_old, 0),
+                (base + 3 * K64, 2 * K64, sec_split, 0),
+            ],
+        );
+        assert!(SHOWN_STARTS.is_page_set(p0));
+        assert!(!SHOWN_STARTS.is_page_set(p0 + 1));
+        assert!(SHOWN_STARTS.is_page_set(p0 + 3));
+
+        // Exact same-VA replacement of `[base, base + 3*K64)` (in-place update of `v.views`, keeps `SHOWN_BITS`/`SHOWN_STARTS` intact)
+        // paired with a partial replacement on `[base + 3*K64, base + 4*K64)` (splits old `[p0+3, p0+5)` and marks `p0+4` as a new start).
+        let (old_aliases, peer_runs) = replace_soft_views_batch(
+            &[(base, 4 * K64)],
+            &[
+                (base, 3 * K64, sec_new, 0),
+                (base + 3 * K64, K64, sec_new, 3 * K64 as u64),
+            ],
+        );
+        assert!(old_aliases.is_empty());
+        assert_eq!(peer_runs, vec![(peer, K64)]);
+        assert_eq!(cover(base, 3 * K64), Cover::Run(sec_new, 0));
+        assert_eq!(cover(base + 3 * K64, K64), Cover::Run(sec_new, 3 * K64 as u64));
+        assert_eq!(cover(base + 4 * K64, K64), Cover::Run(sec_split, K64 as u64));
+        assert!(SHOWN_BITS.is_page_set(p0));
+        assert!(SHOWN_BITS.is_page_set(p0 + 2));
+        assert!(SHOWN_STARTS.is_page_set(p0));
+        assert!(!SHOWN_STARTS.is_page_set(p0 + 1));
+        assert!(!SHOWN_STARTS.is_page_set(p0 + 2));
+        assert!(SHOWN_STARTS.is_page_set(p0 + 3));
+        assert!(SHOWN_STARTS.is_page_set(p0 + 4));
+        assert_eq!(alias_of(base), Alias::One(peer));
+        assert_eq!(alias_of(peer), Alias::One(base));
+        assert_eq!(alias_of(base + K64), Alias::Alone);
+
+        // Cleanup old mappings.
+        views_gone(base, 5 * K64);
+        views_gone(peer, K64);
+        assert_eq!(shown_bytes(base, 5 * K64), None);
+        assert_eq!(shown_bytes(peer, K64), None);
     }
 }

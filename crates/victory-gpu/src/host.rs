@@ -932,12 +932,16 @@ fn sweep() {
         if !full_due {
             let memory = host().and_then(|h| h.video_memory());
             crate::pool::room(memory);
-            let more_drain = crate::resource::let_go_idle(memory);
+            let (more_drain, evicted_bytes) = crate::resource::let_go_idle(memory);
             CONTINUE_DRAIN.store(more_drain, Ordering::Release);
-            if more_drain
-                && !crate::vram::has_wanted()
-                && memory.is_some_and(|[b, u, ..]| u < b / 100 * (target_pct + 4))
-            {
+            let streak_ok = !crate::vram::has_wanted()
+                && more_drain
+                && memory.is_some_and(|[b, u, ..]| {
+                    b > 0
+                        && (u < b / 100 * (target_pct + 4)
+                            || (evicted_bytes < (16 << 20) && u < b / 100 * (target_pct + 7)))
+                });
+            if streak_ok {
                 DRAIN_STREAK.fetch_add(1, Ordering::Relaxed);
             } else {
                 DRAIN_STREAK.store(0, Ordering::Relaxed);
@@ -980,7 +984,8 @@ fn sweep() {
         }
         crate::pool::room(memory);
         let over_target = memory.is_some_and(|[budget, used, ..]| used > budget / 100 * target_pct);
-        let over_target_trim = memory.is_some_and(|[budget, used, ..]| used > budget / 100 * (target_pct + 2));
+        let over_target_trim = memory.is_some_and(|[budget, used, ..]| used > budget / 100 * (target_pct + 4))
+            || crate::vram::has_wanted();
         if over_target_trim {
             crate::shadow::trim_mapped_card_spare();
             crate::shadow::trim_card_uav_pool();
@@ -1000,12 +1005,16 @@ fn sweep() {
         if over_target || crate::commit::low() || crate::residency::pressured() {
             crate::texture::trim_through();
         }
-        let more_drain = crate::resource::let_go_idle(memory);
+        let (more_drain, evicted_bytes) = crate::resource::let_go_idle(memory);
         CONTINUE_DRAIN.store(more_drain, Ordering::Release);
-        if more_drain
-            && !crate::vram::has_wanted()
-            && memory.is_some_and(|[b, u, ..]| u < b / 100 * (target_pct + 4))
-        {
+        let streak_ok = !crate::vram::has_wanted()
+            && more_drain
+            && memory.is_some_and(|[b, u, ..]| {
+                b > 0
+                    && (u < b / 100 * (target_pct + 4)
+                        || (evicted_bytes < (16 << 20) && u < b / 100 * (target_pct + 7)))
+            });
+        if streak_ok {
             DRAIN_STREAK.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAIN_STREAK.store(0, Ordering::Relaxed);

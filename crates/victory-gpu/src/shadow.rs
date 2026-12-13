@@ -8608,8 +8608,8 @@ impl Shadow {
         }
         let len = self.len as usize;
         let filter = self.filter.get_or_init(|| (0..len.div_ceil(BLOCK)).map(|_| AtomicU64::new(0)).collect());
-        let mut raw_epoch = self.filter_epoch.load(Ordering::Acquire);
-        let mut epoch = filter_epoch_key(raw_epoch);
+        let raw_epoch = self.filter_epoch.load(Ordering::Acquire);
+        let epoch = filter_epoch_key(raw_epoch);
         let (mut same, mut sent, mut wrong) = (0u64, 0u64, 0u64);
         // The runs actually written: only their pieces leave a kept snapshot.
         let mut written: Vec<(usize, usize)> = Vec::new();
@@ -8775,7 +8775,7 @@ impl Shadow {
             if from < aligned_from {
                 run_title_range(from, aligned_from, raw_epoch, epoch, &mut same, &mut sent, &mut wrong, &mut written);
             }
-            let (aborted, any_soft_done) = SUB_RUNS.with_borrow_mut(|sub_runs| {
+            let any_soft_done = SUB_RUNS.with_borrow_mut(|sub_runs| {
                 sub_runs.clear();
                 if all_soft {
                     sub_runs.push((1u8, aligned_from, aligned_to));
@@ -8853,7 +8853,6 @@ impl Shadow {
                     push_written(written, seg_off + run_off, seg_off + run_off + run_bytes);
                 }
             };
-            let mut aborted = false;
             let mut any_soft_done = false;
             for &(run_kind, r_from, r_to) in sub_runs.iter() {
                 if run_kind == 0u8 {
@@ -8868,6 +8867,10 @@ impl Shadow {
                     continue;
                 }
                 let base_first = r_from - start;
+                let written_mark = written.len();
+                let prev_last = written.last().copied();
+                let same_mark = same;
+                let sent_mark = sent;
                 let visit_res = FAST_PENDING.with_borrow_mut(|fast_pending| {
                     crate::soft::visit_read_all(r_from, r_to - r_from, &mut |off, data_opt, n| {
                         let seg_off = base_first + off;
@@ -8990,17 +8993,25 @@ impl Shadow {
                 match visit_res {
                     Some(true) => any_soft_done = true,
                     Some(false) => {
-                        // Remap race mid-visit: invalidate any hashes stored before abort and
-                        // fall back cleanly to the staging path with a fresh epoch.
-                        self.unfiltered();
-                        raw_epoch = self.filter_epoch.load(Ordering::Acquire);
-                        epoch = filter_epoch_key(raw_epoch);
-                        same = 0;
-                        sent = 0;
-                        wrong = 0;
-                        written.clear();
-                        aborted = true;
-                        break;
+                        // Remap race mid-visit on this sub-run only: roll back this sub-run's
+                        // partial counters/written spans, clear only its filter blocks, and
+                        // fall back cleanly via `run_title_range` without resetting `filter_epoch`
+                        // or aborting sibling sub-runs.
+                        written.truncate(written_mark);
+                        if let Some(prev) = prev_last
+                            && let Some(last) = written.last_mut()
+                        {
+                            *last = prev;
+                        }
+                        same = same_mark;
+                        sent = sent_mark;
+                        let block_from = (r_from - start) / BLOCK;
+                        let block_to = ((r_to - start) / BLOCK).min(filter.len());
+                        for pb in block_from..block_to {
+                            filter[pb].store(0, Ordering::Relaxed);
+                        }
+                        run_title_range(r_from, r_to, raw_epoch, epoch, &mut same, &mut sent, &mut wrong, &mut written);
+                        any_soft_done = true;
                     }
                     None => {
                         if split_mixed {
@@ -9012,9 +9023,9 @@ impl Shadow {
             if sub_runs.capacity() > 4096 {
                 sub_runs.shrink_to(4096);
             }
-            (aborted, any_soft_done)
+            any_soft_done
             });
-            zero_copy_done = !aborted && (any_soft_done || split_mixed);
+            zero_copy_done = any_soft_done || split_mixed;
             if zero_copy_done && aligned_to < to {
                 run_title_range(aligned_to, to, raw_epoch, epoch, &mut same, &mut sent, &mut wrong, &mut written);
             }
@@ -13447,33 +13458,58 @@ mod copy_filter_tests {
         assert_eq!(a.0, b.0);
     }
 
-    #[test]
-    fn copy_filtered_peels_unaligned_head_and_tail_on_soft_pages() {
-        static TEST_SOFT_VISIT: std::sync::Mutex<Option<(usize, usize, usize)>> =
-            std::sync::Mutex::new(None);
-        fn test_visit_soft(
-            at: usize,
-            len: usize,
-            visit: &mut dyn FnMut(usize, Option<&[u8]>, usize),
-        ) -> usize {
+    struct TestSoftVisit {
+        base: usize,
+        end: usize,
+        calls: usize,
+        abort_range: Option<(usize, usize)>,
+        abort_after_bytes: usize,
+    }
+
+    static TEST_SOFT_VISIT: std::sync::Mutex<Option<TestSoftVisit>> = std::sync::Mutex::new(None);
+
+    fn shared_test_visit_soft(
+        at: usize,
+        len: usize,
+        visit: &mut dyn FnMut(usize, Option<&[u8]>, usize),
+    ) -> usize {
+        let (ret_len, partial) = {
             let mut guard = TEST_SOFT_VISIT.lock().unwrap();
-            let Some((base, end, calls)) = guard.as_mut() else {
+            let Some(state) = guard.as_mut() else {
                 return 0;
             };
             let Some(at_end) = at.checked_add(len) else {
                 return 0;
             };
-            if at < *base || at_end > *end {
+            if at < state.base || at_end > state.end {
                 return 0;
             }
-            *calls += 1;
-            // SAFETY: `at..at+len` lies inside the committed VirtualAlloc test buffer
+            state.calls += 1;
+            let partial = if let Some((a_lo, a_hi)) = state.abort_range
+                && at < a_hi
+                && at_end > a_lo
+            {
+                Some(state.abort_after_bytes.min(len))
+            } else {
+                None
+            };
+            (partial.unwrap_or(len), partial.is_some())
+        };
+        if ret_len > 0 {
+            // SAFETY: `at..at+ret_len` lies inside the committed VirtualAlloc test buffer
             // protected by `one_test_at_a_time()` until the test guard drops.
-            let slice = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
-            visit(0, Some(slice), len);
-            len
+            let slice = unsafe { std::slice::from_raw_parts(at as *const u8, ret_len) };
+            visit(0, Some(slice), ret_len);
         }
+        if partial {
+            // Simulate a page modification happening on the unvisited tail when a remap races.
+            return ret_len;
+        }
+        len
+    }
 
+    #[test]
+    fn copy_filtered_peels_unaligned_head_and_tail_on_soft_pages() {
         struct Cleanup {
             base: usize,
             soft_at: usize,
@@ -13517,8 +13553,14 @@ mod copy_filter_tests {
         for (idx, b) in src_slice.iter_mut().enumerate() {
             *b = ((idx * 37) ^ (idx >> 8)).wrapping_add(11) as u8;
         }
-        crate::soft::use_soft_pages_visit(test_visit_soft);
-        *TEST_SOFT_VISIT.lock().unwrap() = Some((soft_at, soft_at + soft_len, 0));
+        crate::soft::use_soft_pages_visit(shared_test_visit_soft);
+        *TEST_SOFT_VISIT.lock().unwrap() = Some(TestSoftVisit {
+            base: soft_at,
+            end: soft_at + soft_len,
+            calls: 0,
+            abort_range: None,
+            abort_after_bytes: 0,
+        });
         crate::soft::title_memory_soft(soft_at, soft_len, true);
 
         let start = soft_at - BLOCK;
@@ -13530,7 +13572,7 @@ mod copy_filter_tests {
         let copied = sh_filt.copy_filtered(from, to, false).expect("copy_filtered succeeded");
         assert_eq!(copied, to - from);
         assert_eq!(&dst_buf[from - start..to - start], &src_slice[from - base..to - base]);
-        assert!(TEST_SOFT_VISIT.lock().unwrap().unwrap().2 > 0);
+        assert!(TEST_SOFT_VISIT.lock().unwrap().as_ref().unwrap().calls > 0);
 
         // Mutate head, interior soft page, and tail; verify incremental pass updates all three.
         src_slice[s_page - 10] ^= 0x33;
@@ -13538,6 +13580,102 @@ mod copy_filter_tests {
         src_slice[3 * s_page + 7] ^= 0x77;
         assert_eq!(sh_filt.copy_filtered(from, to, false), Some(to - from));
         assert_eq!(&dst_buf[from - start..to - start], &src_slice[from - base..to - base]);
+    }
+
+    #[test]
+    fn copy_filtered_recovers_single_remapped_subrun_without_invalidating_siblings() {
+        struct Cleanup {
+            base: usize,
+            s_page: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                *TEST_SOFT_VISIT.lock().unwrap() = None;
+                crate::soft::title_memory_soft(self.base, self.s_page, false);
+                crate::soft::title_memory_soft(self.base + 2 * self.s_page, self.s_page, false);
+                // SAFETY: `self.base` was returned by `VirtualAlloc(..., MEM_COMMIT | MEM_RESERVE, ...)`.
+                unsafe {
+                    windows_sys::Win32::System::Memory::VirtualFree(
+                        self.base as *mut _,
+                        0,
+                        windows_sys::Win32::System::Memory::MEM_RELEASE,
+                    );
+                }
+            }
+        }
+
+        let _one = crate::watch::one_test_at_a_time();
+        let s_page = crate::soft::PAGE;
+        let alloc_size = 3 * s_page;
+        // SAFETY: allocates a private 3-page read-write buffer owned by this test.
+        let base = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                alloc_size,
+                windows_sys::Win32::System::Memory::MEM_COMMIT
+                    | windows_sys::Win32::System::Memory::MEM_RESERVE,
+                windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        let _cleanup = Cleanup { base, s_page };
+
+        // SAFETY: `base..base + alloc_size` is freshly committed read-write memory.
+        let src_slice = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, alloc_size) };
+        for (idx, b) in src_slice.iter_mut().enumerate() {
+            *b = ((idx * 17) ^ (idx >> 6)).wrapping_add(3) as u8;
+        }
+        // Page 0 and Page 2 are soft sub-runs separated by non-soft Page 1.
+        crate::soft::title_memory_soft(base, s_page, true);
+        crate::soft::title_memory_soft(base + 2 * s_page, s_page, true);
+        crate::soft::use_soft_pages_visit(shared_test_visit_soft);
+        *TEST_SOFT_VISIT.lock().unwrap() = Some(TestSoftVisit {
+            base,
+            end: base + alloc_size,
+            calls: 0,
+            abort_range: Some((base + 2 * s_page, base + 3 * s_page)),
+            abort_after_bytes: 2 * BLOCK,
+        });
+
+        let mut dst_buf = vec![0u8; alloc_size];
+        let sh_filt = Shadow::unbacked(base as u64, dst_buf.as_mut_ptr(), alloc_size as u64, false);
+        let epoch_before = sh_filt.filter_epoch.load(std::sync::atomic::Ordering::Acquire);
+        let copied = sh_filt
+            .copy_filtered(base, base + alloc_size, false)
+            .expect("copy_filtered recovered remapped sub-run");
+        assert_eq!(copied, alloc_size);
+        assert_eq!(dst_buf, src_slice);
+        let epoch_after = sh_filt.filter_epoch.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(epoch_after, epoch_before, "per-sub-run recovery must preserve filter_epoch");
+
+        let blocks_per_page = s_page / BLOCK;
+        let filter = sh_filt.filter.get().expect("filter initialized");
+        let page0_hashes: Vec<u64> = filter[..blocks_per_page]
+            .iter()
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        assert!(page0_hashes.iter().all(|&h| h != 0), "sibling page 0 filter hashes kept");
+        let page1_hashes: Vec<u64> = filter[blocks_per_page..2 * blocks_per_page]
+            .iter()
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        assert!(page1_hashes.iter().all(|&h| h != 0), "sibling page 1 filter hashes kept");
+        let page2_hashes: Vec<u64> = filter[2 * blocks_per_page..3 * blocks_per_page]
+            .iter()
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        assert!(page2_hashes.iter().all(|&h| h != 0), "recovered page 2 filter hashes populated");
+
+        // Second pass with remap cleared preserves exact hashes and contents without epoch bump.
+        TEST_SOFT_VISIT.lock().unwrap().as_mut().unwrap().abort_range = None;
+        assert_eq!(sh_filt.copy_filtered(base, base + alloc_size, false), Some(alloc_size));
+        assert_eq!(dst_buf, src_slice);
+        assert_eq!(sh_filt.filter_epoch.load(std::sync::atomic::Ordering::Acquire), epoch_before);
+        let page0_after: Vec<u64> = filter[..blocks_per_page]
+            .iter()
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        assert_eq!(page0_after, page0_hashes);
     }
 
     #[test]

@@ -9,6 +9,8 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 mod behind;
+#[cfg(windows)]
+pub(crate) use behind::WakeEvent;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use behind::{set_stood_empty_hook, sleep_high_res_us, stood_empty_status};
 

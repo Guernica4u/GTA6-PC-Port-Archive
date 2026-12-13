@@ -44,31 +44,31 @@ static inline float load_seg_len_cached(
 static inline void ftl_interior(
     float3 p_prev, float3 p_curr, float3 d_prev,
     float3 p_next, float seg_len_i, float seg_len_next,
-    float two_rem, float one_m_damp_i, float vel_damp_i, float dt_sq_900,
+    float two_rem, float damp_i, float dt_sq_900, float inv_dt,
     out float3 seg_vec, out float3 p_ftl, out float3 damp_v
 ) {
     const float FLT_EPS = asfloat(0x34000000u);
     float3 d_next = p_next - p_curr;
     float next_dist = sqrt(dot(d_next, d_next));
     float strain = saturate(mad(next_dist, rcp(seg_len_next), -1.0f) * two_rem);
-    float pull_w = (dt_sq_900 * strain) * one_m_damp_i;
+    float pull_w = (dt_sq_900 * strain) * saturate(1.0f - damp_i);
     float3 dir_raw = mad(float3(pull_w, pull_w, pull_w), d_next, d_prev);
     float scale_seg = rsqrt(max(FLT_EPS, dot(dir_raw, dir_raw))) * seg_len_i;
     seg_vec = dir_raw * scale_seg;
     p_ftl = mad(dir_raw, float3(scale_seg, scale_seg, scale_seg), p_prev);
-    damp_v = (p_ftl - p_curr) * vel_damp_i;
+    damp_v = (p_ftl - p_curr) * (inv_dt * damp_i);
 }
 
 static inline void ftl_tip(
     float3 p_prev, float3 p_curr, float3 d_prev,
-    float seg_len_i, float vel_damp_i,
+    float seg_len_i, float damp_i, float inv_dt,
     out float3 seg_vec, out float3 p_ftl, out float3 damp_v
 ) {
     const float FLT_EPS = asfloat(0x34000000u);
     float scale_seg = rsqrt(max(FLT_EPS, dot(d_prev, d_prev))) * seg_len_i;
     seg_vec = d_prev * scale_seg;
     p_ftl = mad(d_prev, float3(scale_seg, scale_seg, scale_seg), p_prev);
-    damp_v = (p_ftl - p_curr) * vel_damp_i;
+    damp_v = (p_ftl - p_curr) * (inv_dt * damp_i);
 }
 
 static inline void apply_bend_v_to_u(
@@ -132,6 +132,11 @@ static inline float3 compute_vel_bias(
     );
 }
 
+static inline float compute_vert_damp(bool is_alt, uint damp_a, uint damp_b, float dt_damp_scale) {
+    uint damp_u8 = (is_alt ? (damp_b >> 16u) : damp_a) & 0xFFu;
+    return dt_damp_scale * (float(damp_u8) * asfloat(0x3B808081u));
+}
+
 static inline float compute_k_bend(
     ByteAddressBuffer buf_asset,
     uint vert_idx,
@@ -139,8 +144,8 @@ static inline float compute_k_bend(
     bool is_alt,
     uint bend_off_a,
     uint asset_off52_x,
-    float bp_m0_lo, float bp_m0_hi, float bp_m1_lo, float bp_m1_hi,
-    float bp_a0_lo, float bp_a0_hi, float bp_a1_lo, float bp_a1_hi,
+    uint4 bend_p1,
+    uint2 bend_p2,
     float min_alpha,
     float inv_dt_sq,
     float bend_dt_scale
@@ -151,17 +156,15 @@ static inline float compute_k_bend(
     float val_a = f16tof32(w_a >> 16u);
     float val_b = max(0.0f, f16tof32(w_b >> 16u));
 
-    float m_lo = is_alt ? bp_m1_lo : bp_m0_lo;
-    float m_hi = is_alt ? bp_m1_hi : bp_m0_hi;
-    float a_lo = is_alt ? bp_a1_lo : bp_a0_lo;
-    float a_hi = is_alt ? bp_a1_hi : bp_a0_hi;
+    uint p1_packed = is_alt ? bend_p1.w : bend_p1.x;
+    uint p2_packed = is_alt ? bend_p2.x : bend_p1.z;
 
-    float mass_or_k = max(EPS_1E6, mad(m_lo, val_a, m_hi));
+    float mass_or_k = max(EPS_1E6, mad(f16tof32(p1_packed), val_a, f16tof32(p1_packed >> 16u)));
     float inv_k = rcp(mass_or_k);
 
     uint ubfe7 = (word7 >> 24u) & 0x7Fu;
-    float t1 = mad(float(ubfe7), asfloat(0x3EC99326u), a_hi);
-    float alpha = max(mad(a_lo, val_b, t1), min_alpha);
+    float t1 = mad(float(ubfe7), asfloat(0x3EC99326u), f16tof32(p2_packed >> 16u));
+    float alpha = max(mad(f16tof32(p2_packed), val_b, t1), min_alpha);
     float denom = max(EPS_1E6, mad(alpha, inv_dt_sq, inv_k));
     float bend_stiff = (0.5f * inv_k) * rcp(denom);
 
@@ -174,15 +177,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     const float EPS_1E6 = asfloat(0x358637BDu);
 
     uint strand_idx = (gid.x << 5u) + gtid.x;
-    uint t0 = WaveReadLaneFirst(ud[1].x);
-    uint ud_dt = WaveReadLaneFirst(ud[1].y);
-    uint inst_off = WaveReadLaneFirst(ud[2].x * 336u);
+    uint t0 = ud[1].x;
+    uint ud_dt = ud[1].y;
+    uint inst_off = ud[2].x * 336u;
 
     ByteAddressBuffer buf_inst = ResourceDescriptorHeap[rv_table_raw_slot(t0, 672u)];
-    uint asset_desc = WaveReadLaneFirst(buf_inst.Load(inst_off + 288u));
+    uint asset_desc = buf_inst.Load(inst_off + 288u);
     ByteAddressBuffer buf_asset = ResourceDescriptorHeap[rv_raw_slot(asset_desc & 0x07FFFFFFu)];
 
-    uint3 asset_hdr = WaveReadLaneFirst(buf_asset.Load3(80u));
+    uint3 asset_hdr = buf_asset.Load3(80u);
     uint num_strands = WaveReadLaneFirst(asset_hdr.z & 0xFFFFu);
     uint num_verts = WaveReadLaneFirst(buf_inst.Load(inst_off + 84u) & 0xFFu);
     if (num_verts == 0u || num_strands == 0u) {
@@ -225,7 +228,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     float dt_raw = (ud_dt != 0u)
         ? (float(ud_dt) * asfloat(0x39800801u))
-        : f16tof32(WaveReadLaneFirst(buf_inst.Load(inst_off + 60u)));
+        : f16tof32(buf_inst.Load(inst_off + 60u));
     float dt = WaveReadLaneFirst(max(asfloat(0x3B360B61u), dt_raw));
     float inv_dt = WaveReadLaneFirst(rcp(dt));
     float inv_dt_sq = WaveReadLaneFirst(inv_dt * inv_dt);
@@ -241,8 +244,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint damp_a = WaveReadLaneFirst(buf_inst.Load(inst_off + 160u));
     uint2 asset_off52;
     uint bend_off_a = 0u;
-    float bp_m0_lo = 0.0f, bp_m0_hi = 0.0f, bp_m1_lo = 0.0f, bp_m1_hi = 0.0f;
-    float bp_a0_lo = 0.0f, bp_a0_hi = 0.0f, bp_a1_lo = 0.0f, bp_a1_hi = 0.0f;
+    uint4 bend_p1 = uint4(0u, 0u, 0u, 0u);
+    uint2 bend_p2 = uint2(0u, 0u);
     float bend_dt_scale = 0.0f;
     float min_alpha = 0.0f;
     uint damp_b;
@@ -250,16 +253,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     if (do_bend) {
         asset_off52 = WaveReadLaneFirst(buf_asset.Load2(52u));
         bend_off_a = WaveReadLaneFirst(buf_asset.Load(68u));
-        uint4 bend_p1 = WaveReadLaneFirst(buf_inst.Load4(inst_off + 172u));
-        uint2 bend_p2 = WaveReadLaneFirst(buf_inst.Load2(inst_off + 192u));
-        bp_m0_lo = WaveReadLaneFirst(f16tof32(bend_p1.x));
-        bp_m0_hi = WaveReadLaneFirst(f16tof32(bend_p1.x >> 16u));
-        bp_m1_lo = WaveReadLaneFirst(f16tof32(bend_p1.w));
-        bp_m1_hi = WaveReadLaneFirst(f16tof32(bend_p1.w >> 16u));
-        bp_a0_lo = WaveReadLaneFirst(f16tof32(bend_p1.z));
-        bp_a0_hi = WaveReadLaneFirst(f16tof32(bend_p1.z >> 16u));
-        bp_a1_lo = WaveReadLaneFirst(f16tof32(bend_p2.x));
-        bp_a1_hi = WaveReadLaneFirst(f16tof32(bend_p2.x >> 16u));
+        bend_p1 = WaveReadLaneFirst(buf_inst.Load4(inst_off + 172u));
+        bend_p2 = WaveReadLaneFirst(buf_inst.Load2(inst_off + 192u));
         damp_b = WaveReadLaneFirst(bend_p2.y);
         float dt120 = 120.0f * dt;
         bend_dt_scale = WaveReadLaneFirst(saturate(dt120 * dt120));
@@ -268,13 +263,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         asset_off52 = WaveReadLaneFirst(uint2(0u, buf_asset.Load(56u)));
         damp_b = WaveReadLaneFirst(buf_inst.Load(inst_off + 196u));
     }
-
-    float damp_f0      = WaveReadLaneFirst(dt_damp_scale * (float(damp_a & 0xFFu) * asfloat(0x3B808081u)));
-    float damp_f1      = WaveReadLaneFirst(dt_damp_scale * (float((damp_b >> 16u) & 0xFFu) * asfloat(0x3B808081u)));
-    float one_m_damp_0 = WaveReadLaneFirst(saturate(1.0f - damp_f0));
-    float one_m_damp_1 = WaveReadLaneFirst(saturate(1.0f - damp_f1));
-    float vel_damp_0   = WaveReadLaneFirst(inv_dt * damp_f0);
-    float vel_damp_1   = WaveReadLaneFirst(inv_dt * damp_f1);
 
     uint seg_len_off = asset_off52.y;
 
@@ -313,16 +301,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         bool alt_1 = ((w78_1.y >> 30u) & 1u) != 0u;
         float3 r_prev = unpack_rest_pos(buf_rest.Load2(rest1), rest_bbox_min, rest_bbox_size);
         float3 vel_bias_1 = compute_vel_bias(prev1, m_row0, m_row1, m_row2, m_trans, inv_dt);
-        float one_m_damp_1v = alt_1 ? one_m_damp_1 : one_m_damp_0;
-        float vel_damp_1v = alt_1 ? vel_damp_1 : vel_damp_0;
+        float damp_1 = compute_vert_damp(alt_1, damp_a, damp_b, dt_damp_scale);
 
-        // Prefetch vertex 2 position + rest_scale + seg_len (reloads r_{i-1}, r_i on demand to save 6 VGPRs).
+        // Prefetch vertex 2 position + rest + seg_len.
         uint sim2 = sim_base + 72u;
         uint rest2 = rest_base + 32u;
         float3 p_curr = asfloat(uav_sim.Load3(sim2));
-        float rest_scale2 = f16tof32(buf_rest.Load(rest2 + 12u));
+        uint4 rest_raw2 = buf_rest.Load4(rest2);
+        float3 r_curr = unpack_rest_pos(rest_raw2.xy, rest_bbox_min, rest_bbox_size);
         float seg_len_next = load_seg_len_cached(
-            buf_asset, seg_len_off, strand_vert_base + 2u, rest_scale2,
+            buf_asset, seg_len_off, strand_vert_base + 2u, f16tof32(rest_raw2.w),
             cache_dw_idx, cache_dw_word
         );
 
@@ -332,7 +320,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         ftl_interior(
             p0, p1, p1 - p0,
             p_curr, seg_len_i, seg_len_next,
-            rem_ratio + rem_ratio, one_m_damp_1v, vel_damp_1v, dt_sq_900,
+            rem_ratio + rem_ratio, damp_1, dt_sq_900, inv_dt,
             seg_vec1, p_prev, damp_v1
         );
 
@@ -349,8 +337,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             uint2 w78_i = uav_sim.Load2(sim_i + 28u);
             uint w7_i = w78_i.x;
             bool alt_i = ((w78_i.y >> 30u) & 1u) != 0u;
-            float one_m_damp_i = alt_i ? one_m_damp_1 : one_m_damp_0;
-            float vel_damp_i = alt_i ? vel_damp_1 : vel_damp_0;
+            float damp_i = compute_vert_damp(alt_i, damp_a, damp_b, dt_damp_scale);
 
             float3 p_next = asfloat(uav_sim.Load3(sim_i + 36u));
             float rest_scale_next = f16tof32(buf_rest.Load(rest_i + 28u));
@@ -365,43 +352,40 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             ftl_interior(
                 p_prev, p_curr, p_curr - p_prev,
                 p_next, seg_len_i, seg_len_next_i,
-                rr + rr, one_m_damp_i, vel_damp_i, dt_sq_900,
+                rr + rr, damp_i, dt_sq_900, inv_dt,
                 seg_vec, p_ftl, damp_v
             );
-            vel_prev -= damp_v;
 
             float k_bend_i = compute_k_bend(
                 buf_asset, strand_vert_base + i, w7_i, alt_i,
-                bend_off_a, asset_off52.x,
-                bp_m0_lo, bp_m0_hi, bp_m1_lo, bp_m1_hi,
-                bp_a0_lo, bp_a0_hi, bp_a1_lo, bp_a1_hi,
+                bend_off_a, asset_off52.x, bend_p1, bend_p2,
                 min_alpha, inv_dt_sq, bend_dt_scale
             );
 
-            float3 r_prev_i = unpack_rest_pos(buf_rest.Load2(rest_i - 16u), rest_bbox_min, rest_bbox_size);
-            float3 r_curr_i = unpack_rest_pos(buf_rest.Load2(rest_i), rest_bbox_min, rest_bbox_size);
-            float3 r_seg = r_curr_i - r_prev_i;
             float3 bend_delta, p_i_new, p_prev_new;
             apply_bend_v_to_u(
-                v_prev, p_prev2 - p_prev, r_seg, seg_vec,
+                v_prev, p_prev2 - p_prev, r_curr - r_prev, seg_vec,
                 k_bend_i, p_ftl, p_prev,
                 bend_delta, p_i_new, p_prev_new
             );
 
-            float3 vel_prev_final = mad(-bend_delta, inv_dt_v, vel_prev);
-            write_vert(uav_sim, buf_rest, sim_i - 36u, p_prev_new, vel_prev_final, w7_prev, float3(0.0f, 0.0f, 0.0f), false, rest_i - 16u, rest_bbox_min, rest_bbox_size);
-
             float3 prev_i = asfloat(uav_sim.Load3(sim_i + 12u));
             float3 vel_bias_i = compute_vel_bias(prev_i, m_row0, m_row1, m_row2, m_trans, inv_dt);
             float3 vel_i = mad(p_i_new, inv_dt_v, vel_bias_i);
+            float3 vel_prev_final = vel_prev + mad(-bend_delta, inv_dt_v, -damp_v);
+            write_vert(uav_sim, buf_rest, sim_i - 36u, p_prev_new, vel_prev_final, w7_prev, r_prev, true, rest_i - 16u, rest_bbox_min, rest_bbox_size);
+
+            float3 r_next = unpack_rest_pos(buf_rest.Load2(rest_i + 16u), rest_bbox_min, rest_bbox_size);
 
             p_prev2 = p_prev_new;
             p_prev = p_i_new;
             vel_prev = vel_i;
             w7_prev = w7_i;
-            v_prev = -r_seg;
+            v_prev = r_prev - r_curr;
+            r_prev = r_curr;
             p_curr = p_next;
             seg_len_i = seg_len_next_i;
+            r_curr = r_next;
             sim_i += 36u;
             rest_i += 16u;
         }
@@ -411,37 +395,31 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             uint2 w78_tip = uav_sim.Load2(sim_i + 28u);
             uint w7_tip = w78_tip.x;
             bool alt_tip = ((w78_tip.y >> 30u) & 1u) != 0u;
-            float vel_damp_tip = alt_tip ? vel_damp_1 : vel_damp_0;
+            float damp_tip = compute_vert_damp(alt_tip, damp_a, damp_b, dt_damp_scale);
 
             float3 seg_vec, p_ftl, damp_v;
-            ftl_tip(p_prev, p_curr, p_curr - p_prev, seg_len_i, vel_damp_tip, seg_vec, p_ftl, damp_v);
-            vel_prev -= damp_v;
+            ftl_tip(p_prev, p_curr, p_curr - p_prev, seg_len_i, damp_tip, inv_dt, seg_vec, p_ftl, damp_v);
 
             float k_bend_tip = compute_k_bend(
                 buf_asset, strand_vert_base + max_vert, w7_tip, alt_tip,
-                bend_off_a, asset_off52.x,
-                bp_m0_lo, bp_m0_hi, bp_m1_lo, bp_m1_hi,
-                bp_a0_lo, bp_a0_hi, bp_a1_lo, bp_a1_hi,
+                bend_off_a, asset_off52.x, bend_p1, bend_p2,
                 min_alpha, inv_dt_sq, bend_dt_scale
             );
 
-            float3 r_prev_t = unpack_rest_pos(buf_rest.Load2(rest_i - 16u), rest_bbox_min, rest_bbox_size);
-            float3 r_curr_t = unpack_rest_pos(buf_rest.Load2(rest_i), rest_bbox_min, rest_bbox_size);
             float3 bend_delta, p_tip_new, p_prev_new;
             apply_bend_v_to_u(
-                v_prev, p_prev2 - p_prev, r_curr_t - r_prev_t, seg_vec,
+                v_prev, p_prev2 - p_prev, r_curr - r_prev, seg_vec,
                 k_bend_tip, p_ftl, p_prev,
                 bend_delta, p_tip_new, p_prev_new
             );
 
-            float3 vel_prev_final = mad(-bend_delta, inv_dt_v, vel_prev);
-            write_vert(uav_sim, buf_rest, sim_i - 36u, p_prev_new, vel_prev_final, w7_prev, float3(0.0f, 0.0f, 0.0f), false, rest_i - 16u, rest_bbox_min, rest_bbox_size);
-
             float3 prev_tip = asfloat(uav_sim.Load3(sim_i + 12u));
             float3 vel_bias_tip = compute_vel_bias(prev_tip, m_row0, m_row1, m_row2, m_trans, inv_dt);
             float3 vel_tip = mad(p_tip_new, inv_dt_v, vel_bias_tip - damp_v);
+            float3 vel_prev_final = vel_prev + mad(-bend_delta, inv_dt_v, -damp_v);
 
-            write_vert(uav_sim, buf_rest, sim_i, p_tip_new, vel_tip, w7_tip, float3(0.0f, 0.0f, 0.0f), false, rest_i, rest_bbox_min, rest_bbox_size);
+            write_vert(uav_sim, buf_rest, sim_i - 36u, p_prev_new, vel_prev_final, w7_prev, r_prev, true, rest_i - 16u, rest_bbox_min, rest_bbox_size);
+            write_vert(uav_sim, buf_rest, sim_i, p_tip_new, vel_tip, w7_tip, r_curr, true, rest_i, rest_bbox_min, rest_bbox_size);
         }
     } else {
         // FTL-only path (!enable_bend or active_verts == 2).
@@ -460,12 +438,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         uint w7_1 = w78_1.x;
         bool alt_1 = ((w78_1.y >> 30u) & 1u) != 0u;
         float3 vel_bias_1 = compute_vel_bias(prev1, m_row0, m_row1, m_row2, m_trans, inv_dt);
-        float one_m_damp_1v = alt_1 ? one_m_damp_1 : one_m_damp_0;
-        float vel_damp_1v = alt_1 ? vel_damp_1 : vel_damp_0;
+        float damp_1 = compute_vert_damp(alt_1, damp_a, damp_b, dt_damp_scale);
 
         if (max_vert == 1u) {
             float3 seg_vec, p_tip, damp_v;
-            ftl_tip(p0, p1, p1 - p0, seg_len_i, vel_damp_1v, seg_vec, p_tip, damp_v);
+            ftl_tip(p0, p1, p1 - p0, seg_len_i, damp_1, inv_dt, seg_vec, p_tip, damp_v);
             float3 vel_tip = mad(p_tip, inv_dt_v, vel_bias_1 - damp_v);
             write_vert(uav_sim, buf_rest, sim1, p_tip, vel_tip, w7_1, float3(0.0f, 0.0f, 0.0f), false, rest1, rest_bbox_min, rest_bbox_size);
         } else {
@@ -484,7 +461,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             ftl_interior(
                 p0, p1, p1 - p0,
                 p_curr, seg_len_i, seg_len_next,
-                rem_ratio + rem_ratio, one_m_damp_1v, vel_damp_1v, dt_sq_900,
+                rem_ratio + rem_ratio, damp_1, dt_sq_900, inv_dt,
                 seg_vec1, p_prev, damp_v1
             );
 
@@ -499,8 +476,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 uint2 w78_i = uav_sim.Load2(sim_i + 28u);
                 uint w7_i = w78_i.x;
                 bool alt_i = ((w78_i.y >> 30u) & 1u) != 0u;
-                float one_m_damp_i = alt_i ? one_m_damp_1 : one_m_damp_0;
-                float vel_damp_i = alt_i ? vel_damp_1 : vel_damp_0;
+                float damp_i = compute_vert_damp(alt_i, damp_a, damp_b, dt_damp_scale);
 
                 float3 p_next = asfloat(uav_sim.Load3(sim_i + 36u));
                 float rest_scale_next = f16tof32(buf_rest.Load(rest_i + 28u));
@@ -515,15 +491,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 ftl_interior(
                     p_prev, p_curr, p_curr - p_prev,
                     p_next, seg_len_i, seg_len_next_i,
-                    rr + rr, one_m_damp_i, vel_damp_i, dt_sq_900,
+                    rr + rr, damp_i, dt_sq_900, inv_dt,
                     seg_vec, p_ftl, damp_v
                 );
-
-                write_vert(uav_sim, buf_rest, sim_i - 36u, p_prev, vel_prev - damp_v, w7_prev, float3(0.0f, 0.0f, 0.0f), false, rest_i - 16u, rest_bbox_min, rest_bbox_size);
 
                 float3 prev_i = asfloat(uav_sim.Load3(sim_i + 12u));
                 float3 vel_bias_i = compute_vel_bias(prev_i, m_row0, m_row1, m_row2, m_trans, inv_dt);
                 float3 vel_i = mad(p_ftl, inv_dt_v, vel_bias_i);
+                write_vert(uav_sim, buf_rest, sim_i - 36u, p_prev, vel_prev - damp_v, w7_prev, float3(0.0f, 0.0f, 0.0f), false, rest_i - 16u, rest_bbox_min, rest_bbox_size);
 
                 p_prev = p_ftl;
                 vel_prev = vel_i;
@@ -539,17 +514,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 uint2 w78_tip = uav_sim.Load2(sim_i + 28u);
                 uint w7_tip = w78_tip.x;
                 bool alt_tip = ((w78_tip.y >> 30u) & 1u) != 0u;
-                float vel_damp_tip = alt_tip ? vel_damp_1 : vel_damp_0;
+                float damp_tip = compute_vert_damp(alt_tip, damp_a, damp_b, dt_damp_scale);
 
                 float3 seg_vec, p_tip, damp_v;
-                ftl_tip(p_prev, p_curr, p_curr - p_prev, seg_len_i, vel_damp_tip, seg_vec, p_tip, damp_v);
-
-                write_vert(uav_sim, buf_rest, sim_i - 36u, p_prev, vel_prev - damp_v, w7_prev, float3(0.0f, 0.0f, 0.0f), false, rest_i - 16u, rest_bbox_min, rest_bbox_size);
+                ftl_tip(p_prev, p_curr, p_curr - p_prev, seg_len_i, damp_tip, inv_dt, seg_vec, p_tip, damp_v);
 
                 float3 prev_tip = asfloat(uav_sim.Load3(sim_i + 12u));
                 float3 vel_bias_tip = compute_vel_bias(prev_tip, m_row0, m_row1, m_row2, m_trans, inv_dt);
                 float3 vel_tip = mad(p_tip, inv_dt_v, vel_bias_tip - damp_v);
 
+                write_vert(uav_sim, buf_rest, sim_i - 36u, p_prev, vel_prev - damp_v, w7_prev, float3(0.0f, 0.0f, 0.0f), false, rest_i - 16u, rest_bbox_min, rest_bbox_size);
                 write_vert(uav_sim, buf_rest, sim_i, p_tip, vel_tip, w7_tip, float3(0.0f, 0.0f, 0.0f), false, rest_i, rest_bbox_min, rest_bbox_size);
             }
         }

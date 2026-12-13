@@ -4193,12 +4193,12 @@ fn title_census() {
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
-pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> bool {
+pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> (bool, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
-        return false;
+        return (false, 0);
     }
     let _stall = crate::StallProbe::begin("vram_evict", 0, 0);
     let sweep_began = std::time::Instant::now();
@@ -4209,8 +4209,8 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> bool {
     let mut high_pressure = memory.is_some_and(|[budget, used, ..]| {
         budget > 0 && u128::from(used) * 100 >= u128::from(budget) * (target_pct + 2)
     });
-    let mut total_budget_us: u128 = if high_pressure { 5_000 } else if over_target { 4_000 } else { 2_200 };
-    let evict_reserve_us: u128 = if high_pressure { 2_200 } else if over_target { 1_700 } else { 600 };
+    let mut total_budget_us: u128 = if high_pressure || over_target { 2_000 } else { 1_500 };
+    let evict_reserve_us: u128 = if high_pressure { 1_000 } else if over_target { 900 } else { 500 };
     let rem_pre = || {
         total_budget_us
             .saturating_sub(evict_reserve_us)
@@ -4218,11 +4218,11 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> bool {
     };
     let evict_reserve = |hp: bool, dr: bool| -> u128 {
         if dr && hp {
-            2_200
+            1_000
         } else if dr {
-            1_700
+            900
         } else {
-            600
+            500
         }
     };
     // Copies replaced by ones with more levels, as any let go.
@@ -4273,7 +4273,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> bool {
             if wanted > 0 {
                 urgent_wanted = wanted;
                 high_pressure = true;
-                total_budget_us = total_budget_us.max(5_500);
+                total_budget_us = total_budget_us.max(3_500);
                 crate::vram::URGENT[0].fetch_add(1, Relaxed);
                 crate::vram::URGENT[1].fetch_add(wanted, Relaxed);
                 plan = crate::vram::urgent(plan, wanted);
@@ -4290,7 +4290,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> bool {
         _ => (crate::host::vram_idle_ms(memory), u64::MAX, false, false),
     };
     if repack == Repack::Committed && !drain && urgent_wanted == 0 {
-        return false;
+        return (false, 0);
     }
     // Under the commit lines (`crate::commit`): the card's memory counts
     // against the PC's commit too, so whatever room the card has, every
@@ -4390,7 +4390,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> bool {
                 .saturating_sub(sweep_began.elapsed().as_micros());
             let scan_us = rem_pre
                 .max(if drain { 300 } else { 0 })
-                .min(if drain && high_pressure { 1_800 } else if drain { 1_400 } else { 700 });
+                .min(if drain && high_pressure { 900 } else if drain { 750 } else { 500 });
             static WAS_DRAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if drain && !WAS_DRAIN.swap(true, Relaxed) {
                 PHASE_F_FROM.store(0, Relaxed);
@@ -4469,7 +4469,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> bool {
                         .saturating_sub(evict_reserve(high_pressure, drain))
                         .saturating_sub(sweep_began.elapsed().as_micros()),
                 )
-                .min(if drain && high_pressure { 900 } else if drain { 650 } else { 350 });
+                .min(if drain && high_pressure { 450 } else if drain { 400 } else { 250 });
             let asking = std::time::Instant::now();
             let mut backed: Vec<(usize, crate::vram::Backing)> = Vec::new();
             if ask_us >= 100 && !ask_of.is_empty() {
@@ -4577,10 +4577,10 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> bool {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    let max_evict_per_tick: u64 = if drain && high_pressure { 256 } else if drain { 192 } else { 128 };
+    let max_evict_per_tick: u64 = if drain && high_pressure { 128 } else if drain { 96 } else { 64 };
     let max_sweep_us: u128 = total_budget_us
         .saturating_sub(sweep_began.elapsed().as_micros())
-        .min(if drain && high_pressure { 2_200 } else if drain { 1_600 } else { 800 });
+        .min(if drain && high_pressure { 1_000 } else if drain { 900 } else { 600 });
     let mut gone_placed: Vec<(u64, usize)> = Vec::new();
     let mut evicted_ats: Vec<usize> = Vec::new();
     let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
@@ -4678,7 +4678,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> bool {
             )
         });
     }
-    drain && !empties_only && given < most && (went > 0 || repack == Repack::Committed)
+    (drain && !empties_only && given < most && (went > 0 || repack == Repack::Committed), bytes)
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the

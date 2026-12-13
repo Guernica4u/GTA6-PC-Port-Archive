@@ -595,7 +595,8 @@ fn settle_ahead_items(items: impl IntoIterator<Item = (usize, Option<(usize, usi
         let wake = queue.sleeping > 0;
         drop(queue);
         if wake {
-            BESIDE.1.notify_all();
+            BESIDE.1.notify_one();
+            BESIDE.1.notify_one();
         }
     }
     for &at in &asked {
@@ -776,7 +777,7 @@ fn beside(unmap: &[usize], map: &[usize]) {
                             if !queue.unmap.is_empty() {
                                 let qlen = queue.unmap.len();
                                 BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
-                                let bypass_pause = LEFT_WAITERS.load(Ordering::Relaxed) > 0 || qlen >= 128;
+                                let bypass_pause = LEFT_WAITERS.load(Ordering::Relaxed) > 0 || qlen >= 64;
                                 let bg_busy = BG_UNMAP_IN_FLIGHT.load(Ordering::SeqCst) > 0;
                                 let fg_vp = !bypass_pause && victory_gpu::watch_vp_active() && (bg_busy || qlen < 512);
                                 let fault_pause = !bypass_pause
@@ -882,16 +883,19 @@ pub(super) static SCATTERED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// title's.
 /// Waits until no page in `slices` is marked [`Entry::busy`] in `TABLES` before
 /// `scatter_aside` takes [`super::PHYSICAL`] and `Remapping`.
-fn wait_not_busy(slices: &[(usize, Option<Slice>)]) {
-    if slices.is_empty() {
+fn build_shard_targets(pages: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
+    let mut targets: Vec<(usize, usize)> = pages.map(|at| (table_shard_index(at), at)).collect();
+    if targets.len() > 1 {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+    targets
+}
+
+fn wait_not_busy_targets(targets: &[(usize, usize)]) {
+    if targets.is_empty() {
         return;
     }
-    let mut targets: Vec<(usize, usize)> = slices
-        .iter()
-        .map(|&(at, _)| (table_shard_index(at), at))
-        .collect();
-    targets.sort_unstable();
-    targets.dedup();
     let mut slow = Slow::new("pre-scatter busy wait");
     loop {
         let mut busy_at = None;
@@ -928,13 +932,7 @@ fn wait_not_busy(slices: &[(usize, Option<Slice>)]) {
     }
 }
 
-fn find_busy_page(pages: impl Iterator<Item = usize>) -> Option<usize> {
-    let mut targets: Vec<(usize, usize)> = pages.map(|at| (table_shard_index(at), at)).collect();
-    if targets.is_empty() {
-        return None;
-    }
-    targets.sort_unstable();
-    targets.dedup();
+fn find_busy_page_targets(targets: &[(usize, usize)]) -> Option<usize> {
     let mut i = 0;
     while i < targets.len() {
         let shard = targets[i].0;
@@ -974,10 +972,13 @@ fn wait_page_not_busy(at: usize) {
 
 pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
     super::lift_thread();
+    let _prio = victory_gpu::HighPriorityGuard::enter();
     let _stall = victory_gpu::StallProbe::begin("soft_scatter_aside", wanted.len(), 0);
     let panel = victory_gpu::panel_log_enabled();
     let t_total = panel.then(std::time::Instant::now);
+    let began_slices = panel.then(std::time::Instant::now);
     let (ok, slices) = slices_of(wanted);
+    let t_slices = began_slices.map_or(0, |t| t.elapsed().as_micros() as u64);
     for &(at, _) in wanted {
         victory_gpu::title_memory_streamed(at, PAGE);
     }
@@ -986,13 +987,14 @@ pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
     settle_ahead(&slices);
     waited(2, began);
     let t_ahead = if panel { began.elapsed().as_micros() as u64 } else { 0 };
+    let busy_targets = build_shard_targets(slices.iter().map(|&(at, _)| at));
     let mut t_pre_busy = 0u64;
+    let mut t_find_busy = 0u64;
     let mut t_phys = 0u64;
     let mut t_remap = 0u64;
-    let _prio = victory_gpu::HighPriorityGuard::enter();
     let (mut physical, ranges, changing) = loop {
         let began_busy = panel.then(std::time::Instant::now);
-        wait_not_busy(&slices);
+        wait_not_busy_targets(&busy_targets);
         if let Some(t) = began_busy {
             t_pre_busy += t.elapsed().as_micros() as u64;
         }
@@ -1002,7 +1004,12 @@ pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
         if panel {
             t_phys += began_phys.elapsed().as_micros() as u64;
         }
-        if let Some(busy_at) = find_busy_page(slices.iter().map(|&(at, _)| at)) {
+        let began_fb = panel.then(std::time::Instant::now);
+        let found_busy = find_busy_page_targets(&busy_targets);
+        if let Some(t) = began_fb {
+            t_find_busy += t.elapsed().as_micros() as u64;
+        }
+        if let Some(busy_at) = found_busy {
             drop(p);
             let began_busy = panel.then(std::time::Instant::now);
             wait_page_not_busy(busy_at);
@@ -1021,7 +1028,12 @@ pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
         if panel {
             t_remap += began_remap.elapsed().as_micros() as u64;
         }
-        if let Some(busy_at) = find_busy_page(slices.iter().map(|&(at, _)| at)) {
+        let began_fb = panel.then(std::time::Instant::now);
+        let found_busy = find_busy_page_targets(&busy_targets);
+        if let Some(t) = began_fb {
+            t_find_busy += t.elapsed().as_micros() as u64;
+        }
+        if let Some(busy_at) = found_busy {
             drop(changing);
             drop(p);
             let began_busy = panel.then(std::time::Instant::now);
@@ -1053,8 +1065,10 @@ pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
             tracing::warn!(
                 pages = wanted.len(),
                 total_us,
+                t_slices,
                 t_ahead,
                 t_pre_busy,
+                t_find_busy,
                 t_phys,
                 t_remap,
                 t_apply,
@@ -1068,8 +1082,8 @@ pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
             );
         }
     }
-    drop(_prio);
     beside(&unmap, &map);
+    drop(_prio);
     ok
 }
 
@@ -1133,20 +1147,36 @@ fn apply_aside_under_physical(
     // The views of before: a page's own goes as the table's do; a larger one
     // is cut here (it has to be mapped again around the page).
     let mut gone: Vec<(usize, Slice)> = Vec::new();
-    for &(at, _, _) in &last {
-        let there = physical.views.range(..=at).next_back().filter(|(base, v)| at < **base + v.0).map(|(base, v)| (*base, v.0));
-        match there {
-            Some((base, PAGE)) if base == at => {
-                if let Some((_, slice)) = physical.views.remove(&at) {
-                    gone.push((at, slice));
+    let has_views_overlap = if physical.views.is_empty() || last.is_empty() {
+        false
+    } else {
+        let first_at = last[0].0;
+        let last_end = last[last.len() - 1].0.saturating_add(PAGE);
+        let min_base = physical.views.first_key_value().map_or(usize::MAX, |(&b, _)| b);
+        let max_end = physical
+            .views
+            .last_key_value()
+            .map_or(0, |(&b, &(sz, _))| b.saturating_add(sz));
+        last_end > min_base && first_at < max_end
+    };
+    if has_views_overlap {
+        for &(at, _, _) in &last {
+            let there = physical.views.range(..=at).next_back().filter(|(base, v)| at < **base + v.0).map(|(base, v)| (*base, v.0));
+            match there {
+                Some((base, PAGE)) if base == at => {
+                    if let Some((_, slice)) = physical.views.remove(&at) {
+                        gone.push((at, slice));
+                    }
+                    if !physical.holes.is_empty() {
+                        physical.holes.remove(&at);
+                    }
                 }
-                physical.holes.remove(&at);
+                Some(_) => {
+                    super::unmap(physical, at, PAGE);
+                    count(7, 1);
+                }
+                None => {}
             }
-            Some(_) => {
-                super::unmap(physical, at, PAGE);
-                count(7, 1);
-            }
-            None => {}
         }
     }
     let mut dropped_slices: Vec<Slice> = Vec::with_capacity(gone.len());
@@ -1158,23 +1188,17 @@ fn apply_aside_under_physical(
     let mut soft_removed: Vec<usize> = Vec::new();
     let mut soft_added: Vec<usize> = Vec::new();
     let mut all_leaves: Vec<(usize, Slice)> = Vec::new();
-    let mut by_shard: Vec<(usize, usize)> = last.iter().enumerate().map(|(idx, &(at, _, _))| (table_shard_index(at), idx)).collect();
-    by_shard.sort_unstable();
-    let mut si = 0usize;
-    while si < by_shard.len() {
-        let shard = by_shard[si].0;
-        let mut send = si + 1;
-        while send < by_shard.len() && by_shard[send].0 == shard {
-            send += 1;
-        }
-        let shard_pages: Vec<(usize, usize)> = by_shard[si..send].iter().map(|&(_, idx)| (shard, last[idx].0)).collect();
+    let mut shard_pages: Vec<(usize, usize)> = Vec::new();
+    let mut process_shard = |shard: usize, entries: &[(usize, usize, Option<Slice>)]| {
+        shard_pages.clear();
+        shard_pages.extend(entries.iter().map(|&(at, _, _)| (shard, at)));
         let shard_removed_start = soft_removed.len();
         let mut table = free_of_shard(shard, &shard_pages);
+        let mut busy_delta = 0isize;
         CHANGING.set(true);
-        for &(_, idx) in &by_shard[si..send] {
-            let (at, _, ref want) = last[idx];
+        for &(at, _, ref want) in entries {
             let was_view = gone.binary_search_by_key(&at, |g| g.0).ok();
-            let mut own = physical.holes.remove(&at) == Some(PAGE);
+            let mut own = !physical.holes.is_empty() && physical.holes.remove(&at) == Some(PAGE);
             let mut removed_pushed = false;
             let old = match table.entry(at) {
                 std::collections::btree_map::Entry::Occupied(mut occ) => {
@@ -1209,7 +1233,7 @@ fn apply_aside_under_physical(
                             e.own.store(own, Ordering::Release);
                             e.mapping.store(false, Ordering::Release);
                             if !e.busy.swap(true, Ordering::AcqRel) {
-                                TABLES[shard].busy_count.fetch_add(1, Ordering::Release);
+                                busy_delta += 1;
                             }
                             Some(prev_slice)
                         }
@@ -1219,7 +1243,7 @@ fn apply_aside_under_physical(
                             }
                             let removed = occ.remove();
                             if removed.busy.load(Ordering::Relaxed) {
-                                TABLES[shard].busy_count.fetch_sub(1, Ordering::AcqRel);
+                                busy_delta -= 1;
                             }
                             Some(removed.slice)
                         }
@@ -1235,7 +1259,7 @@ fn apply_aside_under_physical(
                                 busy: AtomicBool::new(true),
                                 mapping: AtomicBool::new(false),
                             });
-                            TABLES[shard].busy_count.fetch_add(1, Ordering::Release);
+                            busy_delta += 1;
                             None
                         }
                         None => {
@@ -1266,6 +1290,11 @@ fn apply_aside_under_physical(
             }
             changed.push((at, old, want.clone()));
         }
+        if busy_delta > 0 {
+            TABLES[shard].busy_count.fetch_add(busy_delta as usize, Ordering::Release);
+        } else if busy_delta < 0 {
+            TABLES[shard].busy_count.fetch_sub((-busy_delta) as usize, Ordering::AcqRel);
+        }
         if !table.is_empty() {
             ANY.store(true, Ordering::Release);
         }
@@ -1274,7 +1303,38 @@ fn apply_aside_under_physical(
         }
         CHANGING.set(false);
         drop(table);
-        si = send;
+    };
+    if !last.is_empty() {
+        let contiguous = last[last.len() - 1].0 - last[0].0 < TABLE_FULL_CYCLE * PAGE;
+        if contiguous {
+            let mut si = 0usize;
+            while si < last.len() {
+                let shard = table_shard_index(last[si].0);
+                let mut send = si + 1;
+                while send < last.len() && table_shard_index(last[send].0) == shard {
+                    send += 1;
+                }
+                process_shard(shard, &last[si..send]);
+                si = send;
+            }
+        } else {
+            let mut by_shard: Vec<(usize, usize)> =
+                last.iter().enumerate().map(|(idx, &(at, _, _))| (table_shard_index(at), idx)).collect();
+            by_shard.sort_unstable();
+            let mut rare_entries: Vec<(usize, usize, Option<Slice>)> = Vec::new();
+            let mut si = 0usize;
+            while si < by_shard.len() {
+                let shard = by_shard[si].0;
+                let mut send = si + 1;
+                while send < by_shard.len() && by_shard[send].0 == shard {
+                    send += 1;
+                }
+                rare_entries.clear();
+                rare_entries.extend(by_shard[si..send].iter().map(|&(_, idx)| last[idx].clone()));
+                process_shard(shard, &rare_entries);
+                si = send;
+            }
+        }
     }
     if !all_leaves.is_empty() {
         let refs: Vec<(usize, &Slice)> = all_leaves.iter().map(|(at, s)| (*at, s)).collect();
@@ -1641,6 +1701,7 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
     for &(to, _, len) in ranges {
         victory_gpu::title_memory_streamed(to as usize, len as usize);
     }
+    let _prio = victory_gpu::HighPriorityGuard::enter();
     let _stall = victory_gpu::StallProbe::begin("soft_copies", pages.len(), 0);
     let panel = victory_gpu::panel_log_enabled();
     let t_total = panel.then(std::time::Instant::now);
@@ -1655,14 +1716,14 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
         settle_ahead_items(pages.iter().filter_map(|&(to, from)| from.map(|_| (to, None))));
     }
     let t_ahead = began_ahead.map_or(0, |t| t.elapsed().as_micros() as u64);
-    let busy_targets: Vec<(usize, Option<Slice>)> = pages.iter().map(|&(to, _)| (to, None)).collect();
+    let busy_targets = build_shard_targets(pages.iter().map(|&(to, _)| to));
     let mut t_busy = 0u64;
+    let mut t_find_busy = 0u64;
     let mut t_phys = 0u64;
     let mut t_remap = 0u64;
-    let _prio = victory_gpu::HighPriorityGuard::enter();
     let (mut physical, ranges, changing) = loop {
         let began_busy = panel.then(std::time::Instant::now);
-        wait_not_busy(&busy_targets);
+        wait_not_busy_targets(&busy_targets);
         if let Some(t) = began_busy {
             t_busy += t.elapsed().as_micros() as u64;
         }
@@ -1671,7 +1732,12 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
         if let Some(t) = began_phys {
             t_phys += t.elapsed().as_micros() as u64;
         }
-        if let Some(busy_at) = find_busy_page(pages.iter().map(|&(to, _)| to)) {
+        let began_fb = panel.then(std::time::Instant::now);
+        let found_busy = find_busy_page_targets(&busy_targets);
+        if let Some(t) = began_fb {
+            t_find_busy += t.elapsed().as_micros() as u64;
+        }
+        if let Some(busy_at) = found_busy {
             drop(p);
             let began_busy = panel.then(std::time::Instant::now);
             wait_page_not_busy(busy_at);
@@ -1689,7 +1755,12 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
         if let Some(t) = began_remap {
             t_remap += t.elapsed().as_micros() as u64;
         }
-        if let Some(busy_at) = find_busy_page(pages.iter().map(|&(to, _)| to)) {
+        let began_fb = panel.then(std::time::Instant::now);
+        let found_busy = find_busy_page_targets(&busy_targets);
+        if let Some(t) = began_fb {
+            t_find_busy += t.elapsed().as_micros() as u64;
+        }
+        if let Some(busy_at) = found_busy {
             drop(changing);
             drop(p);
             let began_busy = panel.then(std::time::Instant::now);
@@ -1706,6 +1777,7 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
     if let Some(t) = began_note {
         t_remap += t.elapsed().as_micros() as u64;
     }
+    let began_slices = panel.then(std::time::Instant::now);
     let mut ok = true;
     let (to_min, to_max) = pages
         .iter()
@@ -1744,6 +1816,7 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
         }
         wanted.push((to, slice));
     }
+    let t_slices = began_slices.map_or(0, |t| t.elapsed().as_micros() as u64);
     if aside() != 0 {
         let began_apply = panel.then(std::time::Instant::now);
         let tail = apply_aside_under_physical(&mut physical, wanted, false);
@@ -1759,8 +1832,10 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
                 tracing::warn!(
                     pages = pages_count,
                     total_us,
+                    t_slices,
                     t_ahead,
                     t_busy,
+                    t_find_busy,
                     t_phys,
                     t_remap,
                     t_apply,
@@ -1774,8 +1849,8 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
                 );
             }
         }
-        drop(_prio);
         beside(&unmap, &map);
+        drop(_prio);
     } else {
         let began_apply = panel.then(std::time::Instant::now);
         apply(&mut physical, wanted);
@@ -1789,8 +1864,10 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
                 tracing::warn!(
                     pages = pages_count,
                     total_us,
+                    t_slices,
                     t_ahead,
                     t_busy,
+                    t_find_busy,
                     t_phys,
                     t_remap,
                     t_apply,
@@ -2764,25 +2841,34 @@ impl Drop for ClearAddedBusy {
             return;
         }
         let mut cleared_any = false;
+        let mut cleared_in_shard = 0usize;
         let mut cur_shard: Option<(usize, std::sync::RwLockReadGuard<'static, BTreeMap<usize, Entry>>)> = None;
         for &at in &self.0 {
             let shard = table_shard_index(at);
-            let table = match &cur_shard {
-                Some((s, guard)) if *s == shard => &**guard,
-                _ => {
-                    drop(cur_shard.take());
-                    cur_shard = Some((shard, table_shard(shard)));
-                    &*cur_shard.as_ref().unwrap().1
+            if !cur_shard.as_ref().is_some_and(|(s, _)| *s == shard) {
+                if let Some((prev_shard, guard)) = cur_shard.take() {
+                    if cleared_in_shard > 0 {
+                        TABLES[prev_shard].busy_count.fetch_sub(cleared_in_shard, Ordering::AcqRel);
+                        cleared_in_shard = 0;
+                    }
+                    drop(guard);
                 }
-            };
+                cur_shard = Some((shard, table_shard(shard)));
+            }
+            let table = &cur_shard.as_ref().unwrap().1;
             if let Some(e) = table.get(&at)
                 && e.busy.swap(false, Ordering::SeqCst)
             {
-                TABLES[shard].busy_count.fetch_sub(1, Ordering::AcqRel);
+                cleared_in_shard += 1;
                 cleared_any = true;
             }
         }
-        drop(cur_shard);
+        if let Some((prev_shard, guard)) = cur_shard.take() {
+            if cleared_in_shard > 0 {
+                TABLES[prev_shard].busy_count.fetch_sub(cleared_in_shard, Ordering::AcqRel);
+            }
+            drop(guard);
+        }
         if cleared_any {
             notify_busy_cleared();
         }

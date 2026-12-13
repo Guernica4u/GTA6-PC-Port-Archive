@@ -846,6 +846,7 @@ struct PresentWorker {
     state: Mutex<PresentWorkerState>,
     has_work: Condvar,
     idle: Condvar,
+    idle_event: crate::queue::WakeEvent,
 }
 
 struct PresentWorkerState {
@@ -858,6 +859,8 @@ struct PresentWorkerState {
 
 impl PresentWorker {
     fn new() -> Self {
+        let idle_event = crate::queue::WakeEvent::new();
+        let _ = idle_event.raw();
         Self {
             state: Mutex::new(PresentWorkerState {
                 pending: None,
@@ -868,6 +871,7 @@ impl PresentWorker {
             }),
             has_work: Condvar::new(),
             idle: Condvar::new(),
+            idle_event,
         }
     }
 
@@ -896,7 +900,7 @@ impl PresentWorker {
         PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
-    fn wait_idle_timeout(&self, max_wait: std::time::Duration, wait_completion: bool) -> bool {
+    fn wait_idle_timeout(&self, max_wait: std::time::Duration) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.busy {
             return true;
@@ -908,14 +912,11 @@ impl PresentWorker {
         let normal_deadline = began + max_wait;
         let wakeup_deadline = began + max_wait.max(std::time::Duration::from_millis(2));
         while st.busy {
-            if !wait_completion && st.in_present {
-                st.bypassed_gen = st.present_gen;
-                PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                return false;
-            }
             // While `Present(N)` is still queued before `victory-present` picks it up,
             // wait up to `wakeup_deadline` (2 ms safety cap) so Frame N+1 does not cut ahead
-            // of Frame N in DXGI queue order. Once in flight, bypass at `normal_deadline`.
+            // of Frame N in DXGI queue order. Once in flight, allow up to `normal_deadline`
+            // (even when occluded) so `IDXGISwapChain3::Present` can acquire `host.queue` ahead
+            // of Frame N+1's `ExecuteCommandLists`.
             let now = std::time::Instant::now();
             let deadline = if st.in_present { normal_deadline } else { wakeup_deadline };
             let Some(rem) = deadline.checked_duration_since(now) else {
@@ -923,26 +924,10 @@ impl PresentWorker {
                 PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 return false;
             };
-            if rem < std::time::Duration::from_millis(1) {
-                // Windows `Condvar::wait_timeout` (`SleepConditionVariableSRW`) rounds any
-                // sub-ms timeout up to >= 1 ms; spin+yield briefly instead.
-                drop(st);
-                for _ in 0..32 {
-                    std::hint::spin_loop();
-                }
-                std::thread::yield_now();
-                st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            } else {
-                let wait_dur = rem.saturating_sub(std::time::Duration::from_micros(500));
-                if wait_dur < std::time::Duration::from_millis(1) {
-                    drop(st);
-                    std::thread::yield_now();
-                    st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                } else {
-                    let (guard, _) = self.idle.wait_timeout(st, wait_dur).unwrap_or_else(|e| e.into_inner());
-                    st = guard;
-                }
-            }
+            drop(st);
+            let wait_us = (rem.as_micros().clamp(1, u64::MAX as u128)) as u64;
+            self.idle_event.wait_high_res_us(wait_us);
+            st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         }
         PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         true
@@ -961,6 +946,7 @@ impl PresentWorker {
                 st.in_present = false;
                 drop(st);
                 self.0.idle.notify_all();
+                self.0.idle_event.signal();
             }
         }
         let _guard = BusyGuard(self);
@@ -979,7 +965,7 @@ fn present_worker() -> Option<&'static PresentWorker> {
             };
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-            crate::cores::keep_on_fast_cores("victory-present");
+            crate::cores::keep_on_other_cores("victory-present");
             loop {
                 let job = {
                     let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -994,6 +980,7 @@ fn present_worker() -> Option<&'static PresentWorker> {
                     }
                 };
                 w.idle.notify_all();
+                w.idle_event.signal();
                 #[cfg(feature = "diagnostics")]
                 crate::diag_state::set_present(crate::diag_state::WorkerBusyState::Active);
                 w.run_one(job);
@@ -1021,9 +1008,9 @@ fn present_worker_wait_idle() {
     }
 }
 
-fn present_worker_wait_idle_timeout(max_wait: std::time::Duration, wait_completion: bool) {
+fn present_worker_wait_idle_timeout(max_wait: std::time::Duration) {
     if let Some(Some(w)) = PRESENT_WORKER.get() {
-        let _ = w.wait_idle_timeout(max_wait, wait_completion);
+        let _ = w.wait_idle_timeout(max_wait);
     }
 }
 
@@ -1189,8 +1176,7 @@ fn worker() {
             crate::diag_state::set_send(crate::diag_state::SendState::WaitPresent);
             let budget = present_wait_budget();
             if !budget.is_zero() {
-                let wait_completion = super::present_stage::last_present_ok();
-                present_worker_wait_idle_timeout(budget, wait_completion);
+                present_worker_wait_idle_timeout(budget);
             }
         }
         // Coalesce an already-queued trailing `present_copy` / `DeferredCopy`
@@ -2399,6 +2385,7 @@ mod tests {
                     let job = st.pending.take().unwrap();
                     drop(st);
                     w_bg.idle.notify_all();
+                    w_bg.idle_event.signal();
                     job
                 };
                 w_bg.run_one(job);
@@ -2418,10 +2405,10 @@ mod tests {
         }));
         entered.wait();
 
-        assert!(!w.wait_idle_timeout(Duration::from_millis(2), true));
+        assert!(!w.wait_idle_timeout(Duration::from_millis(2)));
         // Same `present_gen` latches bypassed: second timeout returns immediately without sleeping 50ms.
         let t0 = Instant::now();
-        assert!(!w.wait_idle_timeout(Duration::from_millis(50), true));
+        assert!(!w.wait_idle_timeout(Duration::from_millis(50)));
         assert!(t0.elapsed() < Duration::from_millis(15));
 
         *release.0.lock().unwrap() = true;
@@ -2434,7 +2421,7 @@ mod tests {
         w.start_fn(Box::new(move || {
             done_job.store(true, Ordering::Release);
         }));
-        assert!(w.wait_idle_timeout(Duration::from_millis(500), true));
+        assert!(w.wait_idle_timeout(Duration::from_millis(500)));
         assert!(done.load(Ordering::Acquire));
 
         stop.store(true, Ordering::Release);
@@ -2461,7 +2448,7 @@ mod tests {
         // Waiting with `max_wait = 50 us` while `!in_present` must NOT bypass at 50 us;
         // it must wait up to `wakeup_deadline` (~2 ms safety cap) before timing out.
         let t0 = Instant::now();
-        assert!(!w.wait_idle_timeout(Duration::from_micros(50), true));
+        assert!(!w.wait_idle_timeout(Duration::from_micros(50)));
         assert!(t0.elapsed() >= Duration::from_millis(1));
         assert!(!ran.load(Ordering::Acquire));
 
@@ -2472,6 +2459,7 @@ mod tests {
             let job = st.pending.take().unwrap();
             drop(st);
             w.idle.notify_all();
+            w.idle_event.signal();
             job
         };
         w.run_one(job);
@@ -2489,12 +2477,12 @@ mod tests {
             st.pending.take().unwrap()
         };
         w.run_one(job2);
-        assert!(w.wait_idle_timeout(Duration::from_millis(500), true));
+        assert!(w.wait_idle_timeout(Duration::from_millis(500)));
         assert!(next_ran.load(Ordering::Acquire));
     }
 
     #[test]
-    fn present_worker_occluded_mode_returns_immediately_once_in_present() {
+    fn present_worker_wakes_early_when_present_completes_and_enforces_min_in_present_wait() {
         use super::{Condvar, Mutex, Ordering, PresentWorker};
         use std::sync::{Arc, Barrier};
         use std::sync::atomic::AtomicBool;
@@ -2518,6 +2506,7 @@ mod tests {
                     let job = st.pending.take().unwrap();
                     drop(st);
                     w_bg.idle.notify_all();
+                    w_bg.idle_event.signal();
                     job
                 };
                 w_bg.run_one(job);
@@ -2537,13 +2526,27 @@ mod tests {
         }));
         entered.wait();
 
+        // While `in_present == true` and blocked, `wait_idle_timeout` must respect
+        // `max_wait` (no 0 us FIFO bypass).
         let t0 = Instant::now();
-        assert!(!w.wait_idle_timeout(Duration::from_millis(50), false));
-        assert!(t0.elapsed() < Duration::from_millis(10));
+        assert!(!w.wait_idle_timeout(Duration::from_millis(4)));
+        assert!(t0.elapsed() >= Duration::from_millis(2));
 
         *release.0.lock().unwrap() = true;
         release.1.notify_all();
         w.wait_idle();
+
+        // Signaling completion via `idle_event` wakes a long timeout well before 500 ms.
+        let entered2 = Arc::new(Barrier::new(2));
+        let entered2_job = entered2.clone();
+        w.start_fn(Box::new(move || {
+            entered2_job.wait();
+            std::thread::sleep(Duration::from_millis(2));
+        }));
+        entered2.wait();
+        let wake_t0 = Instant::now();
+        assert!(w.wait_idle_timeout(Duration::from_millis(500)));
+        assert!(wake_t0.elapsed() < Duration::from_millis(50));
 
         stop.store(true, Ordering::Release);
         w.has_work.notify_all();
