@@ -556,38 +556,21 @@ impl<'a> Lower<'a> {
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
-    /// top bit when `signed`; widths from 32 on take every bit. A signed
-    /// field that runs past bit 31 extends from bit 31, as the hardware
-    /// does: the shift is arithmetic then.
+    /// top bit when `signed`; widths from 32 on take every bit. DXIL `Ibfe` (51)
+    /// / `Ubfe` (52) match all `0 <= width <= 31` edge cases (`w&31 == 0 -> 0`,
+    /// `off&31`, `off+w >= 32`); `width >= 32` falls back to `(a >> (off & 31))`.
     pub(super) fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
         let c = self.cur;
-        let (k31, k32, zero, one, ones) = (
-            self.s.m.i32(31),
-            self.s.m.i32(32),
-            self.s.m.i32(0),
-            self.s.m.i32(1),
-            self.s.m.i32(u32::MAX),
-        );
-        let off = self.s.m.bin(c, Bin::And, off, k31);
+        let (k31, k32) = (self.s.m.i32(31), self.s.m.i32(32));
+        let off31 = self.s.m.bin(c, Bin::And, off, k31);
         let shift = if signed { Bin::AShr } else { Bin::LShr };
-        let shifted = self.s.m.bin(c, shift, a, off);
+        let shifted = self.s.m.bin(c, shift, a, off31);
         let full = self.s.m.cmp(c, pred::IUGE, width, k32);
-        let w = self.s.m.bin(c, Bin::And, width, k31);
-        let mask = self.s.m.bin(c, Bin::Shl, one, w);
-        let mask = self.s.m.bin(c, Bin::Sub, mask, one);
-        let mask = self.s.m.select(c, full, ones, mask);
-        let r = self.s.m.bin(c, Bin::And, shifted, mask);
-        if !signed {
-            return r;
-        }
-        // Sign-extend a field narrower than 32 bits (none for width 0).
-        let left = self.s.m.bin(c, Bin::Sub, k32, w);
-        let left = self.s.m.bin(c, Bin::And, left, k31);
-        let t = self.s.m.bin(c, Bin::Shl, r, left);
-        let t = self.s.m.bin(c, Bin::AShr, t, left);
-        let is0 = self.s.m.cmp(c, pred::EQ, w, zero);
-        let keep = self.s.m.bin(c, Bin::Or, full, is0);
-        self.s.m.select(c, keep, r, t)
+        let code = if signed { 51 } else { 52 };
+        let narrow = self
+            .s
+            .op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, code, &[width, off, a]);
+        self.s.m.select(c, full, shifted, narrow)
     }
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host

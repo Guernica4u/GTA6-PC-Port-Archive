@@ -6635,6 +6635,54 @@ fn ashr_of_shl_preserves_sign_extension_and_folds_strictly_nonneg() {
     m.write();
 }
 
+#[test]
+fn int_range_ibfe_proves_nonneg_only_when_sign_bit_zero() {
+    let Kit { mut m, b, reads, writes, .. } = kit();
+    let i32t = m.int(32);
+    let ter_ty = m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
+    m.ptr(ter_ty);
+    let tertiary = m.function("dx.op.tertiary.i32", ter_ty, Some(Attr::ReadNone), false);
+
+    let k0 = m.i32(0);
+    let k1 = m.i32(1);
+    let k4 = m.i32(4);
+    let k5 = m.i32(5);
+    let k_ff = m.i32(0xFF);
+    let op_ibfe = m.i32(51);
+
+    let raw = m.call(b, reads, vec![k0, k1]);
+    let masked = m.bin(b, Bin::And, raw, k_ff);
+
+    // Width 0 -> exact 0 (never negative).
+    let w0 = m.call(b, tertiary, vec![op_ibfe, k0, k4, raw]);
+    // Width 5, off 4 on `(raw & 0xFF)` extracts bits 4..=8; bit 8 is 0 -> proven non-negative [0, 15].
+    let safe_pos = m.call(b, tertiary, vec![op_ibfe, k5, k4, masked]);
+    // Width 4, off 4 on `(raw & 0xFF)` extracts bits 4..=7; bit 7 may be 1 -> must NOT prove non-negative.
+    let may_neg = m.call(b, tertiary, vec![op_ibfe, k4, k4, masked]);
+
+    let neg0 = m.cmp(b, pred::SLT, w0, k0);
+    let neg_safe = m.cmp(b, pred::SLT, safe_pos, k0);
+    let neg_may = m.cmp(b, pred::SLT, may_neg, k0);
+    let c0 = m.select(b, neg0, k1, k0);
+    let c1 = m.select(b, neg_safe, k1, k0);
+    let c2 = m.select(b, neg_may, k1, k0);
+    m.call(b, writes, vec![c0, c1]);
+    m.call(b, writes, vec![c2, k0]);
+    m.terminate(b, Term::Ret);
+
+    m.optimise(ALL);
+    let slt_count: usize = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(pred::SLT, _, _)))
+        .count();
+    assert_eq!(
+        slt_count, 1,
+        "only `may_neg` Ibfe(4, 4, x & 0xFF) should retain `icmp slt < 0`; w=0 and clear-sign-bit Ibfe must fold"
+    );
+    m.write();
+}
+
 
 
 

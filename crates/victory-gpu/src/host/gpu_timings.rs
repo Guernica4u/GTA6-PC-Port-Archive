@@ -10,7 +10,7 @@
 //! slowest PSOs per frame.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -97,6 +97,8 @@ pub(crate) struct ListTimer {
     dispatches: AtomicU32,
     indirects: AtomicU32,
     barriers: AtomicU32,
+    last_label_ptr: AtomicUsize,
+    last_label_len: AtomicUsize,
     state: Mutex<SpanState>,
 }
 
@@ -131,6 +133,8 @@ impl ListTimer {
         timer.dispatches.store(0, Ordering::Relaxed);
         timer.indirects.store(0, Ordering::Relaxed);
         timer.barriers.store(0, Ordering::Relaxed);
+        timer.last_label_ptr.store(0, Ordering::Relaxed);
+        timer.last_label_len.store(0, Ordering::Relaxed);
         {
             let mut state = timer.state.lock().unwrap_or_else(|e| e.into_inner());
             state.labels.clear();
@@ -194,6 +198,8 @@ impl ListTimer {
                 dispatches: AtomicU32::new(0),
                 indirects: AtomicU32::new(0),
                 barriers: AtomicU32::new(0),
+                last_label_ptr: AtomicUsize::new(0),
+                last_label_len: AtomicUsize::new(0),
                 state: Mutex::new(SpanState {
                     labels: Vec::with_capacity(32),
                     resolved_queries: 0,
@@ -221,12 +227,23 @@ impl ListTimer {
     /// Starts a new coalesced GPU timestamp span if `label` differs from the
     /// active span on this command list (zero allocation for static tags).
     pub(crate) fn mark_static(&self, list: &ID3D12GraphicsCommandList, label: &'static str) {
+        if self.last_label_ptr.load(Ordering::Relaxed) == label.as_ptr() as usize
+            && self.last_label_len.load(Ordering::Relaxed) == label.len()
+        {
+            return;
+        }
         self.mark_with(list, label, || SpanLabel::Static(label));
     }
 
     /// Starts a new coalesced GPU timestamp span for a shared pipeline name (`Arc<str>`).
     pub(crate) fn mark_arc(&self, list: &ID3D12GraphicsCommandList, label: &std::sync::Arc<str>) {
-        self.mark_with(list, label.as_ref(), || SpanLabel::Arc(std::sync::Arc::clone(label)));
+        let s = label.as_ref();
+        if self.last_label_ptr.load(Ordering::Relaxed) == s.as_ptr() as usize
+            && self.last_label_len.load(Ordering::Relaxed) == s.len()
+        {
+            return;
+        }
+        self.mark_with(list, s, || SpanLabel::Arc(std::sync::Arc::clone(label)));
     }
 
     /// Starts a new coalesced GPU timestamp span if `label` differs from the
@@ -252,12 +269,30 @@ impl ListTimer {
         }
         // SAFETY: open command list and live timestamp query heap within bounds.
         unsafe { list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, idx) };
-        state.labels.push(make());
+        let built = make();
+        match &built {
+            SpanLabel::Static(s) => {
+                self.last_label_ptr.store(s.as_ptr() as usize, Ordering::Relaxed);
+                self.last_label_len.store(s.len(), Ordering::Relaxed);
+            }
+            SpanLabel::Arc(s) => {
+                let st = s.as_ref();
+                self.last_label_ptr.store(st.as_ptr() as usize, Ordering::Relaxed);
+                self.last_label_len.store(st.len(), Ordering::Relaxed);
+            }
+            SpanLabel::Owned(_) => {
+                self.last_label_ptr.store(0, Ordering::Relaxed);
+                self.last_label_len.store(0, Ordering::Relaxed);
+            }
+        }
+        state.labels.push(built);
     }
 
     /// Emits the closing timestamp and resolves all recorded queries into the
     /// persistently mapped readback buffer before `ID3D12GraphicsCommandList::Close`.
     pub(crate) fn finish(&self, list: &ID3D12GraphicsCommandList) {
+        self.last_label_ptr.store(0, Ordering::Relaxed);
+        self.last_label_len.store(0, Ordering::Relaxed);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let n = state.labels.len() as u32;
         if n == 0 {
@@ -288,6 +323,8 @@ impl ListTimer {
         let (buf_b, glob_b, leg_b) = barrier_diag;
         let (labels, resolved, submitted) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.last_label_ptr.store(0, Ordering::Relaxed);
+            self.last_label_len.store(0, Ordering::Relaxed);
             let labels = std::mem::take(&mut state.labels);
             let resolved = std::mem::replace(&mut state.resolved_queries, 0);
             let submitted = std::mem::replace(&mut state.submitted, false);

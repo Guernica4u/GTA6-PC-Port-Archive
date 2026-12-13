@@ -1235,9 +1235,15 @@ impl Batch {
                 }
             });
             let guard_started = track_time.then(std::time::Instant::now);
-            // Fan out soft-table scans onto `victory-wide-*` only when few ready
-            // items are running so we do not queue behind a full ready wave.
-            let parallel_guard = ready_len < crate::shadow::wide_threads_count() / 2;
+            // Fan out soft-table scans onto `victory-wide-*` when few ready
+            // items are running, or when soft scans are large enough to amortize
+            // without queuing behind heavy copy waves.
+            let soft_blocks: usize = soft_sr
+                .iter()
+                .map(|&(s, e)| e.saturating_sub(s).div_ceil(crate::watch::PAGE))
+                .sum();
+            let parallel_guard = ready_len < crate::shadow::wide_threads_count() / 2
+                || (soft_blocks >= 1024 && ready_bytes < (2 << 20));
             let _soft_preguarded = crate::soft::guard_views_ranges_scoped_with(&soft_sr, parallel_guard);
             let guard_us = guard_started.map_or(0, |s| s.elapsed().as_micros() as u64);
             if guard_us > 0 {

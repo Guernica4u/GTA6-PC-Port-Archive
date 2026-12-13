@@ -4845,7 +4845,13 @@ impl State {
             let known = vec![None; due.len()];
             (due, known, 0usize, 0, false, false)
         } else if handed_back {
-            handed = host.handed.lock().unwrap_or_else(|e| e.into_inner()).take(16);
+            let thin = crate::list::thin::translating();
+            let (take_n, max_unprep) = if thin { (4, 1) } else { (16, 16) };
+            handed = host
+                .handed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_prefer_prepared(take_n, max_unprep);
             let due: Vec<(u32, u64)> = handed.iter().map(|(index, slot)| (*index, slot.write)).collect();
             let known = vec![None; due.len()];
             (due, known, 0usize, HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed) as usize, false, false)
@@ -5553,6 +5559,17 @@ impl State {
                     crate::list::ensure_state(list, resource, SHADER_RESOURCE);
                     prepared_used = Some(prep.clone());
                 } else {
+                    if handed_back
+                        && crate::list::thin::translating()
+                        && (until.is_some_and(|u| std::time::Instant::now() >= u)
+                            || crate::list::thin::submit_waiting()
+                            || crate::list::thin::current_submitted()
+                            || crate::list::thin::urgent_waiting())
+                    {
+                        served = false;
+                        end = End::Piece;
+                        break;
+                    }
                     if handed_back && crate::texture::ahead::pending(resource) {
                         tells.tell(index, write, Told::Later(frame, 1));
                         continue;

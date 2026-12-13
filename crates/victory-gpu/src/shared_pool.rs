@@ -499,13 +499,6 @@ fn create_slab_heap_async(device: &ID3D12Device, block_bytes: u64) -> Option<Rip
         return None;
     }
     let (keeper, zeroed) = warm_slab_heap(device, &heap, block_bytes, nz == D3D12_HEAP_FLAG_NONE);
-    if begun > crate::host::submissions().1
-        && let Err(e) = crate::host::mapped_at(device, std::panic::Location::caller())
-    {
-        tracing::warn!(error = %e, size_mb = block_bytes >> 20, "async shared buffer pool heap map failed");
-        crate::host::drop_later(vec![SendSlabDrop { keeper, heap }]);
-        return None;
-    }
     crate::ledger::note(&heap, crate::ledger::slot_at("shared buffer pool", std::panic::Location::caller(), false), block_bytes, || {
         format!("a {} MB heap of shared buffers", block_bytes >> 20)
     });
@@ -513,7 +506,7 @@ fn create_slab_heap_async(device: &ID3D12Device, block_bytes: u64) -> Option<Rip
         keeper,
         heap,
         block_bytes,
-        begun: 0,
+        begun,
         residency_val,
         resident_done: true,
         zeroed,
@@ -526,6 +519,14 @@ fn wake_ripener(device: &ID3D12Device) {
     STARTED.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("victory-shared-ripener".into()).spawn(|| {
             crate::cores::keep_on_other_cores("victory-shared-ripener");
+            #[cfg(windows)]
+            // SAFETY: lowering background ripener thread priority on the current thread handle.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             loop {
                 {
                     let mut asked = RIPEN_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());

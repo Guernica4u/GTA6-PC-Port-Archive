@@ -310,15 +310,38 @@ impl Handed {
     }
 
     /// Up to `n` of them, the first handed first, for a list to serve.
+    #[cfg(test)]
     pub(crate) fn take(&mut self, n: usize) -> Vec<(u32, HandedSlot)> {
+        self.take_prefer_prepared(n, n)
+    }
+
+    /// Up to `n` slots for a list to serve, preferring entries with detached
+    /// `prepared` staging and capping unprepared fallback entries at `max_unprepared`
+    /// while preserving FIFO ordering among skipped unprepared entries.
+    pub(crate) fn take_prefer_prepared(&mut self, n: usize, max_unprepared: usize) -> Vec<(u32, HandedSlot)> {
         let mut out = Vec::new();
+        let mut deferred = Vec::new();
+        let mut unprep_taken = 0usize;
         while out.len() < n
             && let Some(index) = self.order.pop_front()
         {
-            if let Some(slot) = self.slots.remove(&index) {
-                self.serving.insert(index, slot.write);
-                out.push((index, slot));
+            let Some(slot) = self.slots.get(&index) else {
+                continue;
+            };
+            let prepared = slot.prepared.is_some();
+            if !prepared && unprep_taken >= max_unprepared {
+                deferred.push(index);
+                continue;
             }
+            if !prepared {
+                unprep_taken += 1;
+            }
+            let slot = self.slots.remove(&index).expect("checked");
+            self.serving.insert(index, slot.write);
+            out.push((index, slot));
+        }
+        for index in deferred.into_iter().rev() {
+            self.order.push_front(index);
         }
         out
     }
@@ -511,6 +534,38 @@ mod tests {
         assert_eq!(handed.len(), 0);
         handed.release(&all);
         assert!(!handed.holds(5, 3) && !handed.holds(3, 2) && !handed.holds(7, 4));
+    }
+
+    #[test]
+    fn take_prefer_prepared_prioritizes_prepared_and_preserves_fifo_order() {
+        let make_slot = |write, prepared| HandedSlot {
+            write,
+            same: false,
+            soon: false,
+            prepared,
+            there: None,
+        };
+        let mut handed = Handed::default();
+        handed.hand(10, make_slot(1, None));
+        handed.hand(11, make_slot(2, None));
+        handed.hand(12, make_slot(3, None));
+
+        // Only 1 unprepared allowed when none are prepared; 11 and 12 stay in FIFO order.
+        let taken = handed.take_prefer_prepared(4, 1);
+        assert_eq!(taken.iter().map(|s| s.0).collect::<Vec<_>>(), vec![10]);
+        assert_eq!(handed.len(), 2);
+
+        // Next unprepared slot pops in FIFO order (11 before 12).
+        let taken2 = handed.take_prefer_prepared(4, 1);
+        assert_eq!(taken2.iter().map(|s| s.0).collect::<Vec<_>>(), vec![11]);
+        assert_eq!(handed.len(), 1);
+
+        handed.put_back(&taken2);
+        handed.put_back(&taken);
+        assert_eq!(handed.len(), 3);
+        let all = handed.take_prefer_prepared(4, 4);
+        assert_eq!(all.iter().map(|s| s.0).collect::<Vec<_>>(), vec![10, 11, 12]);
+        handed.release(&all);
     }
 
     #[test]

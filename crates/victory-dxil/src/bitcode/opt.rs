@@ -4474,25 +4474,35 @@ impl Module {
                             }
                             _ => IntRange::top(bits),
                         },
-                        (52, [w, off, val]) if fname == "dx.op.tertiary.i32" && bits == 32 => match self.int_k(*w) {
-                            Some((_, wk)) => {
-                                let w31 = (wk & 31) as u32;
-                                if w31 == 0 {
-                                    IntRange::exact(bits, 0)
-                                } else if let Some((_, ok)) = self.int_k(*off) {
-                                    let o31 = (ok & 31) as u32;
-                                    let eff_w = w31.min(32 - o31);
-                                    let wm = if eff_w == 32 { u64::from(u32::MAX) } else { (1u64 << eff_w) - 1 };
-                                    let may_one = rec(*val, budget)
-                                        .map_or(wm, |(_, rv)| (rv.may_one >> o31) & wm);
-                                    IntRange::new(bits, 0, may_one, may_one)
-                                } else {
-                                    let wm = (1u64 << w31) - 1;
-                                    IntRange::new(bits, 0, wm, wm)
+                        (op @ (51 | 52), [w, off, val]) if fname == "dx.op.tertiary.i32" && bits == 32 => {
+                            let signed = op == 51;
+                            match self.int_k(*w) {
+                                Some((_, wk)) => {
+                                    let w31 = (wk & 31) as u32;
+                                    if w31 == 0 {
+                                        IntRange::exact(bits, 0)
+                                    } else if let Some((_, ok)) = self.int_k(*off) {
+                                        let o31 = (ok & 31) as u32;
+                                        let eff_w = w31.min(32 - o31);
+                                        let wm = if eff_w == 32 { u64::from(u32::MAX) } else { (1u64 << eff_w) - 1 };
+                                        let sign_bit = 1u64 << (o31 + eff_w - 1);
+                                        let rv = rec(*val, budget);
+                                        if signed && rv.is_none_or(|(_, r)| (r.may_one & sign_bit) != 0) {
+                                            IntRange::top(bits)
+                                        } else {
+                                            let may_one = rv.map_or(wm, |(_, r)| (r.may_one >> o31) & wm);
+                                            IntRange::new(bits, 0, may_one, may_one)
+                                        }
+                                    } else if !signed {
+                                        let wm = (1u64 << w31) - 1;
+                                        IntRange::new(bits, 0, wm, wm)
+                                    } else {
+                                        IntRange::top(bits)
+                                    }
                                 }
+                                None => IntRange::top(bits),
                             }
-                            None => IntRange::top(bits),
-                        },
+                        }
                         (118, [x]) if fname.starts_with("dx.op.waveReadLaneFirst.") => {
                             // `WaveReadLaneFirst(x)` reads `x` from an active lane at its
                             // definition point, so drop downstream branch `facts` (as for Phi).

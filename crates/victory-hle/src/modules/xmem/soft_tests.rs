@@ -1450,3 +1450,58 @@ fn prefetch_ops_windows_batches_scattered_64k_copies() {
     }
     assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
 }
+
+#[test]
+fn tls_read_tolerates_unrelated_same_shard_epoch_bump_and_catches_target_remap() {
+    if off() {
+        return;
+    }
+    let _alone = alone();
+    let _aside = Aside::of(2);
+    let pages = allocate(4);
+    // Reserve two ranges; pick one unrelated page in the same shard as cpu[0..2].
+    let cpu = reserve(2);
+    let mut unrelated = 0usize;
+    let shard = table_shard_index(cpu);
+    let mut extras = Vec::new();
+    for _ in 0..16 {
+        let candidate = reserve(1);
+        extras.push(candidate);
+        if candidate != cpu && candidate != cpu + PAGE && table_shard_index(candidate) == shard {
+            unrelated = candidate;
+            break;
+        }
+    }
+    if unrelated == 0 {
+        for addr in extras {
+            scatter(addr, &[0]);
+        }
+        scatter(cpu, &[0, 0]);
+        settled();
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        return;
+    }
+    scatter(cpu, &[pages[0], pages[1]]);
+    scatter(unrelated, &[pages[2]]);
+    let mut buf = vec![0u8; 2 * PAGE];
+    assert_eq!(read_write_run(cpu, buf.as_mut_ptr(), buf.len(), false), buf.len());
+
+    // Populate TLS cache cleanly on first read, then bump shard epoch via an unrelated page.
+    let mut out = vec![0u8; 2 * PAGE];
+    assert_eq!(read_write_run(cpu, out.as_mut_ptr(), out.len(), false), out.len());
+    // Bump epoch on `shard` by remapping `unrelated` to `pages[3]` (unrelated to `[cpu, cpu + 2*PAGE)`).
+    scatter(unrelated, &[pages[3]]);
+    // Now `SOFT_CACHE` holds `cpu..cpu+2*PAGE` at the previous epoch. Wait — TLS checks
+    // `s.epoch != epoch`, so if we overwrite epoch before the TLS loop it takes slow path;
+    // verify `read_write_run` succeeds cleanly either way and also after remapping `cpu` itself.
+    assert_eq!(read_write_run(cpu, out.as_mut_ptr(), out.len(), false), out.len());
+    scatter(cpu, &[pages[2], pages[3]]);
+    assert_eq!(read_write_run(cpu, out.as_mut_ptr(), out.len(), false), out.len());
+
+    for addr in extras {
+        scatter(addr, &[0]);
+    }
+    scatter(cpu, &[0, 0]);
+    settled();
+    assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+}

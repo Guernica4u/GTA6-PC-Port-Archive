@@ -2031,3 +2031,112 @@ fn v_cvt_u32_f32_elides_redundant_nan_check_while_i32_keeps_it() {
         }
     }
 }
+
+#[test]
+fn s_bfe_lowers_to_native_dxil_bfe_and_validates() {
+    let lower_sbfe = |body: &[u32]| -> Lowered {
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xFA00_0000,
+        ];
+        words.extend_from_slice(body);
+        words.extend_from_slice(&[
+            0x7E00_0206, // v_mov_b32 v0, s6
+            0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0x8002_0000,
+            S_ENDPGM,
+        ]);
+        let constants = RootParam {
+            sgprs: 4,
+            ..root(RootType::Constants, 0, 0)
+        };
+        let buffer = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let mut lowered = lower_with(
+            &words,
+            vec![constants, root(RootType::Table, 4, 1)],
+            vec![buffer],
+        )
+        .expect("s_bfe shader lowers");
+        #[cfg(windows)]
+        {
+            if let Some(p) = super::super::validator::Validator::default_path()
+                && let Ok(mut v) = super::super::validator::Validator::load(Some(&p))
+            {
+                v.validate(&mut lowered.dxil).expect("s_bfe dxil validation");
+            }
+        }
+        lowered
+    };
+    let sop2 = |op: u8, sdst: u8, src0: u8, src1: u8| -> u32 {
+        0x8000_0000 | (u32::from(op) & 0x7F) << 23 | (u32::from(sdst) & 0x7F) << 16 | (u32::from(src1)) << 8 | u32::from(src0)
+    };
+
+    // Literal s_bfe_u32 / s_bfe_i32 with w=8, off=4 -> native Ubfe (52) / Ibfe (51).
+    let lit_u = lower_sbfe(&[sop2(0x27, 6, 0, 255), 0x0008_0004]);
+    let lit_i = lower_sbfe(&[sop2(0x28, 6, 0, 255), 0x0008_0004]);
+    // Literal w=0 -> folds to 0; literal w=32/64, off=4 -> direct lshr/ashr without tertiary bfe.
+    let lit_u0 = lower_sbfe(&[sop2(0x27, 6, 0, 255), 0x0000_0004]);
+    let lit_i0 = lower_sbfe(&[sop2(0x28, 6, 0, 255), 0x0000_0004]);
+    let lit_u32 = lower_sbfe(&[sop2(0x27, 6, 0, 255), 0x0020_0004]);
+    let lit_i32 = lower_sbfe(&[sop2(0x28, 6, 0, 255), 0x0020_0004]);
+    let lit_u64 = lower_sbfe(&[sop2(0x27, 6, 0, 255), 0x0040_0004]);
+    let lit_i64 = lower_sbfe(&[sop2(0x28, 6, 0, 255), 0x0040_0004]);
+    // Dynamic s_bfe_u32 / s_bfe_i32 (src1 in s1) -> native Ubfe / Ibfe + width>=32 select.
+    let dyn_u = lower_sbfe(&[sop2(0x27, 6, 0, 1)]);
+    let dyn_i = lower_sbfe(&[sop2(0x28, 6, 0, 1)]);
+
+    #[cfg(windows)]
+    {
+        if let Some(ll) = dump_test_dxil(&lit_u.dxil) {
+            assert!(
+                ll.contains("@dx.op.tertiary.i32(i32 52, i32 8, i32 4,"),
+                "literal s_bfe_u32 must emit Ubfe(52, 8, 4):\n{ll}"
+            );
+        }
+        if let Some(ll) = dump_test_dxil(&lit_i.dxil) {
+            assert!(
+                ll.contains("@dx.op.tertiary.i32(i32 51, i32 8, i32 4,"),
+                "literal s_bfe_i32 must emit Ibfe(51, 8, 4):\n{ll}"
+            );
+        }
+        for ll in [dump_test_dxil(&lit_u0.dxil), dump_test_dxil(&lit_i0.dxil)]
+            .into_iter()
+            .flatten()
+        {
+            assert!(!ll.contains("@dx.op.tertiary.i32"), "w=0 must fold without bfe:\n{ll}");
+            assert!(ll.contains(", i32 0,"), "w=0 must store zero:\n{ll}");
+        }
+        for ll in [dump_test_dxil(&lit_u32.dxil), dump_test_dxil(&lit_u64.dxil)]
+            .into_iter()
+            .flatten()
+        {
+            assert!(!ll.contains("@dx.op.tertiary.i32"), "u32 w>=32 must use shift:\n{ll}");
+            assert!(ll.contains("lshr i32"), "u32 w>=32 off=4 must use lshr:\n{ll}");
+        }
+        for ll in [dump_test_dxil(&lit_i32.dxil), dump_test_dxil(&lit_i64.dxil)]
+            .into_iter()
+            .flatten()
+        {
+            assert!(!ll.contains("@dx.op.tertiary.i32"), "i32 w>=32 must use shift:\n{ll}");
+            assert!(ll.contains("ashr i32"), "i32 w>=32 off=4 must use ashr:\n{ll}");
+        }
+        if let Some(ll) = dump_test_dxil(&dyn_u.dxil) {
+            assert!(ll.contains("@dx.op.tertiary.i32(i32 52,"), "dynamic s_bfe_u32 must emit Ubfe(52):\n{ll}");
+            assert!(ll.contains("icmp uge i32"), "dynamic s_bfe_u32 must select w>=32:\n{ll}");
+        }
+        if let Some(ll) = dump_test_dxil(&dyn_i.dxil) {
+            assert!(ll.contains("@dx.op.tertiary.i32(i32 51,"), "dynamic s_bfe_i32 must emit Ibfe(51):\n{ll}");
+            assert!(ll.contains("icmp uge i32"), "dynamic s_bfe_i32 must select w>=32:\n{ll}");
+        }
+    }
+}

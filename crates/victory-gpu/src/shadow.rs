@@ -1024,7 +1024,7 @@ const MAPPED_SPARE_MOST: u64 = 192 << 20;
 const MAPPED_SPARE_MOST_LIMITED: u64 = 32 << 20;
 const MAPPED_SPARE_HOT_FLOOR: u64 = 32 << 20;
 const MAPPED_SPARE_MAX_ONE: u64 = 8 << 20;
-const REBAR_RIPEN_PLAN: [(u64, usize); 3] = [(4 << 20, 12), (2 << 20, 4), (1 << 20, 4)];
+const REBAR_RIPEN_PLAN: [(u64, usize); 4] = [(8 << 20, 2), (4 << 20, 12), (2 << 20, 4), (1 << 20, 4)];
 const CARD_UAV_RIPEN_PLAN: [(u64, usize); 3] = [(4 << 20, 4), (2 << 20, 2), (1 << 20, 2)];
 
 struct RipenedRebar {
@@ -1106,6 +1106,14 @@ fn rebar_ripen() {
     STARTED.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("victory-rebar-ripener".into()).spawn(|| {
             crate::cores::keep_on_other_cores("victory-rebar-ripener");
+            #[cfg(windows)]
+            // SAFETY: lowering background ripener thread priority on the current thread handle.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             loop {
                 {
                     let mut asked = REBAR_RIPEN.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1401,7 +1409,7 @@ fn give_mapped_card_buffer(buffer: ID3D12Resource, data: *mut u8, size: u64) {
             return;
         }
         over_soft_target = used > budget / 100 * (target + 2);
-        if over_soft_target && alloc != (4 << 20) {
+        if over_soft_target && alloc != (4 << 20) && alloc != (8 << 20) {
             return;
         }
         over_share |= used > budget / 100 * share;
@@ -5997,11 +6005,11 @@ fn window_victims(entries: &[(u64, u64, usize)], keep: u64) -> Vec<usize> {
     out
 }
 
-/// Under `VICTORY_NVIDIA`, once VRAM window allocations (`ReBAR` or `card`
-/// windows) reach 75% of their cap, evicts unused VRAM windows after 5 s so
-/// dead windows from earlier areas do not pin VRAM window slots and force
-/// newly streamed areas onto PCIe system RAM (`L0`). Off when `VICTORY_NVIDIA`
-/// is disabled.
+/// Once VRAM window allocations (`ReBAR` or `card` windows) reach 75% of their
+/// cap, evicts unused VRAM windows so cold windows from earlier areas do not pin
+/// VRAM slots and force newly streamed areas onto PCIe system RAM (`L0`).
+/// Uses 5 s under `VICTORY_NVIDIA` (for both ReBAR and card caps) and 10 s on
+/// non-NVIDIA / AMD GPUs (for ReBAR `mapped_used`).
 fn vram_window_idle_ms(
     nvidia_mode: bool,
     mapped_used: u64,
@@ -6009,10 +6017,10 @@ fn vram_window_idle_ms(
     card_used: u64,
     card_most: u64,
 ) -> Option<u64> {
-    if !nvidia_mode {
-        return None;
-    }
     let mapped_busy = mapped_most > 0 && mapped_used >= mapped_most * 3 / 4;
+    if !nvidia_mode {
+        return mapped_busy.then_some(10_000);
+    }
     let card_busy = card_most > 0 && card_used >= card_most * 3 / 4;
     (mapped_busy || card_busy).then_some(5_000)
 }
@@ -8194,7 +8202,8 @@ impl Shadow {
         let target_chunks = ((wide_threads() + 1) * 2).max(1);
         let min_pages = if bytes >= (1 << 20) { 4 } else { 2 };
         let part = bytes.div_ceil(target_chunks).div_ceil(PAGE).max(min_pages) * PAGE;
-        let part = part.min(256 << 10);
+        let max_part = if bytes >= (4 << 20) { 512 << 10 } else { 256 << 10 };
+        let part = part.min(max_part);
         let mut parts = Vec::with_capacity(bytes / part + runs.len());
         for &(from, to, known) in runs {
             let mut at = from;
@@ -12665,9 +12674,11 @@ mod held_tests {
     }
 
     #[test]
-    fn nvidia_mode_evicts_idle_vram_windows_when_cap_is_busy() {
+    fn vram_window_idle_evicts_cold_slots_when_cap_is_busy() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(super::vram_window_idle_ms(false, 512 * MIB, 512 * MIB, 1024 * MIB, 1024 * MIB), None);
+        assert_eq!(super::vram_window_idle_ms(false, 100 * MIB, 512 * MIB, 800 * MIB, 1024 * MIB), None);
+        assert_eq!(super::vram_window_idle_ms(false, 400 * MIB, 512 * MIB, 0, 1024 * MIB), Some(10_000));
+        assert_eq!(super::vram_window_idle_ms(false, 512 * MIB, 512 * MIB, 1024 * MIB, 1024 * MIB), Some(10_000));
         assert_eq!(super::vram_window_idle_ms(true, 100 * MIB, 512 * MIB, 200 * MIB, 1024 * MIB), None);
         assert_eq!(super::vram_window_idle_ms(true, 400 * MIB, 512 * MIB, 0, 1024 * MIB), Some(5_000));
         assert_eq!(super::vram_window_idle_ms(true, 0, 512 * MIB, 800 * MIB, 1024 * MIB), Some(5_000));
@@ -13699,6 +13710,13 @@ mod copy_filter_tests {
     #[test]
     fn rebar_and_card_uav_ripen_plans_schedule_buckets_in_order() {
         let mut sizes: Vec<u64> = Vec::new();
+        for _ in 0..2 {
+            let next = super::next_ripen_size_in(&super::REBAR_RIPEN_PLAN, |sz| {
+                sizes.iter().filter(|&&s| s == sz).count()
+            });
+            assert_eq!(next, Some(8 << 20));
+            sizes.push(next.unwrap());
+        }
         for _ in 0..12 {
             let next = super::next_ripen_size_in(&super::REBAR_RIPEN_PLAN, |sz| {
                 sizes.iter().filter(|&&s| s == sz).count()

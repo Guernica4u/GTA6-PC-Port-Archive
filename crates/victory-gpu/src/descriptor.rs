@@ -530,9 +530,10 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 });
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
-                let _ = std::panic::catch_unwind(sync_heaps);
+                let _ = std::panic::catch_unwind(sync_heaps_records);
                 // (What waits for the round has waited long enough.)
                 drop(_over);
+                let _ = std::panic::catch_unwind(maybe_sweep_idle_views);
                 host::fresh_textures(view_heap_at);
             }
         });
@@ -683,7 +684,12 @@ impl Drop for SyncedHeaps {
 /// still runs. [`SYNCED`] counts.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    sync_heaps_records();
     maybe_sweep_idle_views();
+}
+
+#[cfg(windows)]
+fn sync_heaps_records() {
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
         return;

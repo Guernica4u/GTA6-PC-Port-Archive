@@ -350,23 +350,40 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         seg_len_i = seg_len_next;
 
         // Interior vertices: i = 2 .. max_vert - 1 (writes i - 1 immediately upon finalizing).
+        // Software-pipelined: preload i = 2 outside the loop and issue i + 1 loads before
+        // apply_bend_v_to_u + write_vert so VMEM latency hides behind math/stores.
         uint sim_i = sim2;
         uint rest_i = rest2;
+        float3 pl_prev = float3(0.0f, 0.0f, 0.0f);
+        uint4  pl_rest_raw = uint4(0u, 0u, 0u, 0u);
+        uint   pl_wa = 0u;
+        uint   pl_wb = 0u;
+        uint2  pl_w78 = uint2(0u, 0u);
+        float3 pl_pnext = float3(0.0f, 0.0f, 0.0f);
+        if (2u < max_vert) {
+            uint vert2 = strand_vert_base + 2u;
+            pl_prev     = asfloat(uav_sim.Load3(sim_i + 12u));
+            pl_rest_raw = buf_rest.Load4(rest_i + 16u);
+            pl_wa       = buf_asset.Load((vert2 << 3u) + bend_off_a + 4u);
+            pl_wb       = buf_asset.Load((vert2 << 2u) + asset_off52.x);
+            pl_w78      = uav_sim.Load2(sim_i + 28u);
+            pl_pnext    = asfloat(uav_sim.Load3(sim_i + 36u));
+        }
         [loop]
         for (uint i = 2u; i < max_vert; ++i) {
-            float3 prev_i = asfloat(uav_sim.Load3(sim_i + 12u));
-            uint4  rest_raw_next = buf_rest.Load4(rest_i + 16u);
+            float3 prev_i = pl_prev;
+            uint4  rest_raw_next = pl_rest_raw;
             uint   vert_cur = strand_vert_base + i;
-            uint   w_a = buf_asset.Load((vert_cur << 3u) + bend_off_a + 4u);
-            uint   w_b = buf_asset.Load((vert_cur << 2u) + asset_off52.x);
+            uint   w_a = pl_wa;
+            uint   w_b = pl_wb;
 
-            uint2 w78_i = uav_sim.Load2(sim_i + 28u);
+            uint2 w78_i = pl_w78;
             uint  w7_i = w78_i.x;
             bool  alt_i = ((w78_i.y >> 30u) & 1u) != 0u;
             float one_m_damp_i = alt_i ? one_m_damp_1 : one_m_damp_0;
             float vel_damp_i   = alt_i ? vel_damp_1   : vel_damp_0;
 
-            float3 p_next = asfloat(uav_sim.Load3(sim_i + 36u));
+            float3 p_next = pl_pnext;
             float rest_scale_next = f16tof32(rest_raw_next.w);
             float seg_len_next_i = load_seg_len_cached(
                 buf_asset, seg_len_off, vert_cur + 1u, rest_scale_next,
@@ -391,6 +408,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 alt_i ? bc_bias_1  : bc_bias_0,
                 min_alpha, inv_dt_sq, bend_dt_scale, dt_le_1, half_bend_dt_scale
             );
+
+            if ((i + 1u) < max_vert) {
+                uint vert_n = strand_vert_base + (i + 1u);
+                pl_prev     = asfloat(uav_sim.Load3(sim_i + 48u));
+                pl_rest_raw = buf_rest.Load4(rest_i + 32u);
+                pl_wa       = buf_asset.Load((vert_n << 3u) + bend_off_a + 4u);
+                pl_wb       = buf_asset.Load((vert_n << 2u) + asset_off52.x);
+                pl_w78      = uav_sim.Load2(sim_i + 64u);
+                pl_pnext    = asfloat(uav_sim.Load3(sim_i + 72u));
+            }
 
             float3 bend_delta, p_i_new, p_prev_new;
             apply_bend_v_to_u(

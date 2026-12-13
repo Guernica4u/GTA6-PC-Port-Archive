@@ -3324,7 +3324,7 @@ fn prefetch_ops_windows(ops: &[RunOp], sections: &[std::sync::Arc<super::Section
     use std::sync::atomic::AtomicUsize;
     use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if FAULT_IN_FLIGHT.load(Ordering::Acquire) >= 4 {
+    if FAULT_IN_FLIGHT.load(Ordering::Acquire) >= 8 {
         return;
     }
     let total_copy_bytes: usize = ops
@@ -3345,7 +3345,7 @@ fn prefetch_ops_windows(ops: &[RunOp], sections: &[std::sync::Arc<super::Section
         }
     }
     let _prefetch_guard = PrefetchGuard(&PREFETCH_IN_FLIGHT);
-    if PREFETCH_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= 4 {
+    if PREFETCH_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= 8 {
         return;
     }
     let unfaulted_bytes: usize = ops
@@ -3452,7 +3452,7 @@ fn read_write_run_with(
     if !write && page_count <= TLS_RUN_MAX_PAGES {
         let coming_seq = COMING_SLICES_SEQ.load(Ordering::Acquire);
         let check_coming = abort_coming && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0;
-        let mut tls_shards = [(0usize, 0u64); 4];
+        let mut tls_shards = [(0usize, 0u64, 0usize, 0usize, 0usize, 0usize); 4];
         let mut tls_shard_n = 0usize;
         let mut tls_hit = true;
         let mut tls_raced = false;
@@ -3470,14 +3470,17 @@ fn read_write_run_with(
                 let page = first_page + k * PAGE;
                 let shard = table_shard_index(page);
                 let epoch = if tls_shard_n > 0 && tls_shards[tls_shard_n - 1].0 == shard {
-                    tls_shards[tls_shard_n - 1].1
+                    let cur = &mut tls_shards[tls_shard_n - 1];
+                    cur.3 = page + PAGE;
+                    cur.1
                 } else {
                     let e = TABLES[shard].epoch.load(Ordering::Acquire);
                     if e & 1 != 0 || tls_shard_n >= tls_shards.len() {
                         tls_hit = false;
                         return;
                     }
-                    tls_shards[tls_shard_n] = (shard, e);
+                    let key_at = read_keys.len();
+                    tls_shards[tls_shard_n] = (shard, e, page, page + PAGE, key_at, key_at);
                     tls_shard_n += 1;
                     e
                 };
@@ -3502,16 +3505,18 @@ fn read_write_run_with(
                     sections.push(section);
                     (h, pos)
                 };
-                if abort_coming {
-                    let slice_key = (handle, s.index);
-                    if check_coming
-                        && COMING_SLICE_BLOOM[coming_bloom_idx(slice_key.0, slice_key.1)].load(Ordering::Acquire) > 0
-                        && COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&slice_key)
-                    {
-                        tls_raced = true;
-                        return;
-                    }
+                let slice_key = (handle, s.index);
+                if abort_coming
+                    && check_coming
+                    && COMING_SLICE_BLOOM[coming_bloom_idx(slice_key.0, slice_key.1)].load(Ordering::Acquire) > 0
+                    && COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&slice_key)
+                {
+                    tls_raced = true;
+                    return;
+                }
+                if !write {
                     read_keys.push(slice_key);
+                    tls_shards[tls_shard_n - 1].5 = read_keys.len();
                 }
                 let cur_addr = title + handled;
                 let within = cur_addr - page;
@@ -3549,8 +3554,8 @@ fn read_write_run_with(
                     sections[sec_idx].mark_window_addr_faulted(src, bytes);
                 }
             }
-            sections.clear();
             if write {
+                sections.clear();
                 return len;
             }
             let raced_coming = abort_coming
@@ -3564,13 +3569,39 @@ fn read_write_run_with(
                     read_keys.iter().any(|k| active.contains_key(k))
                 };
             if raced_coming {
+                sections.clear();
                 victory_gpu::title_memory_coming_raced(title, len);
                 return victory_gpu::SOFT_BATCH_ABORTED;
             }
-            if tls_shards[..tls_shard_n]
-                .iter()
-                .all(|&(sh, ep)| TABLES[sh].epoch.load(Ordering::Acquire) == ep)
-            {
+            // Keep `sections` alive across shard re-check to prevent handle-reuse ABA.
+            let mut all_same = true;
+            for &(sh, ep, lo, hi, key_lo, key_hi) in &tls_shards[..tls_shard_n] {
+                if TABLES[sh].epoch.load(Ordering::Acquire) == ep {
+                    continue;
+                }
+                let table = table_shard(sh);
+                let mut expected = lo;
+                let mut matched = key_lo;
+                for (&page, entry) in table.range(lo..hi) {
+                    if page != expected || matched >= key_hi {
+                        break;
+                    }
+                    if (entry.slice.section.handle as usize, entry.slice.index) != read_keys[matched] {
+                        break;
+                    }
+                    matched += 1;
+                    match expected.checked_add(PAGE) {
+                        Some(p) => expected = p,
+                        None => break,
+                    }
+                }
+                if matched != key_hi {
+                    all_same = false;
+                    break;
+                }
+            }
+            sections.clear();
+            if all_same {
                 return len;
             }
         }

@@ -292,15 +292,30 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         bool   dt_le_1  = WaveReadLaneFirst(dt <= 1.0f);
         float  half_bend_dt_scale = WaveReadLaneFirst(0.5f * bend_dt_scale);
 
+        float3 pl_prev     = float3(0.0f, 0.0f, 0.0f);
+        uint2  pl_e28_flg  = uint2(0u, 0u);
+        uint2  pl_rest_raw = uint2(0u, 0u);
+        uint   pl_m_word   = 0u;
+        uint   pl_c_word   = 0u;
+        float3 pl_pos_next = float3(0.0f, 0.0f, 0.0f);
+        if (2u < last_v) {
+            pl_prev     = asfloat(buf_verts.Load3(p_i_off + 12u));
+            pl_e28_flg  = buf_verts.Load2(p_i_off + 28u);
+            pl_rest_raw = buf_target.Load2(rest_base + (v_cur << 4u));
+            pl_m_word   = buf_asset.Load(meta_68_p4 + (v_cur << 3u));
+            pl_c_word   = buf_asset.Load(bend_stiff_off + (v_cur << 2u));
+            pl_pos_next = asfloat(buf_verts.Load3(p_i_off + 36u));
+        }
+
         [loop]
         for (uint i = 2u; i < last_v; ++i) {
-            float3 prev_i    = asfloat(buf_verts.Load3(p_i_off + 12u));
-            uint2 e28_flg_i  = buf_verts.Load2(p_i_off + 28u);
-            uint2 rest_i_raw = buf_target.Load2(rest_base + (v_cur << 4u));
-            uint  m_word     = buf_asset.Load(meta_68_p4 + (v_cur << 3u));
-            uint  c_word     = buf_asset.Load(bend_stiff_off + (v_cur << 2u));
+            float3 prev_i    = pl_prev;
+            uint2 e28_flg_i  = pl_e28_flg;
+            uint2 rest_i_raw = pl_rest_raw;
+            uint  m_word     = pl_m_word;
+            uint  c_word     = pl_c_word;
 
-            float3 pos_next     = asfloat(buf_verts.Load3(p_i_off + 36u));
+            float3 pos_next     = pl_pos_next;
             float  seg_len_next = load_seg_len_cached(buf_asset, seg_len_off, v_cur + 1u, rest_scale, seg_dw_idx, seg_dw_word);
 
             // FTL stretch + pullback
@@ -377,6 +392,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             float3 bend_delta    = k_bend * bend_err;
             float3 pos_i_solved  = mad(k_bend, bend_err, pos_i_ftl);
             float3 pos_im1_final = mad(-k_bend, bend_err, pos_im1);
+
+            if ((i + 1u) < last_v) {
+                uint v_next = v_cur + 1u;
+                pl_prev     = asfloat(buf_verts.Load3(p_i_off + 48u));
+                pl_e28_flg  = buf_verts.Load2(p_i_off + 64u);
+                pl_rest_raw = buf_target.Load2(rest_base + (v_next << 4u));
+                pl_m_word   = buf_asset.Load(meta_68_p4 + (v_next << 3u));
+                pl_c_word   = buf_asset.Load(bend_stiff_off + (v_next << 2u));
+                pl_pos_next = asfloat(buf_verts.Load3(p_i_off + 72u));
+            }
 
             // Velocity updates & store particle i - 1
             float3 disp   = transform_disp(pos_i_solved, prev_i, row_x, row_y, row_z);
