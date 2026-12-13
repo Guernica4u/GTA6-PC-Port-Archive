@@ -1924,6 +1924,37 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize, initial_fail
         let to = dst.wrapping_add(offset);
         let remaining = len - offset;
         let at_usize = at as usize;
+        if at_usize.is_multiple_of(64 << 10) && remaining >= (64 << 10) {
+            let block = at_usize / (64 << 10);
+            if crate::watch::is_unshown_streamed_hole(block) {
+                let mut n_zero = 64 << 10;
+                while n_zero + (64 << 10) <= remaining
+                    && crate::watch::is_unshown_streamed_hole(block + n_zero / (64 << 10))
+                {
+                    n_zero += 64 << 10;
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::Unmapped, n_zero as u64);
+                // SAFETY: writable host destination.
+                unsafe { to.write_bytes(0, n_zero) };
+                offset += n_zero;
+                continue;
+            }
+            if crate::watch::is_shown_streamed_block(block) {
+                let mut n_read = 64 << 10;
+                while n_read + (64 << 10) <= remaining
+                    && crate::watch::is_shown_streamed_block(block + n_read / (64 << 10))
+                {
+                    n_read += 64 << 10;
+                }
+                let doomed = offset == 0 && n_read == len && initial_failed;
+                if doomed || !read(at, to, n_read) {
+                    read_pieces(at, to, n_read, true);
+                }
+                offset += n_read;
+                continue;
+            }
+        }
         // Fast O(log V) VAD lookup (~1 us) avoids `VirtualQuery`'s full PTE walk
         // (1-2 ms per call in the title's 24 GiB graphics pools) for placeholders,
         // wholly-uncommitted or wholly-committed private VADs, and mapped views.
@@ -2117,8 +2148,8 @@ pub(super) fn read_pieces(src: *const u8, dst: *mut u8, len: usize, initial_fail
         }
         if n == (64 << 10)
             && (at & ((64 << 10) - 1)) == 0
-            && !crate::soft::any(at, at + n)
-            && crate::watch::is_known_hole(at / (64 << 10))
+            && ((!crate::soft::any(at, at + n) && crate::watch::is_known_hole(at / (64 << 10)))
+                || crate::watch::is_unshown_streamed_hole(at / (64 << 10)))
         {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);

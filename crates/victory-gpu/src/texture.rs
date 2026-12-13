@@ -3777,10 +3777,15 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
     }
     let start = at as usize;
     let end = start.saturating_add(len);
-    if mapped_by_views() && crate::inplace::shown_bytes(start, len) == Some(len as u64) {
-        return true;
+    if mapped_by_views()
+        && let Some(there) = crate::inplace::shown_bytes(start, len)
+    {
+        return there == len as u64;
     }
-    if !crate::soft::any(start, end) && crate::watch::is_known_hole(start / (64 << 10)) {
+    if !crate::soft::any(start, end)
+        && (crate::watch::is_known_hole(start / (64 << 10))
+            || crate::watch::is_unshown_streamed_hole(start / (64 << 10)))
+    {
         return false;
     }
     if let Some(region) = crate::watch::query_region_addr(start)

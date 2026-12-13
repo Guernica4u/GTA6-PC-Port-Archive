@@ -892,9 +892,7 @@ impl Section {
         &self,
         addr: usize,
         bytes: usize,
-        sec_idx: usize,
         out_ranges: &mut Vec<windows_sys::Win32::System::Memory::WIN32_MEMORY_RANGE_ENTRY>,
-        out_runs: &mut Vec<(usize, usize, usize)>,
     ) {
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Memory::WIN32_MEMORY_RANGE_ENTRY;
@@ -916,7 +914,21 @@ impl Section {
         }
         let first_word = start_page / 64;
         let last_word = end_page.div_ceil(64);
-        let mut any_needed = false;
+        let mut cur_run: Option<(usize, usize)> = None;
+        let flush_run = |run: (usize, usize), out: &mut Vec<WIN32_MEMORY_RANGE_ENTRY>| {
+            let va = base + run.0 * PAGE;
+            let nb = (run.1 - run.0) * PAGE;
+            if let Some(prev) = out.last_mut()
+                && (prev.VirtualAddress as usize).saturating_add(prev.NumberOfBytes) == va
+            {
+                prev.NumberOfBytes += nb;
+            } else {
+                out.push(WIN32_MEMORY_RANGE_ENTRY {
+                    VirtualAddress: va as *mut c_void,
+                    NumberOfBytes: nb,
+                });
+            }
+        };
         for w in first_word..last_word {
             let lo = if w == first_word { start_page % 64 } else { 0 };
             let hi = if w + 1 == last_word {
@@ -928,62 +940,80 @@ impl Section {
             let mask = (!0u64 >> (64 - (hi - lo))) << lo;
             let committed = self.committed[w].load(Ordering::Acquire);
             let faulted = self.window_faulted[w].load(Ordering::Acquire);
-            if (committed & !faulted & mask) != 0 {
-                any_needed = true;
-                break;
-            }
-        }
-        if !any_needed {
-            return;
-        }
-        let mut page = start_page;
-        while page < end_page {
-            let word = page / 64;
-            let bit = 1u64 << (page % 64);
-            let need = (self.committed[word].load(Ordering::Acquire) & bit) != 0
-                && (self.window_faulted[word].load(Ordering::Acquire) & bit) == 0;
-            if !need {
-                page += 1;
+            let candidate = committed & !faulted & mask;
+            if candidate == 0 {
                 continue;
             }
-            let run_start = page;
-            page += 1;
-            while page < end_page {
-                let w = page / 64;
-                let b = 1u64 << (page % 64);
-                let ok = (self.committed[w].load(Ordering::Acquire) & b) != 0
-                    && (self.window_faulted[w].load(Ordering::Acquire) & b) == 0;
-                if !ok {
-                    break;
+            // Atomically claim unfaulted bits so concurrent workers never issue
+            // duplicate `PrefetchVirtualMemory` syscalls on overlapping pages.
+            let prev = self.window_faulted[w].fetch_or(candidate, Ordering::AcqRel);
+            let mut claimed = candidate & !prev;
+            while claimed != 0 {
+                let bit_lo = claimed.trailing_zeros() as usize;
+                let ones = (claimed >> bit_lo).trailing_ones() as usize;
+                let r_start = w * 64 + bit_lo;
+                let r_end = r_start + ones;
+                if bit_lo + ones < 64 {
+                    claimed &= !((!0u64 >> (64 - ones)) << bit_lo);
+                } else {
+                    claimed = 0;
                 }
-                page += 1;
+                match &mut cur_run {
+                    Some(cur) if cur.1 == r_start => cur.1 = r_end,
+                    Some(cur) => {
+                        flush_run(*cur, out_ranges);
+                        *cur = (r_start, r_end);
+                    }
+                    None => cur_run = Some((r_start, r_end)),
+                }
             }
-            let va = base + run_start * PAGE;
-            let nb = (page - run_start) * PAGE;
-            if let Some(prev) = out_ranges.last_mut()
-                && (prev.VirtualAddress as usize).saturating_add(prev.NumberOfBytes) == va
-            {
-                prev.NumberOfBytes += nb;
-            } else {
-                out_ranges.push(WIN32_MEMORY_RANGE_ENTRY {
-                    VirtualAddress: va as *mut c_void,
-                    NumberOfBytes: nb,
-                });
-            }
-            out_runs.push((sec_idx, run_start, page));
+        }
+        if let Some(cur) = cur_run {
+            flush_run(cur, out_ranges);
         }
     }
 
     pub(super) fn mark_window_faulted(&self, r_start: usize, r_end: usize) {
         use std::sync::atomic::Ordering;
         let mut p = r_start;
-        while p < r_end.min(self.pages) {
+        let end = r_end.min(self.pages);
+        while p < end {
             let w = p / 64;
             let lo = p % 64;
-            let hi = (r_end.min(self.pages) - w * 64).min(64);
+            let hi = (end - w * 64).min(64);
             let mask = (!0u64 >> (64 - (hi - lo))) << lo;
-            self.window_faulted[w].fetch_or(mask, Ordering::Release);
+            if (self.window_faulted[w].load(Ordering::Relaxed) & mask) != mask {
+                self.window_faulted[w].fetch_or(mask, Ordering::Release);
+            }
             p = w * 64 + hi;
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_window_faulted_span(&self, start_index: usize, within: usize, bytes: usize) {
+        let full_start = start_index + within.div_ceil(PAGE);
+        let full_end = start_index + within.saturating_add(bytes) / PAGE;
+        if full_start < full_end {
+            self.mark_window_faulted(full_start, full_end);
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_window_addr_faulted(&self, addr: usize, bytes: usize) {
+        if bytes == 0 || self.pages == 0 {
+            return;
+        }
+        let Some(&base) = self.window.get() else {
+            return;
+        };
+        if base == 0 || addr < base {
+            return;
+        }
+        let rel_start = addr - base;
+        let full_start = rel_start.div_ceil(PAGE);
+        let full_end = rel_start.saturating_add(bytes) / PAGE;
+        if full_start < full_end {
+            self.mark_window_faulted(full_start, full_end);
         }
     }
 
@@ -999,19 +1029,13 @@ impl Section {
             return;
         }
         let mut ranges: Vec<WIN32_MEMORY_RANGE_ENTRY> = Vec::new();
-        let mut page_runs: Vec<(usize, usize, usize)> = Vec::new();
-        self.collect_unfaulted_window_ranges(addr, bytes, 0, &mut ranges, &mut page_runs);
+        self.collect_unfaulted_window_ranges(addr, bytes, &mut ranges);
         if ranges.is_empty() {
             return;
         }
         // SAFETY: every entry points inside this live permanent `MapViewOfFile`
         // window and only covers pages verified committed above.
-        let ok = unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) } != 0;
-        if ok {
-            for (_, r_start, r_end) in page_runs {
-                self.mark_window_faulted(r_start, r_end);
-            }
-        }
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) };
     }
 }
 
@@ -2079,6 +2103,7 @@ fn write_runs(runs: &[(Slice, usize)], mut within: usize, data: &[u8]) -> bool {
             // SAFETY: committed bytes of the section's view, which `runs`
             // holds; the title's other uses of them race as on the console.
             unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
+            slice.section.mark_window_faulted_span(slice.index, within, k);
         } else {
             let Some(mut view) = View::map(slice, *n) else {
                 return false;
@@ -2100,8 +2125,8 @@ pub(crate) struct PageWindow {
 }
 
 enum Window {
-    /// In the section's own view, which the section holds.
-    Kept(usize, #[expect(dead_code, reason = "held for the view")] Arc<Section>),
+    /// In the section's own view, which the section holds, starting at `index`.
+    Kept(usize, Arc<Section>, usize),
     Own(View),
 }
 
@@ -2112,8 +2137,14 @@ impl PageWindow {
             // SAFETY: committed bytes of the section's view, ours alone as
             // far as the runtime goes (other views alias them, as the
             // console's do).
-            Window::Kept(at, _) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
+            Window::Kept(at, _, _) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
             Window::Own(view) => &mut view.bytes()[within..within + len],
+        }
+    }
+
+    pub(crate) fn mark_written(&self) {
+        if let Window::Kept(_, sec, index) = &self.view {
+            sec.mark_window_faulted_span(*index, self.within, self.len);
         }
     }
 }
@@ -2133,7 +2164,7 @@ fn window_of(runs: &[(Slice, usize)], offset: usize, len: usize) -> Option<PageW
         return None;
     };
     let view = match slice.section.window(slice.index, *n) {
-        Some(at) => Window::Kept(at, slice.section.clone()),
+        Some(at) => Window::Kept(at, slice.section.clone(), slice.index),
         None => Window::Own(View::map(slice, *n)?),
     };
     Some(PageWindow {

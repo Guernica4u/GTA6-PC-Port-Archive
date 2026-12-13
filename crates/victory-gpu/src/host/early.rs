@@ -46,7 +46,7 @@ pub(super) fn stage() -> u32 {
 
 /// Whether the lists note which program is bound where in their steps
 /// ([`Programs`]).
-fn names() -> bool {
+pub(super) fn names() -> bool {
     cfg!(feature = "diagnostics") || stage() > 1
 }
 

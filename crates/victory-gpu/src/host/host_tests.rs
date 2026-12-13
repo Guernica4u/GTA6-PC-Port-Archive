@@ -1131,4 +1131,39 @@ mod skip_empty_lists {
         assert!(!list.list.has_gpu_work());
         list.close();
     }
+
+    #[test]
+    fn defer_refresh_coalesces_adjacent_and_stops_on_intervening_step() {
+        let Some(host) = super::super::host() else { return };
+        let Ok(list) = host.new_list() else { return };
+        let mut buf = vec![0u8; 4096];
+        let shadow = crate::shadow::Shadow::unbacked(0x10_0000, buf.as_mut_ptr(), 4096, false);
+
+        // Consecutive overlapping/nearby refreshes on the same buffer coalesce into one Step::Refresh.
+        list.defer_refresh(&shadow, 0x10_0000, 64);
+        list.defer_refresh(&shadow, 0x10_0060, 32);
+        {
+            let def = list.deferred();
+            assert_eq!(def.copies.len(), 1);
+            match &def.copies[0] {
+                Step::Refresh(s, addr, len) => {
+                    assert!(std::sync::Arc::ptr_eq(s, &shadow));
+                    assert_eq!((*addr, *len), (0x10_0000, 0x80));
+                }
+                _ => panic!("expected coalesced Step::Refresh"),
+            }
+        }
+
+        // An intervening step (e.g. defer_fill) stops trailing coalescing.
+        let mut upload = [0u8; 64];
+        let src = [0u8; 64];
+        list.defer_fill(upload.as_mut_ptr(), src.as_ptr(), 64);
+        list.defer_refresh(&shadow, 0x10_0080, 32);
+        {
+            let def = list.deferred();
+            assert_eq!(def.copies.len(), 3);
+            assert!(matches!(def.copies[2], Step::Refresh(_, 0x10_0080, 32)));
+        }
+        list.close();
+    }
 }

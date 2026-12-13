@@ -1129,7 +1129,7 @@ pub(crate) fn replace_soft_views_batch_with(
             fn update_peers_alias_inline(pages: &SmallAddrs, forget_pages: &mut Vec<usize>) {
                 if pages.len() == 1 {
                     let peer_page = pages.first_addr() / K64;
-                    if let Some(slot) = ALIASES.slot(peer_page, false)
+                    if let Some(slot) = ALIASES.slot(peer_page, true)
                         && slot.load(Ordering::Relaxed) != 1
                     {
                         slot.store(1, Ordering::Release);
@@ -1141,7 +1141,7 @@ pub(crate) fn replace_soft_views_batch_with(
                     for &peer_addr in pages.iter() {
                         let page = peer_addr / K64;
                         let code = encode_alias_from_shown(pages, peer_addr);
-                        if let Some(slot) = ALIASES.slot(page, false)
+                        if let Some(slot) = ALIASES.slot(page, true)
                             && slot.load(Ordering::Relaxed) != code
                         {
                             slot.store(code, Ordering::Release);
@@ -2080,6 +2080,21 @@ fn shown_bits_note_remove(base: usize, len: usize) {
 #[inline]
 fn sync_shown_view_count(v: &Views) {
     SHOWN_VIEW_COUNT.store(v.views.len(), Ordering::Release);
+}
+
+/// Lock-free check of whether 64 KiB `block` is unshown (`Some(true)`), shown
+/// (`Some(false)`), or unknown (`None` when subpage views exist or no views
+/// are registered or `block >= SHOWN_MAX_PAGES`).
+#[inline]
+pub(crate) fn is_block_unshown_lockfree(block: usize) -> Option<bool> {
+    if SHOWN_SUBPAGE_VIEWS.load(Ordering::Acquire) == 0
+        && SHOWN_VIEW_COUNT.load(Ordering::Acquire) > 0
+        && block < SHOWN_MAX_PAGES
+    {
+        Some(!SHOWN_BITS.is_page_set(block))
+    } else {
+        None
+    }
 }
 
 /// Lock-free check of whether 64 KiB `block` falls in any registered view

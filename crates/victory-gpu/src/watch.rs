@@ -4113,9 +4113,60 @@ fn fault_ahead_max() -> usize {
 }
 
 thread_local! {
-    /// Per-thread `(last_block, dir, streak)` for ascending/descending sequential
-    /// fault-ahead opening (`dir`: `1` = ascending, `-1` = descending, `0` = unset).
-    static FAULT_STREAK: std::cell::Cell<(usize, i8, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
+    /// 4-slot LRU of `(last_block, dir, streak)` for sequential fault-ahead opening
+    /// (`dir`: `1` = ascending, `-1` = descending, `0` = unset) so interleaved
+    /// streams don't thrash a single-slot tracker.
+    static FAULT_STREAK: std::cell::Cell<[(usize, i8, u8); 4]> =
+        const { std::cell::Cell::new([(0, 0, 0); 4]) };
+}
+
+#[cfg(test)]
+#[inline]
+fn fault_streak_clear() {
+    FAULT_STREAK.set([(0, 0, 0); 4]);
+}
+
+#[inline]
+fn fault_streak_match(block: usize) -> Option<(usize, i8, u8)> {
+    let slots = FAULT_STREAK.get();
+    for (idx, &(last, dir, streak)) in slots.iter().enumerate() {
+        if last == 0 {
+            continue;
+        }
+        if dir >= 0 && block == last.saturating_add(1) {
+            return Some((idx, 1, streak));
+        }
+        if dir <= 0 && last > 0 && block == last - 1 {
+            return Some((idx, -1, streak));
+        }
+    }
+    None
+}
+
+#[inline]
+fn fault_streak_update(slot_idx: Option<usize>, block: usize, dir: i8, streak: u8) {
+    let mut slots = FAULT_STREAK.get();
+    let hit = slot_idx.unwrap_or_else(|| {
+        slots
+            .iter()
+            .position(|&(last, _, _)| last == block || last == 0)
+            .unwrap_or(slots.len() - 1)
+    });
+    for i in (1..=hit).rev() {
+        slots[i] = slots[i - 1];
+    }
+    slots[0] = (block, dir, streak);
+    FAULT_STREAK.set(slots);
+}
+
+#[inline]
+fn fault_streak_drop(slot_idx: usize) {
+    let mut slots = FAULT_STREAK.get();
+    for i in slot_idx..slots.len() - 1 {
+        slots[i] = slots[i + 1];
+    }
+    slots[slots.len() - 1] = (0, 0, 0);
+    FAULT_STREAK.set(slots);
 }
 
 /// Inserts `block` and its lock-free `inplace::alias_of` peers into `out` sorted
@@ -4224,14 +4275,14 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
     let waited = std::time::Duration::ZERO;
     #[cfg(feature = "diagnostics")]
     port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
-    let (last, dir, streak) = FAULT_STREAK.get();
     let max_ahead = fault_ahead_max();
-    let asc = max_ahead > 1 && last != 0 && dir >= 0 && block == last.saturating_add(1) && !FAULT_VAD.has(block);
-    let desc = !asc && max_ahead > 1 && last > 0 && dir <= 0 && block == last - 1 && !FAULT_VAD.has(block);
-    if asc || desc {
+    if max_ahead > 1
+        && !FAULT_VAD.has(block)
+        && let Some((slot_idx, dir, streak)) = fault_streak_match(block)
+    {
         let next_streak = streak.saturating_add(1);
-        let want = (1usize << next_streak.min(4)).min(max_ahead);
-        if asc {
+        let want = (2usize << next_streak.min(4)).min(max_ahead);
+        if dir > 0 {
             let mut end = block + 1;
             let limit = block.saturating_add(want);
             while end < limit && PROTECTED.has(end) && !FAULT_VAD.has(end) {
@@ -4245,11 +4296,11 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
                 let opened_list = open_fault_run_shared(&g, block, block, clipped_end);
                 if !opened_list.is_empty() {
                     let last_opened = opened_list.iter().map(|&(b, _)| b).max().unwrap_or(block);
-                    FAULT_STREAK.set((last_opened, 1, next_streak));
+                    fault_streak_update(Some(slot_idx), last_opened, 1, next_streak);
                     port6_count(P6_FAULTS, 1);
                     return (opened_list.len(), waited);
                 }
-                FAULT_STREAK.set((0, 0, 0));
+                fault_streak_drop(slot_idx);
                 return (0, waited);
             }
         } else {
@@ -4266,40 +4317,55 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
                 let opened_list = open_fault_run_shared(&g, block, clipped_start, block + 1);
                 if !opened_list.is_empty() {
                     let first_opened = opened_list.iter().map(|&(b, _)| b).min().unwrap_or(block);
-                    FAULT_STREAK.set((first_opened, -1, next_streak));
+                    fault_streak_update(Some(slot_idx), first_opened, -1, next_streak);
                     port6_count(P6_FAULTS, 1);
                     return (opened_list.len(), waited);
                 }
-                FAULT_STREAK.set((0, 0, 0));
+                fault_streak_drop(slot_idx);
                 return (0, waited);
             }
         }
     }
     if max_ahead > 1
-        && g.aliased.contains(block)
         && !FAULT_VAD.has(block)
-        && crate::inplace::alias_known(block * BLOCK) == Some(crate::inplace::Alias::Alone)
+        && g.aliased.contains(block)
+        && !g.clean.contains(block)
+        && crate::inplace::alias_of(block * BLOCK) == crate::inplace::Alias::Alone
     {
+        let span = max_ahead.min(32);
+        let is_orphaned_alone = |b: usize| {
+            g.protected.contains(b)
+                && !FAULT_VAD.has(b)
+                && g.aliased.contains(b)
+                && !g.clean.contains(b)
+                && crate::inplace::alias_known(b * BLOCK) == Some(crate::inplace::Alias::Alone)
+        };
+        let mut start = block;
+        let floor = block.saturating_add(1).saturating_sub(span).max(1);
+        while start > floor && is_orphaned_alone(start - 1) {
+            start -= 1;
+        }
         let mut end = block + 1;
-        let limit = block.saturating_add(max_ahead.min(16));
-        while end < limit
-            && g.protected.contains(end)
-            && !FAULT_VAD.has(end)
-            && g.aliased.contains(end)
-            && crate::inplace::alias_known(end * BLOCK) == Some(crate::inplace::Alias::Alone)
-        {
+        let limit = start.saturating_add(span);
+        while end < limit && is_orphaned_alone(end) {
             end += 1;
         }
-        if end > block + 1 {
-            let clipped_end = crate::inplace::split_block_range_by_views(block, end)
+        if end - start > 1 {
+            let (clipped_start, clipped_end) = crate::inplace::split_block_range_by_views(start, end)
                 .into_iter()
-                .next()
-                .map_or(block + 1, |(_, hi)| hi);
-            if clipped_end > block + 1 {
-                let opened_list = open_fault_run_shared(&g, block, block, clipped_end);
+                .find(|&(lo, hi)| lo <= block && block < hi)
+                .unwrap_or((block, block + 1));
+            if clipped_end - clipped_start > 1 {
+                let opened_list = open_fault_run_shared(&g, block, clipped_start, clipped_end);
                 if !opened_list.is_empty() {
-                    let last_opened = opened_list.iter().map(|&(b, _)| b).max().unwrap_or(block);
-                    FAULT_STREAK.set((last_opened, 1, 1));
+                    if clipped_start < block {
+                        let first_opened = opened_list.iter().map(|&(b, _)| b).min().unwrap_or(block);
+                        fault_streak_update(None, first_opened, -1, 1);
+                    }
+                    if clipped_end > block + 1 {
+                        let last_opened = opened_list.iter().map(|&(b, _)| b).max().unwrap_or(block);
+                        fault_streak_update(None, last_opened, 1, 1);
+                    }
                     port6_count(P6_FAULTS, 1);
                     return (opened_list.len(), waited);
                 }
@@ -4308,10 +4374,8 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
     }
     let (opened, _was_aliased) = open_one_shared(&g, block, true);
     if opened != 0 {
-        FAULT_STREAK.set((block, 0, 0));
+        fault_streak_update(None, block, 0, 0);
         port6_count(P6_FAULTS, 1);
-    } else {
-        FAULT_STREAK.set((0, 0, 0));
     }
     (opened, waited)
 }
@@ -5191,6 +5255,36 @@ pub(crate) fn is_known_hole(block: usize) -> bool {
 /// Whether any 64 KiB block in `[start, end)` is recorded in `KNOWN_HOLES`.
 pub(crate) fn any_known_hole(start: usize, end: usize) -> bool {
     light() && start < end && KNOWN_HOLES.any(start / BLOCK, end.div_ceil(BLOCK))
+}
+
+/// Whether any 64 KiB block in byte range `[start, end)` is recorded in `STREAMED`.
+#[inline]
+pub(crate) fn any_streamed(start: usize, end: usize) -> bool {
+    light() && start < end && STREAMED.any(start / BLOCK, end.div_ceil(BLOCK))
+}
+
+/// Lock-free check of whether 64 KiB `block` is a streamed page with no soft
+/// mapping, not currently leaving, and no view registered in `inplace`.
+#[inline]
+pub(crate) fn is_unshown_streamed_hole(block: usize) -> bool {
+    let at = block * BLOCK;
+    light()
+        && STREAMED.any(block, block + 1)
+        && !crate::soft::is_soft_page(block)
+        && !crate::soft::leaving(at, at + BLOCK)
+        && crate::inplace::is_block_unshown_lockfree(block) == Some(true)
+}
+
+/// Lock-free check of whether 64 KiB `block` is a streamed page backed by a
+/// shown view (not soft, not leaving).
+#[inline]
+pub(crate) fn is_shown_streamed_block(block: usize) -> bool {
+    let at = block * BLOCK;
+    light()
+        && STREAMED.any(block, block + 1)
+        && !crate::soft::is_soft_page(block)
+        && !crate::soft::leaving(at, at + BLOCK)
+        && crate::inplace::is_block_unshown_lockfree(block) == Some(false)
 }
 
 /// Whether nothing of `[start, end)` can have been written since an asking
@@ -7755,6 +7849,35 @@ pub(crate) fn guard_soft_aliases_ranges_with(ranges: &[(usize, usize)], parallel
         }
     }
     merged.truncate(w + 1);
+    if port_guard() && !vp_budget_has_room() {
+        install();
+        let by_bits = soft_quiet();
+        let mut written: Vec<(usize, bool, bool)> = Vec::new();
+        for &(s, e) in &merged {
+            let (first, last) = (s / BLOCK, e.div_ceil(BLOCK));
+            for word in first / 64..last.div_ceil(64) {
+                let table = crate::soft::table_word(word) & in_word(word * 64, first, last);
+                if table == 0 {
+                    continue;
+                }
+                let skip = if by_bits { table & crate::soft::quiet_word(word) } else { 0 };
+                let todo = table & !skip;
+                if todo == 0 {
+                    continue;
+                }
+                for bit in BitsOf(todo) {
+                    let page = (word * 64 + bit) * BLOCK;
+                    if crate::inplace::alias_known(page) == Some(crate::inplace::Alias::Alone) {
+                        continue;
+                    }
+                    written.push((page, false, false));
+                }
+            }
+        }
+        SOFT_ALIAS_LOOKS.add(0, 1);
+        stamp_soft_written(&written);
+        return written;
+    }
 
     let mut pages: Vec<(usize, usize, usize)> = Vec::new();
     let mut others: Vec<usize> = Vec::new();
@@ -7909,7 +8032,13 @@ fn guard_soft_aliases_collected(
         } else if !pending_pages.is_empty() {
             let primary_block = |idx: usize| -> usize {
                 let (_, first, count) = pages[idx];
-                if count == 0 { 0 } else { others[first] / BLOCK }
+                let slice = &others[first..first + count];
+                slice
+                    .iter()
+                    .copied()
+                    .find(|&other| !FAULT_VAD.has(other / BLOCK))
+                    .or_else(|| slice.first().copied())
+                    .map_or(0, |other| other / BLOCK)
             };
             pending_pages.sort_unstable_by_key(|&idx| primary_block(idx));
             let mut multi_runs: Vec<(usize, usize)> = Vec::new();
@@ -7935,7 +8064,7 @@ fn guard_soft_aliases_collected(
             for (a, b) in multi_runs.into_iter().chain(single_runs) {
                 let mut s = a;
                 while s < b {
-                    let e = (s + 256).min(b);
+                    let e = (s + 1024).min(b);
                     let start = ordered_pages.len();
                     ordered_pages.extend_from_slice(&pending_pages[s..e]);
                     runs.push((start, ordered_pages.len()));
@@ -7986,9 +8115,9 @@ fn guard_soft_aliases_collected(
                 }
                 let mut pages_in_chunk = runs[run_pos].1 - runs[run_pos].0;
                 let mut end_run = run_pos + 1;
-                while end_run < runs.len() && end_run - run_pos < 32 {
+                while end_run < runs.len() && end_run - run_pos < 128 {
                     let next_len = runs[end_run].1 - runs[end_run].0;
-                    if pages_in_chunk + next_len > 256 {
+                    if pages_in_chunk + next_len > 1024 {
                         break;
                     }
                     pages_in_chunk += next_len;
@@ -8251,6 +8380,21 @@ pub(crate) fn soft_page_mapped(at: usize, len: usize) {
     soft_page_mapped_access(at, len, false);
 }
 
+fn apply_soft_page_mapped_port(g: &Guards, first: usize, last: usize, len: usize, write: bool) {
+    guards_settled(g, first, last);
+    let absent: Vec<usize> = g.absent.range(first..last).collect();
+    for block in absent {
+        g.absent.remove(block);
+        g.remove_held(block);
+    }
+    for block in first..last {
+        PUBLISHED.clear(block);
+        if write && len > 0 {
+            g.opened_with_alias(block, true);
+        }
+    }
+}
+
 pub(crate) fn soft_page_mapped_access(at: usize, len: usize, write: bool) {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if len == BLOCK {
@@ -8258,18 +8402,7 @@ pub(crate) fn soft_page_mapped_access(at: usize, len: usize, write: bool) {
     }
     if port_guard() {
         let g = guards_shared();
-        guards_settled(&g, first, last);
-        let absent: Vec<usize> = g.absent.range(first..last).collect();
-        for block in absent {
-            g.absent.remove(block);
-            g.remove_held(block);
-        }
-        for block in first..last {
-            PUBLISHED.clear(block);
-            if write && len > 0 {
-                g.opened_with_alias(block, true);
-            }
-        }
+        apply_soft_page_mapped_port(&g, first, last, len, write);
         return;
     }
     let absent = {
@@ -9259,12 +9392,56 @@ pub(crate) fn views_mapped_checked(at: usize, len: usize, section: usize, offset
     exceeded || len == 0
 }
 
+/// Combines [`soft_page_mapped_access`] and [`views_mapped_checked`] into a
+/// single `guards_shared()` pass under [`port_guard`], eliminating a redundant
+/// lock round-trip on every soft-table fault.
+pub(crate) fn soft_page_mapped_and_views_checked(
+    at: usize,
+    len: usize,
+    section: usize,
+    offset: u64,
+    write: bool,
+) -> bool {
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if len == BLOCK {
+        FAULT_VAD.set(first);
+    }
+    if !view_guard() {
+        soft_page_mapped_access(at, len, write);
+        return true;
+    }
+    let (ranges, exceeded) = if len == BLOCK && at.is_multiple_of(BLOCK) {
+        crate::inplace::views_of_page_checked(at, section, offset)
+    } else {
+        crate::inplace::views_of_section_checked(section, offset, len)
+    };
+    let new_ranges = if len != 0 { &[(at, len)][..] } else { &[][..] };
+    views_mapped_ranges_inner(ranges, new_ranges, Some((first, last, len, write)));
+    exceeded || len == 0
+}
+
 /// Coalesced [`views_mapped`] operating on pre-collected `(at, bytes)` ranges
 /// alongside newly mapped `new_ranges` (`(at, bytes)`) so peer views stay
 /// read-only under [`open_one_view`] while any stale guard on `new_ranges`
 /// (from prior VA reuse) is cleared before soft pages are notified.
 pub(crate) fn views_mapped_ranges(ranges: Vec<(usize, usize)>, new_ranges: &[(usize, usize)]) {
+    views_mapped_ranges_inner(ranges, new_ranges, None);
+}
+
+fn views_mapped_ranges_inner(
+    ranges: Vec<(usize, usize)>,
+    new_ranges: &[(usize, usize)],
+    soft: Option<(usize, usize, usize, bool)>,
+) {
     if !view_guard() {
+        if let Some((first, last, len, write)) = soft {
+            if port_guard() {
+                let g = guards_shared();
+                apply_soft_page_mapped_port(&g, first, last, len, write);
+            } else {
+                soft_page_mapped_access(first * BLOCK, len, write);
+            }
+        }
         return;
     }
     let mut new_blocks_spans: Vec<(usize, usize)> = new_ranges
@@ -9274,6 +9451,14 @@ pub(crate) fn views_mapped_ranges(ranges: Vec<(usize, usize)>, new_ranges: &[(us
         .filter(|&(first, last)| first < last)
         .collect();
     if ranges.is_empty() && new_blocks_spans.is_empty() {
+        if let Some((first, last, len, write)) = soft {
+            if port_guard() {
+                let g = guards_shared();
+                apply_soft_page_mapped_port(&g, first, last, len, write);
+            } else {
+                soft_page_mapped_access(first * BLOCK, len, write);
+            }
+        }
         return;
     }
     new_blocks_spans.sort_unstable();
@@ -9313,9 +9498,24 @@ pub(crate) fn views_mapped_ranges(ranges: Vec<(usize, usize)>, new_ranges: &[(us
     let has_protected = ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK)))
         || new_blocks_spans.iter().any(|&(first, last)| PROTECTED.any(first, last));
     if !has_protected {
-        if !new_blocks_spans.is_empty() {
-            let g = guards_shared();
-            clear_new_stale(&g);
+        if port_guard() {
+            if !new_blocks_spans.is_empty() || soft.is_some() {
+                let g = guards_shared();
+                if !new_blocks_spans.is_empty() {
+                    clear_new_stale(&g);
+                }
+                if let Some((first, last, len, write)) = soft {
+                    apply_soft_page_mapped_port(&g, first, last, len, write);
+                }
+            }
+        } else {
+            if !new_blocks_spans.is_empty() {
+                let g = guards_shared();
+                clear_new_stale(&g);
+            }
+            if let Some((first, _, len, write)) = soft {
+                soft_page_mapped_access(first * BLOCK, len, write);
+            }
         }
         crate::soft::view_opened_ranges(&ranges);
         return;
@@ -9344,6 +9544,9 @@ pub(crate) fn views_mapped_ranges(ranges: Vec<(usize, usize)>, new_ranges: &[(us
         let _claims = loop {
             if wanted.is_empty() {
                 clear_new_stale(&g);
+                if let Some((first, last, len, write)) = soft {
+                    apply_soft_page_mapped_port(&g, first, last, len, write);
+                }
                 crate::soft::view_opened_ranges(&ranges);
                 return;
             }
@@ -9364,6 +9567,9 @@ pub(crate) fn views_mapped_ranges(ranges: Vec<(usize, usize)>, new_ranges: &[(us
             wanted = now;
         };
         clear_new_stale(&g);
+        if let Some((first, last, len, write)) = soft {
+            apply_soft_page_mapped_port(&g, first, last, len, write);
+        }
         let blocks: Vec<usize> = wanted.into_iter().filter(|&b| g.protected.contains(b)).collect();
         if !blocks.is_empty() {
             if open_one_view() {
@@ -9394,6 +9600,9 @@ pub(crate) fn views_mapped_ranges(ranges: Vec<(usize, usize)>, new_ranges: &[(us
         // stale guard on `new_ranges` is cleared and while `_claims` are held.
         crate::soft::view_opened_ranges(&ranges);
         return;
+    }
+    if let Some((first, _, len, write)) = soft {
+        soft_page_mapped_access(first * BLOCK, len, write);
     }
     let g = guards();
     clear_new_stale(&g);
@@ -10952,7 +11161,7 @@ impl OneTest {
         REST_IN_TEST.set(std::time::Duration::ZERO);
         HOT_IN_TEST.set(0);
         FAULT_AHEAD_IN_TEST.set(0);
-        FAULT_STREAK.set((0, 0, 0));
+        fault_streak_clear();
         PORT_GUARD_IN_TEST.set(false);
         SOFT_QUICK_OFF_IN_TEST.set(false);
         SOFT_FREE_OFF_IN_TEST.set(false);

@@ -6525,9 +6525,10 @@ impl Shadow {
         self.gpu_only
     }
 
-    /// Whether `kept_only` holds by immutable construction (`place` or `gpu_only`).
-    pub(crate) fn is_kept_only_immutable(&self) -> bool {
-        self.place.is_some() || self.gpu_only
+    /// Whether `kept_only` holds by immutable construction (`place` or `gpu_only`)
+    /// or a settled, already-synced recompiled `gpu_only` buffer.
+    pub(crate) fn is_kept_only_fast(&self) -> bool {
+        self.place.is_some() || self.gpu_only || self.is_recomp_gpu_only_synced()
     }
 
     /// Whether this copy is a loose window outside any placed buffer object.
@@ -8182,7 +8183,7 @@ impl Shadow {
     /// spans fan out even when called from inside [`wide_each`].
     fn take_all(&self, runs: &[(usize, usize, bool)]) -> usize {
         let idle_workers = wide_threads().saturating_sub(workers().active.load(Ordering::Relaxed));
-        let long = if idle_workers > 0 { 512 << 10 } else { 1 << 20 };
+        let long = if idle_workers > 0 { 512 << 10 } else { 2 << 20 };
         let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < long || !crate::watch::light() {
             for &(from, to, known) in runs {
@@ -8191,7 +8192,7 @@ impl Shadow {
             return bytes;
         }
         let target_chunks = ((wide_threads() + 1) * 2).max(1);
-        let min_pages = if bytes >= (4 << 20) { 4 } else { 2 };
+        let min_pages = if bytes >= (1 << 20) { 4 } else { 2 };
         let part = bytes.div_ceil(target_chunks).div_ceil(PAGE).max(min_pages) * PAGE;
         let part = part.min(512 << 10);
         let mut parts = Vec::with_capacity(bytes / part + runs.len());
@@ -8211,14 +8212,20 @@ impl Shadow {
             return bytes;
         }
         let len = parts.len();
-        let min_helpers = if bytes >= (2 << 20) {
+        let min_helpers = if idle_workers == 0 {
+            if bytes >= (4 << 20) {
+                wide_threads().min(4)
+            } else if bytes >= (2 << 20) {
+                wide_threads().min(2)
+            } else {
+                0
+            }
+        } else if bytes >= (2 << 20) {
             wide_threads()
         } else if bytes >= (1 << 20) {
             wide_threads().min(4)
-        } else if bytes >= (512 << 10) && idle_workers > 0 {
-            wide_threads().min(2)
         } else {
-            0
+            wide_threads().min(2)
         };
         let helpers = (len - 1).min(idle_workers.max(min_helpers));
         if helpers == 0 {
@@ -8518,7 +8525,7 @@ impl Shadow {
                 crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
-        } else if crate::watch::any_known_hole(from, to) {
+        } else if crate::watch::any_known_hole(from, to) || crate::watch::any_streamed(from, to) {
             let page = crate::soft::PAGE;
             let mut pos = from;
             let mut copy_from = from;
@@ -8530,10 +8537,11 @@ impl Shadow {
             };
             while pos < to {
                 let next = ((pos / page) + 1).saturating_mul(page).min(to);
+                let block = pos / page;
                 if (next - pos) == page
                     && pos.is_multiple_of(page)
-                    && !crate::soft::any(pos, next)
-                    && crate::watch::is_known_hole(pos / page)
+                    && ((!crate::soft::any(pos, next) && crate::watch::is_known_hole(block))
+                        || crate::watch::is_unshown_streamed_hole(block))
                 {
                     flush_copy(copy_from, pos);
                     // SAFETY: inside the mapping (`pos - start .. next - start` within bounds).

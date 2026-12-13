@@ -560,6 +560,10 @@ pub(crate) struct State {
     /// repeated draws from the same argument / counter buffer.
     last_direct_args: (u64, usize),
     last_direct_counter: (u64, usize),
+    /// Per-list 16-slot cache of `(HostList::use_id(), pso_raw)` already kept via
+    /// `bind_pipeline` so repeat PSO binds skip `deferred()` when `!early::names()`.
+    bound_pipelines: [(u64, usize); 16],
+    bound_pipeline_next: u8,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -2060,6 +2064,7 @@ pub(crate) fn aside_texture_pass(at: usize) {
 fn handed_textures(list: &HostList, heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, us: u64) {
     let us = if crate::list::thin::translating() { us.min(100) } else { us };
     if us == 0
+        || crate::list::thin::current_work_heavy()
         || crate::list::thin::submit_waiting()
         || crate::list::thin::current_submitted()
         || crate::list::thin::urgent_waiting()
@@ -2701,6 +2706,8 @@ impl State {
         self.heap_buffers_done.set((0, 0));
         self.last_direct_args = (0, 0);
         self.last_direct_counter = (0, 0);
+        self.bound_pipelines = [(0, 0); 16];
+        self.bound_pipeline_next = 0;
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
@@ -3746,13 +3753,24 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso_raw = p.pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.quiet().SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
-            // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
-            list.time_pipeline(&p.name);
+            self.host_pipeline = pso_raw;
+            let use_id = list.use_id();
+            let entry = (use_id, pso_raw);
+            let cached = self.bound_pipelines.contains(&entry);
+            if !cached || crate::host::track_pipeline_names() {
+                // The title may release the pipeline before it submits the list.
+                list.bind_pipeline(&p.name, &p.pso, &p.root);
+                if !cached {
+                    let idx = usize::from(self.bound_pipeline_next) & 15;
+                    self.bound_pipelines[idx] = entry;
+                    self.bound_pipeline_next = self.bound_pipeline_next.wrapping_add(1) & 15;
+                }
+            }
+            list.time_pipeline_arc(&p.name);
         }
         let is_builder = crate::pipeline::is_builder(self.pipeline as This);
         let builder_quarantined = is_builder && crate::pipeline::builder_quarantined(self.pipeline as This);
@@ -8974,14 +8992,14 @@ impl State {
                     let use_id = list.use_id();
                     let args_ptr = std::sync::Arc::as_ptr(args) as usize;
                     let args_same_kept =
-                        self.last_direct_args == (use_id, args_ptr) && args.is_kept_only_immutable();
+                        self.last_direct_args == (use_id, args_ptr) && args.is_kept_only_fast();
                     if !args_same_kept {
                         args.refresh(list, arguments, len);
                     }
                     let counter_ptr = counter.map(|(s, _)| std::sync::Arc::as_ptr(s) as usize);
                     let counter_same_kept = match (counter, counter_ptr) {
                         (Some((s, _)), Some(ptr)) => {
-                            self.last_direct_counter == (use_id, ptr) && s.is_kept_only_immutable()
+                            self.last_direct_counter == (use_id, ptr) && s.is_kept_only_fast()
                         }
                         _ => true,
                     };

@@ -2239,6 +2239,9 @@ fn into_pages(
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
         let filled = fill(window.bytes()).map(drop);
+        if filled.is_ok() {
+            window.mark_written();
+        }
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }

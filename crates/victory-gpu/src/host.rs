@@ -4015,6 +4015,9 @@ pub(crate) struct Deferred {
     /// `refreshed` since the last title write: avoids hashing into `refreshed`
     /// across the buffers of consecutive draws.
     recent_refreshes: [(usize, usize, usize); 32],
+    /// `(shadow_ptr, lo, hi, copies_idx)` of the trailing `Step::Refresh` so
+    /// adjacent/overlapping refreshes on the same buffer coalesce in place.
+    last_refresh: Option<(usize, usize, usize, usize)>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
@@ -4126,6 +4129,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.recent_refreshes.fill((0, 0, 0));
+        self.last_refresh = None;
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
@@ -4164,6 +4168,7 @@ impl Deferred {
             self.bound.shrink_to(CAP_MOST);
         }
         self.recent_refreshes.fill((0, 0, 0));
+        self.last_refresh = None;
         self.refreshed.clear();
         if self.refreshed.capacity() > CAP_MOST {
             self.refreshed.shrink_to(CAP_MOST);
@@ -6224,6 +6229,12 @@ mod card_steps;
 mod early;
 mod front;
 use front::*;
+
+/// Whether bind-time per-list pipeline name tracking is active (`early::names()`).
+#[inline]
+pub(crate) fn track_pipeline_names() -> bool {
+    early::names()
+}
 mod joints;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
@@ -10799,6 +10810,7 @@ impl HostList {
             *first += shift;
         }
         put_among(&mut deferred.copies, at, found);
+        deferred.last_refresh = None;
         if !deferred.front.dirty {
             if before_any_write {
                 for (shadow, from, to) in found {
@@ -11870,29 +11882,37 @@ impl HostList {
         self.timings.get().and_then(|o| o.clone())
     }
 
-    fn time_tag_with(&self, device: &ID3D12Device, tag: &str) {
+    fn time_tag_with(&self, device: &ID3D12Device, tag: &'static str) {
         if let Some(timer) = self
             .timings
             .get_or_init(|| gpu_timings::ListTimer::take_or_new(device))
             .as_deref()
         {
-            timer.mark(self.list.quiet(), tag);
+            timer.mark_static(self.list.quiet(), tag);
         }
     }
 
     /// Marks the active pipeline for release GPU timestamp profiling (`VICTORY_GPU_TIMINGS=1`).
     #[inline]
-    pub(crate) fn time_pipeline(&self, name: &str) {
+    pub(crate) fn time_pipeline(&self, name: &'static str) {
         if let Some(timer) = self.list_timer() {
-            timer.mark(self.list.quiet(), name);
+            timer.mark_static(self.list.quiet(), name);
+        }
+    }
+
+    /// Marks the active dynamic pipeline name for release GPU timestamp profiling (`VICTORY_GPU_TIMINGS=1`).
+    #[inline]
+    pub(crate) fn time_pipeline_arc(&self, name: &std::sync::Arc<str>) {
+        if let Some(timer) = self.list_timer() {
+            timer.mark_arc(self.list.quiet(), name);
         }
     }
 
     /// Marks a non-pipeline GPU phase tag (`indirect_clamp`, `list_epilogue`).
     #[inline]
-    pub(crate) fn time_tag(&self, tag: &str) {
+    pub(crate) fn time_tag(&self, tag: &'static str) {
         if let Some(timer) = self.list_timer() {
-            timer.mark(self.list.quiet(), tag);
+            timer.mark_static(self.list.quiet(), tag);
         }
     }
 
@@ -12067,7 +12087,8 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let key = (shadow_ptr, address, len);
         let slot = ((key.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ key.1.wrapping_mul(0xbf58_476d_1ce4_e5b9)
             ^ key.2)
@@ -12077,11 +12098,30 @@ impl HostList {
             return;
         }
         deferred.recent_refreshes[slot] = key;
+        let new_hi = address.saturating_add(len);
+        if let Some((last_ptr, lo, hi, copies_idx)) = deferred.last_refresh
+            && last_ptr == shadow_ptr
+            && deferred.copies.len() == copies_idx + 1
+            && address <= hi.saturating_add(64)
+            && lo <= new_hi.saturating_add(64)
+            && let Some(Step::Refresh(last_shadow, s_addr, s_len)) = deferred.copies.get_mut(copies_idx)
+            && std::sync::Arc::as_ptr(last_shadow) as usize == shadow_ptr
+        {
+            let merged_lo = lo.min(address);
+            let merged_hi = hi.max(new_hi);
+            *s_addr = merged_lo;
+            *s_len = merged_hi - merged_lo;
+            deferred.last_refresh = Some((shadow_ptr, merged_lo, merged_hi, copies_idx));
+            deferred.front.on_refresh(shadow, address, len);
+            return;
+        }
         if deferred.refreshed.insert(key) {
             deferred.front.on_refresh(shadow, address, len);
+            let copies_idx = deferred.copies.len();
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
+            deferred.last_refresh = Some((shadow_ptr, address, new_hi, copies_idx));
         }
     }
 

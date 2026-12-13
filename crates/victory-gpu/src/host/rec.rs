@@ -1891,8 +1891,10 @@ impl RecInner {
         }
         if is_compute || writes_uav {
             self.clear_uav_sync();
-            self.uav_synced_indirect.store(false, Relaxed);
-            self.bump_indirect_gen();
+            if is_compute {
+                self.uav_synced_indirect.store(false, Relaxed);
+                self.bump_indirect_gen();
+            }
         }
         &self.list
     }

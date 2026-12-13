@@ -1772,8 +1772,7 @@ pub fn title_memory_soft_mapped_access(at: usize, len: usize, section: usize, of
     // (The table's other pages of these physical pages do not count this
     // address as guarded from here on: a look at them made before it did may
     // have found them quiet.)
-    crate::watch::soft_page_mapped_access(at, len, write);
-    let need_fallback = crate::watch::views_mapped_checked(at, len, section, offset);
+    let need_fallback = crate::watch::soft_page_mapped_and_views_checked(at, len, section, offset, write);
     unstamp(at, len);
     if need_fallback {
         quiet_lost(&shown_with(at, len));
@@ -2304,7 +2303,11 @@ fn guard_elsewhere(start: usize, end: usize) {
 /// make it due again. A view open until now is not told to the texture pass:
 /// the texture is filled after this, and would be uploaded twice.
 pub(crate) fn guard_for_upload(start: usize, end: usize) {
-    if !any(start, end) || every_time() || is_preguarded(start, end) {
+    if !any(start, end)
+        || every_time()
+        || is_preguarded(start, end)
+        || crate::watch::soft_only_settled(start / PAGE, end.div_ceil(PAGE))
+    {
         return;
     }
     guard_views(start, end, false);

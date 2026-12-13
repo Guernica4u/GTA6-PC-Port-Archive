@@ -597,8 +597,8 @@ fn settle_ahead_items(items: impl IntoIterator<Item = (usize, Option<(usize, usi
     }
     asked.sort_unstable();
     asked.dedup();
-    let _wait_urgent = (asked.len() > 16).then(LeftWaitGuard::enter);
-    if asked.len() > 16 {
+    let _wait_urgent = (asked.len() > 32).then(LeftWaitGuard::enter);
+    if asked.len() > 32 {
         let mut queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
         let push_n = asked.len() / 2;
         for &at in &asked[asked.len() - push_n..] {
@@ -607,7 +607,7 @@ fn settle_ahead_items(items: impl IntoIterator<Item = (usize, Option<(usize, usi
         let wake = queue.sleeping > 0;
         drop(queue);
         if wake {
-            BESIDE.1.notify_one();
+            BESIDE.1.notify_all();
         }
     }
     for &at in &asked {
@@ -779,8 +779,10 @@ fn beside(unmap: &[usize], map: &[usize]) {
             }
         });
         for n in 0..BESIDE_THREADS {
-            let _ = std::thread::Builder::new().name(format!("victory-maps-{n}")).spawn(|| {
-                victory_gpu::keep_on_other_cores("soft maps");
+            let _ = std::thread::Builder::new().name(format!("victory-maps-{n}")).spawn(move || {
+                if n > 0 {
+                    victory_gpu::keep_on_other_cores("soft maps");
+                }
                 loop {
                     let (at, kind, _unmap_guard) = {
                         let mut queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -789,60 +791,46 @@ fn beside(unmap: &[usize], map: &[usize]) {
                                 let at = queue.urgent_unmap.pop_front().unwrap();
                                 break (at, WorkKind::UrgentUnmap, Some(BgUnmapGuard::enter()));
                             }
-                            if !queue.map.is_empty() && LEFT_WAITERS.load(Ordering::Relaxed) == 0 {
-                                let paused =
-                                    FAULT_IN_FLIGHT.load(Ordering::SeqCst) > 0 || victory_gpu::watch_vp_active();
-                                if !paused {
-                                    let at = queue.map.pop_front().unwrap();
-                                    break (at, WorkKind::Map, None);
-                                }
-                                if queue.unmap.is_empty() {
-                                    queue.sleeping += 1;
-                                    BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
-                                    // Re-check after publishing `BESIDE_SLEEPING` so dropping guards never skip notify.
-                                    let still_paused =
-                                        FAULT_IN_FLIGHT.load(Ordering::SeqCst) > 0 || victory_gpu::watch_vp_active();
-                                    if still_paused && !queue.map.is_empty() && queue.urgent_unmap.is_empty() {
-                                        let (g, _) = BESIDE
-                                            .1
-                                            .wait_timeout(queue, std::time::Duration::from_micros(250))
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        queue = g;
-                                    }
-                                    queue.sleeping -= 1;
-                                    BESIDE_SLEEPING.fetch_sub(1, Ordering::Relaxed);
-                                    continue;
-                                }
-                            }
-                            if !queue.unmap.is_empty() {
-                                let check_pause = |qlen: usize| {
-                                    let fg_waiting = LEFT_WAITERS.load(Ordering::Relaxed) > 0;
-                                    let bg_busy = BG_UNMAP_IN_FLIGHT.load(Ordering::SeqCst) > 0;
-                                    let fg_vp =
-                                        !fg_waiting && victory_gpu::watch_vp_active() && (bg_busy || qlen < 256);
-                                    let fault_pause = !fg_waiting
-                                        && FAULT_IN_FLIGHT.load(Ordering::SeqCst) > 0
-                                        && (bg_busy || qlen < 128);
-                                    let cap_serial = cfg!(not(test)) && !fg_waiting && bg_busy && qlen < 32;
-                                    fg_vp || fault_pause || cap_serial
-                                };
-                                if check_pause(queue.unmap.len()) {
-                                    queue.sleeping += 1;
-                                    BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
-                                    // Re-check after publishing `BESIDE_SLEEPING` to prevent missed-wakeup stalls.
-                                    if queue.urgent_unmap.is_empty() && check_pause(queue.unmap.len()) {
-                                        let (g, _) = BESIDE
-                                            .1
-                                            .wait_timeout(queue, std::time::Duration::from_micros(250))
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        queue = g;
-                                    }
-                                    queue.sleeping -= 1;
-                                    BESIDE_SLEEPING.fetch_sub(1, Ordering::Relaxed);
-                                    continue;
-                                }
+                            let check_pause = |qlen: usize| {
+                                let fg_waiting = LEFT_WAITERS.load(Ordering::Relaxed) > 0;
+                                let bg_busy = BG_UNMAP_IN_FLIGHT.load(Ordering::SeqCst) > 0;
+                                let fg_vp =
+                                    !fg_waiting && victory_gpu::watch_vp_active() && (bg_busy || qlen < 16);
+                                let fault_pause = !fg_waiting
+                                    && FAULT_IN_FLIGHT.load(Ordering::SeqCst) > 0
+                                    && (bg_busy || qlen < 16);
+                                let cap_serial = cfg!(not(test)) && !fg_waiting && bg_busy && qlen < 32;
+                                fg_vp || fault_pause || cap_serial
+                            };
+                            if !queue.unmap.is_empty() && !check_pause(queue.unmap.len()) {
                                 let at = queue.unmap.pop_front().unwrap();
                                 break (at, WorkKind::LazyUnmap, Some(BgUnmapGuard::enter()));
+                            }
+                            if !queue.map.is_empty()
+                                && LEFT_WAITERS.load(Ordering::Relaxed) == 0
+                                && !victory_gpu::watch_vp_active()
+                            {
+                                let at = queue.map.pop_front().unwrap();
+                                break (at, WorkKind::Map, None);
+                            }
+                            if !queue.unmap.is_empty() || !queue.map.is_empty() {
+                                queue.sleeping += 1;
+                                BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
+                                // Re-check after publishing `BESIDE_SLEEPING` to prevent missed-wakeup stalls.
+                                let unmap_paused = queue.unmap.is_empty() || check_pause(queue.unmap.len());
+                                let map_paused = queue.map.is_empty()
+                                    || LEFT_WAITERS.load(Ordering::Relaxed) > 0
+                                    || victory_gpu::watch_vp_active();
+                                if queue.urgent_unmap.is_empty() && unmap_paused && map_paused {
+                                    let (g, _) = BESIDE
+                                        .1
+                                        .wait_timeout(queue, std::time::Duration::from_micros(250))
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    queue = g;
+                                }
+                                queue.sleeping -= 1;
+                                BESIDE_SLEEPING.fetch_sub(1, Ordering::Relaxed);
+                                continue;
                             }
                             queue.sleeping += 1;
                             BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
@@ -857,7 +845,9 @@ fn beside(unmap: &[usize], map: &[usize]) {
                             leave_beside_with(at, false)
                         }
                         WorkKind::LazyUnmap => {
-                            if FAULT_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+                            if FAULT_IN_FLIGHT.load(Ordering::Acquire) > 0
+                                && LEFT_WAITERS.load(Ordering::Relaxed) == 0
+                            {
                                 std::thread::yield_now();
                             }
                             leave_beside(at);
@@ -1091,9 +1081,10 @@ pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
     let (unmap, map, fsub) = finish_apply_aside(tail, panel);
     drop(changing);
     let t_finish = began_finish.map_or(0, |t| t.elapsed().as_micros() as u64);
+    beside(&unmap, &map);
     if let Some(total) = t_total {
         let total_us = total.elapsed().as_micros() as u64;
-        if total_us >= 3_000 {
+        if total_us >= 2_000 {
             tracing::warn!(
                 pages = wanted.len(),
                 total_us,
@@ -1114,7 +1105,6 @@ pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
             );
         }
     }
-    beside(&unmap, &map);
     drop(_prio);
     ok
 }
@@ -2968,8 +2958,8 @@ impl Drop for Mapping {
 }
 
 thread_local! {
-    /// The page this thread touched and had mapped last.
-    static LAST_FAULT: Cell<usize> = const { Cell::new(0) };
+    /// `(last_page, ahead_end, streak)` this thread touched and mapped last.
+    static LAST_FAULT: Cell<(usize, usize, u8)> = const { Cell::new((0, 0, 0)) };
 }
 
 /// By thread, since the line: faults that mapped a page, nanoseconds in them,
@@ -2993,9 +2983,9 @@ thread_local! {
     static AHEAD_IN_TEST: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// This thread touched `page` and had it mapped, in `ns`; `after`: the page
-/// after the one before.
-fn touched(page: usize, ns: u64, after: bool) {
+/// This thread touched `page` and had it mapped, in `ns`; `after`: sequential
+/// continuation within the last fault or prefetched window.
+fn touched(page: usize, ns: u64, after: bool, pref_streak: u8) {
     if cfg!(test) || victory_core::logging::stats_enabled() || victory_gpu::panel_log_enabled() {
         // SAFETY: a plain query.
         let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
@@ -3010,8 +3000,11 @@ fn touched(page: usize, ns: u64, after: bool) {
     if n == 0 || !after {
         return;
     }
+    let pref_n = (n << pref_streak.min(2)).min(16usize.max(n));
+    let (_, _, streak) = LAST_FAULT.get();
+    LAST_FAULT.set((page, page + pref_n * PAGE, streak));
     let mut next: Vec<usize> = Vec::new();
-    for_table_shards_in(page + PAGE, page + (n + 1) * PAGE, |shard, lo, hi| {
+    for_table_shards_in(page + PAGE, page + (pref_n + 1) * PAGE, |shard, lo, hi| {
         let table = table_shard(shard);
         next.extend(
             table
@@ -3099,8 +3092,15 @@ fn fault(at: usize, write: bool, pc: usize) -> bool {
         count(4, 1);
         let ns = started.elapsed().as_nanos() as u64;
         count(5, ns);
-        let after = LAST_FAULT.replace(page) + PAGE == page;
-        touched(page, ns, after);
+        let (last_page, ahead_end, streak) = LAST_FAULT.get();
+        let after = last_page != 0
+            && page > last_page
+            && page <= ahead_end.saturating_add(PAGE)
+            && (page - last_page) <= 64 * PAGE;
+        let pref_streak = if after { streak } else { 0 };
+        let next_streak = if after { streak.saturating_add(1) } else { 0 };
+        LAST_FAULT.set((page, page, next_streak));
+        touched(page, ns, after, pref_streak);
         let title = title_offset(pc);
         if title.is_some() {
             count(11, 1);
@@ -3211,6 +3211,7 @@ fn read_write_status(title: usize, host: *mut u8, len: usize, write: bool) -> Rw
             victory_gpu::title_memory_coming_raced(title, len);
             return RwStatus::Aborted;
         }
+        section.mark_window_faulted_span(*index, within, len);
         return RwStatus::Done;
     }
     let was_cached = cached.is_some();
@@ -3264,18 +3265,22 @@ fn read_write_status(title: usize, host: *mut u8, len: usize, write: bool) -> Rw
             }
         }
     };
-    match slice.section.window(slice.index, 1) {
+    let used_window = match slice.section.window(slice.index, 1) {
         Some(at) => {
             if let Some(e) = cache_epoch {
                 soft_cache_put(slot_idx, page, e, &slice, at);
             }
             copy(at as *mut u8);
+            true
         }
         None => match super::View::map(&slice, 1) {
-            Some(mut view) => copy(view.bytes().as_mut_ptr()),
+            Some(mut view) => {
+                copy(view.bytes().as_mut_ptr());
+                false
+            }
             None => return RwStatus::Missing,
         },
-    }
+    };
     if !write
         && ((abort_coming && slice_coming(slice.section.handle as usize, slice.index))
             || (cache_epoch.is_some_and(|e| TABLES[shard].epoch.load(Ordering::Acquire) != e)
@@ -3283,6 +3288,9 @@ fn read_write_status(title: usize, host: *mut u8, len: usize, write: bool) -> Rw
     {
         victory_gpu::title_memory_coming_raced(title, len);
         return RwStatus::Aborted;
+    }
+    if used_window {
+        slice.section.mark_window_faulted_span(slice.index, within, len);
     }
     RwStatus::Done
 }
@@ -3311,11 +3319,15 @@ enum RunOp {
 }
 
 /// Pre-faults prototype PTEs across all `Section::window` `RunOp::Copy` ops in
-/// a single batched `PrefetchVirtualMemory` call whenever total copy bytes `>= 128 KiB`
-/// (handling scattered 64 KiB soft mappings cleanly).
+/// a single batched `PrefetchVirtualMemory` call whenever total unfaulted
+/// copy bytes `>= 256 KiB` (handling scattered 64 KiB soft mappings cleanly).
 fn prefetch_ops_windows(ops: &[RunOp], sections: &[std::sync::Arc<super::Section>]) {
+    use std::sync::atomic::AtomicUsize;
     use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if victory_gpu::watch_vp_active() || FAULT_IN_FLIGHT.load(Ordering::Relaxed) > 0 {
+        return;
+    }
     let total_copy_bytes: usize = ops
         .iter()
         .filter_map(|op| match op {
@@ -3326,31 +3338,35 @@ fn prefetch_ops_windows(ops: &[RunOp], sections: &[std::sync::Arc<super::Section
     if total_copy_bytes < 128 * 1024 {
         return;
     }
-    thread_local! {
-        static PREFETCH_SCRATCH: std::cell::RefCell<(
-            Vec<WIN32_MEMORY_RANGE_ENTRY>,
-            Vec<(usize, usize, usize)>,
-        )> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    static PREFETCH_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    struct PrefetchGuard<'a>(&'a AtomicUsize);
+    impl Drop for PrefetchGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
     }
-    PREFETCH_SCRATCH.with_borrow_mut(|(ranges, runs)| {
+    let _prefetch_guard = PrefetchGuard(&PREFETCH_IN_FLIGHT);
+    if PREFETCH_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= 1 {
+        return;
+    }
+    thread_local! {
+        static PREFETCH_SCRATCH: std::cell::RefCell<Vec<WIN32_MEMORY_RANGE_ENTRY>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    PREFETCH_SCRATCH.with_borrow_mut(|ranges| {
         ranges.clear();
-        runs.clear();
         for op in ops {
             if let RunOp::Copy { src, bytes, sec_idx, .. } = op {
-                sections[*sec_idx].collect_unfaulted_window_ranges(*src, *bytes, *sec_idx, ranges, runs);
+                sections[*sec_idx].collect_unfaulted_window_ranges(*src, *bytes, ranges);
             }
         }
-        if ranges.is_empty() {
+        let unfaulted_bytes: usize = ranges.iter().map(|r| r.NumberOfBytes).sum();
+        if unfaulted_bytes < 256 * 1024 {
             return;
         }
         // SAFETY: every entry resides inside a live permanent `MapViewOfFile`
         // window and covers pages already verified committed.
-        let ok = unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) } != 0;
-        if ok {
-            for &(sec_idx, r_start, r_end) in runs.iter() {
-                sections[sec_idx].mark_window_faulted(r_start, r_end);
-            }
-        }
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) };
     });
 }
 
@@ -3511,7 +3527,7 @@ fn read_write_run_with(
         if tls_hit && handled == len {
             prefetch_ops_windows(ops, sections);
             for op in ops.drain(..) {
-                if let RunOp::Copy { src, dst_off, bytes, .. } = op {
+                if let RunOp::Copy { src, dst_off, bytes, sec_idx } = op {
                     // SAFETY: `sections` keeps each section's permanent window alive for the copy.
                     unsafe {
                         if write {
@@ -3520,6 +3536,7 @@ fn read_write_run_with(
                             std::ptr::copy_nonoverlapping(src as *const u8, host.add(dst_off), bytes);
                         }
                     }
+                    sections[sec_idx].mark_window_addr_faulted(src, bytes);
                 }
             }
             sections.clear();
@@ -3671,7 +3688,7 @@ fn read_write_run_with(
                     // SAFETY: `dst_off + bytes <= len`; caller guarantees `host` is writable.
                     unsafe { host.add(dst_off).write_bytes(0, bytes) };
                 }
-                RunOp::Copy { src, dst_off, bytes, .. } => {
+                RunOp::Copy { src, dst_off, bytes, sec_idx } => {
                     // SAFETY: `sections` keeps each section's permanent window alive for the copy.
                     unsafe {
                         if write {
@@ -3680,6 +3697,7 @@ fn read_write_run_with(
                             std::ptr::copy_nonoverlapping(src as *const u8, host.add(dst_off), bytes);
                         }
                     }
+                    sections[sec_idx].mark_window_addr_faulted(src, bytes);
                 }
                 RunOp::MapFallback { slice, within, dst_off, bytes } => {
                     let Some(mut view) = super::View::map(&slice, 1) else {
@@ -3920,10 +3938,11 @@ fn visit_read_run_with(
         if tls_hit && handled == len {
             prefetch_ops_windows(ops, sections);
             for op in ops.drain(..) {
-                if let RunOp::Copy { src, dst_off, bytes, .. } = op {
+                if let RunOp::Copy { src, dst_off, bytes, sec_idx } = op {
                     // SAFETY: `sections` keeps each section's permanent window alive for the slice lifetime.
                     let slice = unsafe { std::slice::from_raw_parts(src as *const u8, bytes) };
                     visit(dst_off, Some(slice), bytes);
+                    sections[sec_idx].mark_window_addr_faulted(src, bytes);
                 }
             }
             let raced_coming = abort_coming
@@ -4089,10 +4108,11 @@ fn visit_read_run_with(
             RunOp::Zero { dst_off, bytes } => {
                 visit(dst_off, None, bytes);
             }
-            RunOp::Copy { src, dst_off, bytes, .. } => {
+            RunOp::Copy { src, dst_off, bytes, sec_idx } => {
                 // SAFETY: `sections` keeps each section's permanent window alive for the slice lifetime.
                 let slice = unsafe { std::slice::from_raw_parts(src as *const u8, bytes) };
                 visit(dst_off, Some(slice), bytes);
+                sections[sec_idx].mark_window_addr_faulted(src, bytes);
             }
             RunOp::MapFallback { slice, within, dst_off, bytes } => {
                 let Some(mut view) = super::View::map(&slice, 1) else {

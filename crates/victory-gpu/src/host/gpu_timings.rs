@@ -62,8 +62,26 @@ fn ticks_to_ns(ticks: u64, freq: u64) -> u64 {
     ((u128::from(ticks) * 1_000_000_000u128) / u128::from(freq)) as u64
 }
 
+#[derive(Clone)]
+enum SpanLabel {
+    Static(&'static str),
+    Arc(std::sync::Arc<str>),
+    Owned(String),
+}
+
+impl SpanLabel {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Arc(s) => s.as_ref(),
+            Self::Owned(s) => s.as_str(),
+        }
+    }
+}
+
 struct SpanState {
-    labels: Vec<String>,
+    labels: Vec<SpanLabel>,
     resolved_queries: u32,
     submitted: bool,
 }
@@ -201,10 +219,31 @@ impl ListTimer {
     }
 
     /// Starts a new coalesced GPU timestamp span if `label` differs from the
+    /// active span on this command list (zero allocation for static tags).
+    pub(crate) fn mark_static(&self, list: &ID3D12GraphicsCommandList, label: &'static str) {
+        self.mark_with(list, label, || SpanLabel::Static(label));
+    }
+
+    /// Starts a new coalesced GPU timestamp span for a shared pipeline name (`Arc<str>`).
+    pub(crate) fn mark_arc(&self, list: &ID3D12GraphicsCommandList, label: &std::sync::Arc<str>) {
+        self.mark_with(list, label.as_ref(), || SpanLabel::Arc(std::sync::Arc::clone(label)));
+    }
+
+    /// Starts a new coalesced GPU timestamp span if `label` differs from the
     /// active span on this command list.
+    #[allow(dead_code)]
     pub(crate) fn mark(&self, list: &ID3D12GraphicsCommandList, label: &str) {
+        self.mark_with(list, label, || SpanLabel::Owned(label.to_owned()));
+    }
+
+    fn mark_with(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        label_str: &str,
+        make: impl FnOnce() -> SpanLabel,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.labels.last().is_some_and(|last| last == label) {
+        if state.labels.last().is_some_and(|last| last.as_str() == label_str) {
             return;
         }
         let idx = state.labels.len() as u32;
@@ -213,7 +252,7 @@ impl ListTimer {
         }
         // SAFETY: open command list and live timestamp query heap within bounds.
         unsafe { list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, idx) };
-        state.labels.push(label.to_owned());
+        state.labels.push(make());
     }
 
     /// Emits the closing timestamp and resolves all recorded queries into the
@@ -274,7 +313,7 @@ impl ListTimer {
                     let ns = ticks_to_ns(stamps[i + 1] - stamps[i], freq);
                     if ns <= MAX_SPAN_NS {
                         total_span_ns = total_span_ns.saturating_add(ns);
-                        let label = if spans == 1 && labels[0] == "list_head" {
+                        let label = if spans == 1 && labels[0].as_str() == "list_head" {
                             "list_no_draw"
                         } else {
                             labels[i].as_str()
@@ -308,7 +347,7 @@ impl ListTimer {
                     if idx > 0 {
                         seq_str.push_str(" -> ");
                     }
-                    let label = if spans == 1 && l == "list_head" {
+                    let label = if spans == 1 && l.as_str() == "list_head" {
                         "list_no_draw"
                     } else {
                         l.as_str()
@@ -338,8 +377,8 @@ impl ListTimer {
             && agg.intervals.len() < 32_768
         {
             agg.freq = freq;
-            let first_label = labels.first().cloned().unwrap_or_default();
-            let last_label = labels.last().cloned().unwrap_or_default();
+            let first_label = labels.first().map_or_else(String::new, |l| l.as_str().to_owned());
+            let last_label = labels.last().map_or_else(String::new, |l| l.as_str().to_owned());
             agg.intervals.push((stamps[0], stamps[count - 1], first_label, last_label));
         }
         for i in 0..spans {
@@ -348,7 +387,7 @@ impl ListTimer {
             if ns == 0 || ns > MAX_SPAN_NS {
                 continue;
             }
-            let label = if spans == 1 && labels[0] == "list_head" {
+            let label = if spans == 1 && labels[0].as_str() == "list_head" {
                 "list_no_draw"
             } else {
                 labels[i].as_str()
