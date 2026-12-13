@@ -27,7 +27,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
 
@@ -224,13 +224,24 @@ extern "system" fn create_queue(
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
+    let auto_submit = desc.options & AUTO_SUBMIT_DISABLED == 0;
     let mut lane = Lane::new(desc.priority, desc.capacity);
-    lane.auto_submit = desc.options & AUTO_SUBMIT_DISABLED == 0;
+    lane.auto_submit = auto_submit;
+    let shared = Arc::clone(&lane.shared);
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(
+            Object::new("dstorage queue", &QUEUE_VTABLE),
+            Queue {
+                id,
+                capacity: usize::from(desc.capacity),
+                auto_submit,
+                shared,
+                unsubmitted: Mutex::new(Pending(Vec::new())),
+            },
+        ),
     )
 }
 
@@ -548,13 +559,33 @@ static STATUS_VTABLE: Methods<5> = Methods([
 
 // Queues.
 
-/// A queue object: its lane in the scheduler.
+struct Pending(Vec<Command>);
+
+// SAFETY: requests point into title memory and our own objects, which stay
+// valid until the title has seen them complete; status arrays count their
+// references atomically.
+unsafe impl Send for Pending {}
+
+struct QueueShared {
+    submitted_entries: AtomicUsize,
+    closed: AtomicBool,
+}
+
+/// A queue object: its lane in the scheduler plus its per-queue unsubmitted
+/// buffer (so `EnqueueRequest`/`EnqueueStatus` do not contend with worker
+/// threads on the global scheduler lock).
 struct Queue {
     id: u64,
+    capacity: usize,
+    auto_submit: bool,
+    shared: Arc<QueueShared>,
+    unsubmitted: Mutex<Pending>,
 }
 
 impl Drop for Queue {
     fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
+        self.unsubmitted.lock().unwrap_or_else(|e| e.into_inner()).0.clear();
         close_lane(self.id);
     }
 }
@@ -588,6 +619,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Threads currently waiting on `Scheduler::finished` (full queue or `close_lane`).
+    finished_waiters: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -619,6 +652,7 @@ struct Lanes {
 /// A queue's requests in the scheduler.
 struct Lane {
     class: usize,
+    #[allow(dead_code)]
     capacity: usize,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
@@ -634,6 +668,8 @@ struct Lane {
     /// Whether the queue may submit itself once half full (its options
     /// allow it, [`AUTO_SUBMIT_DISABLED`]); only with [`half_submits`].
     auto_submit: bool,
+    /// Shared counters read by [`Queue`] without locking the global scheduler.
+    shared: Arc<QueueShared>,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -669,6 +705,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    finished_waiters: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -994,16 +1031,31 @@ fn wake_one() -> bool {
     })
 }
 
-/// Wakes workers for `reads` reads just added ([`wake_one`]).
-fn wake(scheduler: &Scheduler, reads: usize) {
+/// Wakes workers for `reads` reads just added ([`wake_one`]), given an
+/// `idle` snapshot taken under `scheduler.lock()` just before releasing it.
+/// Always call this **after** dropping `scheduler.lock()` so woken workers do
+/// not immediately bounce off the still-held mutex.
+fn wake(scheduler: &Scheduler, reads: usize, idle: usize) {
+    if reads == 0 {
+        return;
+    }
     if !wake_one() {
         scheduler.work.notify_all();
         return;
     }
-    // Woken workers that find their read taken by a busy one go back to
-    // sleep; every busy worker looks for the next read before it does.
-    for _ in 0..reads.min(IDLE_WORKERS.load(Ordering::Relaxed)) {
-        scheduler.work.notify_one();
+    let to_wake = reads.min(idle);
+    if to_wake == 0 {
+        return;
+    }
+    if to_wake >= idle && idle > 1 {
+        // One kernel call instead of `idle` separate WakeConditionVariable calls.
+        scheduler.work.notify_all();
+    } else {
+        // Woken workers that find their read taken by a busy one go back to
+        // sleep; every busy worker looks for the next read before it does.
+        for _ in 0..to_wake {
+            scheduler.work.notify_one();
+        }
     }
 }
 
@@ -1070,10 +1122,18 @@ fn work(scheduler: &'static Scheduler) {
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started, read_ns);
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
+        let wake_starved = std::mem::take(&mut lanes.starved);
+        let wake_finished = lanes.finished_waiters > 0;
+        if wake_starved || wake_finished {
+            drop(lanes);
+            if wake_starved {
+                scheduler.work.notify_all();
+            }
+            if wake_finished {
+                scheduler.finished.notify_all();
+            }
+            lanes = scheduler.lock();
         }
-        scheduler.finished.notify_all();
     }
 }
 
@@ -1232,6 +1292,7 @@ impl Lanes {
                 lane.failures.insert(job.seq, hr);
             }
             lane.flush();
+            lane.sync_submitted_entries();
         }
     }
 
@@ -1244,7 +1305,21 @@ impl Lanes {
     /// entries (a batch) are started costliest first: the lane's reads stay
     /// grouped by batch, batches in order, so its first read is still of its
     /// oldest batch and numbered below that batch's status entry.
+    #[cfg(test)]
     fn submit(&mut self, id: u64, early: bool) -> usize {
+        let commands: Vec<Command> = match self.lanes.get_mut(&id) {
+            Some(lane) => lane.unsubmitted.drain(..).collect(),
+            None => return 0,
+        };
+        trace_batch(id, &commands, early);
+        let prepared = prepare_commands(commands, self.oldest, early);
+        self.submit_prepared(id, prepared)
+    }
+
+    /// Appends already-prepared commands (tagged with enqueue-order relative
+    /// offsets and sorted outside the global lock) to `id`'s lane. Returns
+    /// the reads it added.
+    fn submit_prepared(&mut self, id: u64, prepared: Vec<(u64, Command)>) -> usize {
         self.tick();
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return 0;
@@ -1261,40 +1336,66 @@ impl Lanes {
         let Some(lane) = self.lanes.get_mut(&id) else {
             return 0;
         };
+        if lane.closed {
+            return 0;
+        }
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
-        trace_batch(id, &lane.unsubmitted, early);
-        let oldest = self.oldest;
+        let base_seq = self.next_seq;
+        self.next_seq += prepared.len() as u64;
         let before = lane.reads.len();
-        // Where the reads of the batch being added start in `reads`.
-        let mut batch = before;
-        let costliest_first = |reads: &mut VecDeque<(u64, Read)>, from: usize| {
-            if oldest && reads.len() - from > 1 {
-                reads.make_contiguous();
-                reads.as_mut_slices().0[from..].sort_by_key(|(_, r)| std::cmp::Reverse(cost(&r.request)));
-            }
-        };
-        for command in std::mem::take(&mut lane.unsubmitted) {
-            let seq = self.next_seq;
-            self.next_seq += 1;
+        for (rel_seq, command) in prepared {
+            let seq = base_seq + rel_seq;
             match command {
-                Command::Read(mut read) => {
-                    read.note.submitted(&read.request, early);
-                    lane.reads.push_back((seq, read));
-                }
-                Command::Status(status) => {
-                    costliest_first(&mut lane.reads, batch);
-                    batch = lane.reads.len();
-                    lane.statuses.push_back((seq, status));
-                }
+                Command::Read(read) => lane.reads.push_back((seq, read)),
+                Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
         }
-        costliest_first(&mut lane.reads, batch);
         let added = lane.reads.len() - before;
         lane.flush();
+        lane.sync_submitted_entries();
         added
     }
+}
+
+/// Prepares a batch of unsubmitted commands outside the global scheduler lock:
+/// tags each command with its enqueue-order relative sequence offset (so
+/// status failure reporting preserves exact enqueue order), records submission
+/// notes, and sorts each batch's reads costliest-first when `oldest`
+/// scheduling is active.
+fn prepare_commands(commands: Vec<Command>, oldest: bool, early: bool) -> Vec<(u64, Command)> {
+    let mut indexed: Vec<(u64, Command)> = commands
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut c)| {
+            if let Command::Read(read) = &mut c {
+                read.note.submitted(&read.request, early);
+            }
+            (i as u64, c)
+        })
+        .collect();
+    if oldest {
+        let mut batch_start = 0usize;
+        for i in 0..indexed.len() {
+            if matches!(indexed[i].1, Command::Status(_)) {
+                if i - batch_start > 1 {
+                    indexed[batch_start..i].sort_by_key(|(_, c)| match c {
+                        Command::Read(r) => std::cmp::Reverse(cost(&r.request)),
+                        Command::Status(_) => std::cmp::Reverse(0),
+                    });
+                }
+                batch_start = i + 1;
+            }
+        }
+        if indexed.len() - batch_start > 1 {
+            indexed[batch_start..].sort_by_key(|(_, c)| match c {
+                Command::Read(r) => std::cmp::Reverse(cost(&r.request)),
+                Command::Status(_) => std::cmp::Reverse(0),
+            });
+        }
+    }
+    indexed
 }
 
 impl Lane {
@@ -1310,12 +1411,29 @@ impl Lane {
             failures: BTreeMap::new(),
             closed: false,
             auto_submit: true,
+            shared: Arc::new(QueueShared {
+                submitted_entries: AtomicUsize::new(0),
+                closed: AtomicBool::new(false),
+            }),
         }
     }
 
+    /// Submitted requests and status entries currently in this lane.
+    fn submitted_entries(&self) -> usize {
+        self.reads.len() + self.statuses.len() + self.running.len()
+    }
+
+    fn sync_submitted_entries(&self) {
+        self.shared
+            .submitted_entries
+            .store(self.submitted_entries(), Ordering::Release);
+    }
+
     /// Requests and status entries held, submitted or not.
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn entries(&self) -> usize {
-        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+        self.unsubmitted.len() + self.submitted_entries()
     }
 
     /// Writes the status entries whose earlier reads have all finished.
@@ -1401,17 +1519,27 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    lane.shared.closed.store(true, Ordering::Release);
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
-    while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+    lane.sync_submitted_entries();
+    if lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        lanes.finished_waiters += 1;
+        while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+            lanes = scheduler
+                .finished
+                .wait(lanes)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        lanes.finished_waiters -= 1;
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    let wake_finished = lanes.finished_waiters > 0;
+    drop(lanes);
+    if wake_finished {
+        scheduler.finished.notify_all();
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1735,9 +1863,13 @@ pub(super) fn aliases_done_now() {
     let mut lanes = scheduler.lock();
     for lane in lanes.lanes.values_mut() {
         lane.flush();
+        lane.sync_submitted_entries();
     }
+    let wake_finished = lanes.finished_waiters > 0;
     drop(lanes);
-    scheduler.finished.notify_all();
+    if wake_finished {
+        scheduler.finished.notify_all();
+    }
 }
 
 /// Whether a queue submits itself once half of it is enqueued
@@ -1759,46 +1891,81 @@ fn half_submits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_HALF").is_some_and(|v| v == "1"))
 }
 
+/// Submits a drained batch of commands: prepares and sorts them outside the
+/// global scheduler lock, appends them under the lock, then wakes idle workers
+/// after releasing the lock.
+fn submit_commands(scheduler: &Scheduler, id: u64, commands: Vec<Command>, early: bool) {
+    if commands.is_empty() {
+        return;
+    }
+    trace_batch(id, &commands, early);
+    let prepared = prepare_commands(commands, order_oldest(), early);
+    let (added, idle) = {
+        let mut lanes = scheduler.lock();
+        let added = lanes.submit_prepared(id, prepared);
+        (added, IDLE_WORKERS.load(Ordering::Relaxed))
+    };
+    wake(scheduler, added, idle);
+}
+
 /// Adds a command to the queue; blocks while the queue is full. A queue
 /// that is full of commands nobody submitted submits itself, since nothing
 /// else could make room.
 fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
-    let id = unsafe { &*this }.state.id;
+    let q = &unsafe { &*this }.state;
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut lanes = scheduler.lock();
+    let cap = q.capacity.max(2);
+    let half_limit = (q.capacity / 2).max(1);
+    let mut command = Some(command);
     loop {
-        let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
-        };
-        // One slot stays free, as the console's count of empty slots says.
-        if lane.entries() + 1 < lane.capacity.max(2) {
-            break;
+        if q.shared.closed.load(Ordering::Acquire) {
+            return;
         }
-        if !lane.unsubmitted.is_empty() && lane.reads.is_empty() && lane.running.is_empty() {
+        let mut pending = q.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
+        if q.shared.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let submitted = q.shared.submitted_entries.load(Ordering::Acquire);
+        // One slot stays free, as the console's count of empty slots says.
+        if pending.0.len() + submitted + 1 < cap {
+            pending.0.push(command.take().unwrap());
+            if half_submits() && q.auto_submit && pending.0.len() >= half_limit {
+                let commands = std::mem::take(&mut pending.0);
+                drop(pending);
+                submit_commands(scheduler, q.id, commands, true);
+            }
+            return;
+        }
+        if !pending.0.is_empty() && submitted == 0 {
             tracing::warn!(
-                queue = id,
-                commands = lane.unsubmitted.len(),
+                queue = q.id,
+                commands = pending.0.len(),
                 "dstorage: a queue full of commands that are not submitted submits itself"
             );
-            let added = lanes.submit(id, true);
-            wake(scheduler, added);
+            let commands = std::mem::take(&mut pending.0);
+            drop(pending);
+            submit_commands(scheduler, q.id, commands, true);
             continue;
         }
+        let unsubmitted_len = pending.0.len();
+        drop(pending);
+        let mut lanes = scheduler.lock();
+        let Some(lane) = lanes.lanes.get(&q.id).filter(|l| !l.closed) else {
+            return; // closed: dropped (a status releases its array)
+        };
+        let submitted_exact = lane.submitted_entries();
+        if submitted_exact == 0 || submitted_exact + unsubmitted_len + 1 < cap {
+            continue;
+        }
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
-    }
-    let Some(lane) = lanes.lanes.get_mut(&id) else {
-        return;
-    };
-    lane.unsubmitted.push(command);
-    if half_submits() && lane.auto_submit && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
-        let added = lanes.submit(id, true);
-        wake(scheduler, added);
+        lanes.finished_waiters -= 1;
     }
 }
 
@@ -1809,15 +1976,16 @@ extern "system" fn submit(this: QueueRef) {
     let _doing = crate::title_pump::doing(crate::title_pump::Doing::Submit);
     let _called = victory_gpu::timeline::span("the title's DirectStorage Submit");
     // SAFETY: as above.
-    let id = unsafe { &*this }.state.id;
+    let q = &unsafe { &*this }.state;
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut lanes = scheduler.lock();
-    let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
-    tracing::debug!(commands = pending, "dstorage: submit");
-    let added = lanes.submit(id, false);
-    wake(scheduler, added);
+    let commands = {
+        let mut pending = q.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut pending.0)
+    };
+    tracing::debug!(commands = commands.len(), "dstorage: submit");
+    submit_commands(scheduler, q.id, commands, false);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1825,7 +1993,10 @@ extern "system" fn submit(this: QueueRef) {
 /// finished. The title calls this, not `Release`.
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
-    close_lane(unsafe { &*this }.state.id);
+    let q = &unsafe { &*this }.state;
+    q.shared.closed.store(true, Ordering::Release);
+    q.unsubmitted.lock().unwrap_or_else(|e| e.into_inner()).0.clear();
+    close_lane(q.id);
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
