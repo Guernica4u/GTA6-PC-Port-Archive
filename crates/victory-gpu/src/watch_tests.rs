@@ -3953,28 +3953,28 @@ mod kernel_write_tests {
         assert!(PROTECTED.has(b0 + 1));
         assert!(super::RESTING.has(b0));
 
-        // Adjacent fault at `b0 + 1`: streak 1 -> opens 4 blocks (`b0 + 1..b0 + 5`).
+        // Adjacent fault at `b0 + 1`: streak 1 -> opens 2 blocks (`b0 + 1..b0 + 3`).
         let (opened2, _) = super::open_faulted((b0 + 1) * BLOCK);
-        assert_eq!(opened2, 4);
-        assert_eq!(super::FAULT_STREAK.get()[0], (b0 + 4, 1, 1));
+        assert_eq!(opened2, 2);
+        assert_eq!(super::FAULT_STREAK.get()[0], (b0 + 2, 1, 1));
         assert_eq!(super::FAULT_STREAK.get()[1], (0, 0, 0));
-        for b in b0 + 1..b0 + 5 {
+        for b in b0 + 1..b0 + 3 {
             assert!(!PROTECTED.has(b));
             assert!(super::RESTING.has(b));
         }
-        assert!(PROTECTED.has(b0 + 5));
+        assert!(PROTECTED.has(b0 + 3));
 
-        // Adjacent fault at `b0 + 5`: streak 2 -> opens 8 blocks (`b0 + 5..b0 + 13`).
-        let (opened3, _) = super::open_faulted((b0 + 5) * BLOCK);
-        assert_eq!(opened3, 8);
-        assert_eq!(super::FAULT_STREAK.get()[0], (b0 + 12, 1, 2));
+        // Adjacent fault at `b0 + 3`: streak 2 -> opens 4 blocks (`b0 + 3..b0 + 7`).
+        let (opened3, _) = super::open_faulted((b0 + 3) * BLOCK);
+        assert_eq!(opened3, 4);
+        assert_eq!(super::FAULT_STREAK.get()[0], (b0 + 6, 1, 2));
         assert_eq!(super::FAULT_STREAK.get()[1], (0, 0, 0));
-        for b in b0 + 5..b0 + 13 {
+        for b in b0 + 3..b0 + 7 {
             assert!(!PROTECTED.has(b));
             // SAFETY: unguarded block is writable RW memory of our buffer.
             unsafe { ((b * BLOCK) as *mut u8).write_volatile(0xAB) };
         }
-        assert!(PROTECTED.has(b0 + 13));
+        assert!(PROTECTED.has(b0 + 7));
 
         // Non-adjacent fault after re-guarding `b0..b0 + 3` starts a fresh slot without
         // evicting the active stream from the 4-slot LRU.
@@ -3985,15 +3985,16 @@ mod kernel_write_tests {
         let (opened_jump, _) = super::open_faulted(b0 * BLOCK);
         assert_eq!(opened_jump, 1);
         assert_eq!(super::FAULT_STREAK.get()[0], (b0, 0, 0));
-        assert_eq!(super::FAULT_STREAK.get()[1], (b0 + 12, 1, 2));
+        assert_eq!(super::FAULT_STREAK.get()[1], (b0 + 6, 1, 2));
         assert!(!PROTECTED.has(b0));
         assert!(PROTECTED.has(b0 + 1));
 
-        // Resuming the preserved stream at `b0 + 13` continues at streak 3 (clamped to `b0 + 16`).
-        let (opened4, _) = super::open_faulted((b0 + 13) * BLOCK);
-        assert_eq!(opened4, 3);
-        assert_eq!(super::FAULT_STREAK.get()[0], (b0 + 15, 1, 3));
+        // Resuming the preserved stream at `b0 + 7` continues at streak 3 (`b0 + 7..b0 + 15`).
+        let (opened4, _) = super::open_faulted((b0 + 7) * BLOCK);
+        assert_eq!(opened4, 8);
+        assert_eq!(super::FAULT_STREAK.get()[0], (b0 + 14, 1, 3));
         assert_eq!(super::FAULT_STREAK.get()[1], (b0, 0, 0));
+        assert!(PROTECTED.has(b0 + 15));
     }
 
     #[test]
@@ -4640,8 +4641,8 @@ mod kernel_write_tests {
         super::fault_streak_clear();
         super::REST_IN_TEST.set(Duration::from_millis(5));
 
-        const BLOCKS: usize = 16;
-        // SAFETY: reserves and commits a 16-block RW buffer freed below.
+        const BLOCKS: usize = 8;
+        // SAFETY: reserves and commits an 8-block RW buffer freed below.
         let base = unsafe {
             VirtualAlloc(std::ptr::null(), BLOCKS * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         } as usize;
@@ -4662,35 +4663,35 @@ mod kernel_write_tests {
             super::protect_here(&g, b0, b0 + BLOCKS);
         }
 
-        // First fault at top block `b0 + 15`: cold -> opens 1 block.
-        let (opened1, _) = super::open_faulted((b0 + 15) * BLOCK);
+        // First fault at top block `b0 + 7`: cold -> opens 1 block.
+        let (opened1, _) = super::open_faulted((b0 + 7) * BLOCK);
         assert_eq!(opened1, 1);
-        assert_eq!(super::FAULT_STREAK.get()[0], (b0 + 15, 0, 0));
-        assert!(!PROTECTED.has(b0 + 15));
-        assert!(PROTECTED.has(b0 + 14));
+        assert_eq!(super::FAULT_STREAK.get()[0], (b0 + 7, 0, 0));
+        assert!(!PROTECTED.has(b0 + 7));
+        assert!(PROTECTED.has(b0 + 6));
 
-        // Adjacent descending fault at `b0 + 14`: streak 1 -> opens 4 blocks (`b0 + 11..b0 + 15`).
-        let (opened2, _) = super::open_faulted((b0 + 14) * BLOCK);
-        assert_eq!(opened2, 4);
-        assert_eq!(super::FAULT_STREAK.get()[0], (b0 + 11, -1, 1));
+        // Adjacent descending fault at `b0 + 6`: streak 1 -> opens 2 blocks (`b0 + 5..b0 + 7`).
+        let (opened2, _) = super::open_faulted((b0 + 6) * BLOCK);
+        assert_eq!(opened2, 2);
+        assert_eq!(super::FAULT_STREAK.get()[0], (b0 + 5, -1, 1));
         assert_eq!(super::FAULT_STREAK.get()[1], (0, 0, 0));
-        for b in b0 + 11..b0 + 15 {
+        for b in b0 + 5..b0 + 7 {
             assert!(!PROTECTED.has(b));
             assert!(super::RESTING.has(b));
         }
-        assert!(PROTECTED.has(b0 + 10));
+        assert!(PROTECTED.has(b0 + 4));
 
-        // Adjacent descending fault at `b0 + 10`: streak 2 -> opens 8 blocks (`b0 + 3..b0 + 11`).
-        let (opened3, _) = super::open_faulted((b0 + 10) * BLOCK);
-        assert_eq!(opened3, 8);
-        assert_eq!(super::FAULT_STREAK.get()[0], (b0 + 3, -1, 2));
+        // Adjacent descending fault at `b0 + 4`: streak 2 -> opens 4 blocks (`b0 + 1..b0 + 5`).
+        let (opened3, _) = super::open_faulted((b0 + 4) * BLOCK);
+        assert_eq!(opened3, 4);
+        assert_eq!(super::FAULT_STREAK.get()[0], (b0 + 1, -1, 2));
         assert_eq!(super::FAULT_STREAK.get()[1], (0, 0, 0));
-        for b in b0 + 3..b0 + 11 {
+        for b in b0 + 1..b0 + 5 {
             assert!(!PROTECTED.has(b));
             // SAFETY: unguarded block is writable RW memory of our buffer.
             unsafe { ((b * BLOCK) as *mut u8).write_volatile(0xCD) };
         }
-        assert!(PROTECTED.has(b0 + 2));
+        assert!(PROTECTED.has(b0));
     }
 
     #[test]
@@ -4716,5 +4717,54 @@ mod kernel_write_tests {
 
         crate::soft::title_memory_soft_batch(&[soft_addr], &[]);
         assert!(crate::watch::soft_only_settled(b0, b0 + 4));
+    }
+
+    #[test]
+    fn any_unshown_streamed_hole_tracks_shown_and_soft_state() {
+        let _one = crate::watch::one_test_at_a_time();
+        let b0 = 0x7_a200usize;
+        let sec = 777usize;
+        let addr = b0 * BLOCK;
+        // Register a live view first so `SHOWN_VIEW_COUNT > 0` without subpage views.
+        let view_base = 0x7_a100usize * BLOCK;
+        crate::inplace::title_memory_view(view_base, BLOCK, sec, 0);
+        struct ViewCleanup(usize, usize);
+        impl Drop for ViewCleanup {
+            fn drop(&mut self) {
+                let _ = crate::inplace::replace_soft_views_batch_with(
+                    &[(self.0, BLOCK), (self.1, 4 * BLOCK)],
+                    &[],
+                    false,
+                );
+                let b0 = self.1 / BLOCK;
+                for k in 0..4usize {
+                    crate::watch::STREAMED.clear(b0 + k);
+                }
+            }
+        }
+        let _vc = ViewCleanup(view_base, addr);
+
+        // Before marking `STREAMED`, `any_unshown_streamed_hole` is false.
+        assert!(!crate::watch::any_unshown_streamed_hole(addr, addr + 4 * BLOCK));
+
+        // Mark `b0..b0 + 4` streamed while unshown and non-soft: detected as a hole.
+        crate::watch::title_memory_streamed(addr, 4 * BLOCK);
+        assert!(crate::watch::any_unshown_streamed_hole(addr, addr + 4 * BLOCK));
+        assert!(crate::watch::is_unshown_streamed_hole(b0));
+
+        // Mapping views for `b0..b0 + 4` makes them shown (not a hole).
+        for k in 0..4usize {
+            crate::inplace::title_memory_view(addr + k * BLOCK, BLOCK, sec, (k as u64 + 1) * BLOCK as u64);
+        }
+        assert!(!crate::watch::any_unshown_streamed_hole(addr, addr + 4 * BLOCK));
+        assert!(!crate::watch::is_unshown_streamed_hole(b0));
+
+        // Unmap the first block and mark it soft: still not an unshown hole because it's soft.
+        let _ = crate::inplace::replace_soft_views_batch_with(&[(addr, BLOCK)], &[], false);
+        crate::soft::title_memory_soft_batch(&[], &[addr]);
+        assert!(!crate::watch::any_unshown_streamed_hole(addr, addr + BLOCK));
+
+        // Cleanup soft bit.
+        crate::soft::title_memory_soft_batch(&[addr], &[]);
     }
 }

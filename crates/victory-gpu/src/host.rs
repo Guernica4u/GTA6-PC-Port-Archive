@@ -1002,7 +1002,7 @@ fn sweep() {
         }
         crate::pool::room(memory);
         let over_target = memory.is_some_and(|[budget, used, ..]| used > budget / 100 * target_pct);
-        let over_target_trim = memory.is_some_and(|[budget, used, ..]| used > budget / 100 * (target_pct + 4))
+        let over_target_trim = memory.is_some_and(|[budget, used, ..]| used > budget / 100 * (target_pct + 2))
             || crate::vram::has_wanted();
         if over_target_trim {
             crate::shadow::trim_mapped_card_spare();

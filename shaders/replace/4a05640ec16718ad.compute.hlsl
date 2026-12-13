@@ -525,6 +525,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             float3 c_pos  = asfloat(c_pos_mask.xyz);
             float3 p_diff = pos - c_pos;
 
+            // Wave-uniform bounding-sphere reject for Type 2 tapered capsules BEFORE
+            // loading q_cur or computing quat_to_mat3 / mat3_mul_t (strict superset radius).
+            if (c_type == 2u) {
+                float pad_max = (pad_val > 0.0f) ? pad_val : 0.0f;
+                float r_max   = WaveReadLaneFirst(max(asfloat(c_hdr.x), asfloat(c_hdr.y)) + pad_max + c_margin);
+                if (r_max < 0.0f) {
+                    continue;
+                }
+                float bound_r = WaveReadLaneFirst((r_max + max(asfloat(c_hdr.z), 0.0f)) * 1.01f + 1e-3f);
+                if (WaveActiveAllTrue(!can_test || dot(p_diff, p_diff) >= bound_r * bound_r)) {
+                    continue;
+                }
+            }
+
             uint4  q_cur_u = WaveReadLaneFirst(buf_colliders.Load4(c_off + 32u));
             float4 q_cur   = asfloat(q_cur_u);
             float3 q_r0, q_r1, q_r2;

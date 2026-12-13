@@ -2222,6 +2222,12 @@ pub(crate) fn guard_views_ranges_scoped_inline(ranges: &[(usize, usize)]) -> Pre
     guard_views_ranges_scoped_inner(ranges, false)
 }
 
+/// Variant of [`guard_views_ranges_scoped`] allowing callers to choose whether
+/// the initial soft-table scan fans out onto `victory-wide-*`.
+pub(crate) fn guard_views_ranges_scoped_with(ranges: &[(usize, usize)], parallel: bool) -> PreguardedGuard {
+    guard_views_ranges_scoped_inner(ranges, parallel)
+}
+
 fn guard_views_ranges_scoped_inner(ranges: &[(usize, usize)], parallel: bool) -> PreguardedGuard {
     if !ANY.load(Ordering::Acquire) || ranges.is_empty() || every_time() {
         return PreguardedGuard(None);
@@ -2250,7 +2256,7 @@ fn guard_views_ranges_scoped_inner(ranges: &[(usize, usize)], parallel: bool) ->
     let waiting_all = waiting_ranges(&page_ranges);
     let merged_bytes: Vec<(usize, usize)> = page_ranges.iter().map(|&(a, b)| (a * PAGE, b * PAGE)).collect();
     let (mut done, mut open) = (Vec::new(), Vec::new());
-    for (page, opened, covered) in crate::watch::guard_soft_aliases_ranges_with(&merged_bytes, parallel) {
+    for (page, opened, covered) in crate::watch::guard_soft_aliases_merged_ranges_with(&merged_bytes, parallel) {
         if opened {
             done.push(page / PAGE);
         }

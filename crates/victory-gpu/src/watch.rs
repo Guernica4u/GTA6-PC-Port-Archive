@@ -4281,7 +4281,7 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         && let Some((slot_idx, dir, streak)) = fault_streak_match(block)
     {
         let next_streak = streak.saturating_add(1);
-        let want = (2usize << next_streak.min(4)).min(max_ahead);
+        let want = (1usize << next_streak.min(4)).min(max_ahead);
         if dir > 0 {
             let mut end = block + 1;
             let limit = block.saturating_add(want);
@@ -4332,7 +4332,7 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         && !g.clean.contains(block)
         && crate::inplace::alias_of(block * BLOCK) == crate::inplace::Alias::Alone
     {
-        let span = max_ahead.min(32);
+        let span = max_ahead.min(8);
         let is_orphaned_alone = |b: usize| {
             g.protected.contains(b)
                 && !FAULT_VAD.has(b)
@@ -5257,10 +5257,36 @@ pub(crate) fn any_known_hole(start: usize, end: usize) -> bool {
     light() && start < end && KNOWN_HOLES.any(start / BLOCK, end.div_ceil(BLOCK))
 }
 
-/// Whether any 64 KiB block in byte range `[start, end)` is recorded in `STREAMED`.
+/// Lock-free word-level check of whether any 64 KiB block in `[start, end)` is
+/// streamed, unshown in `inplace`, not soft, and not currently leaving.
 #[inline]
-pub(crate) fn any_streamed(start: usize, end: usize) -> bool {
-    light() && start < end && STREAMED.any(start / BLOCK, end.div_ceil(BLOCK))
+pub(crate) fn any_unshown_streamed_hole(start: usize, end: usize) -> bool {
+    if !light() || start >= end {
+        return false;
+    }
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    let soft_any = crate::soft::any_soft();
+    let leaving_any = crate::soft::leaving_any();
+    for word in first / 64..last.div_ceil(64) {
+        let streamed = STREAMED.word(word) & in_word(word * 64, first, last);
+        if streamed == 0 {
+            continue;
+        }
+        let Some(shown) = crate::inplace::shown_word_lockfree(word) else {
+            return false;
+        };
+        let mut cand = streamed & !shown;
+        if soft_any {
+            cand &= !crate::soft::table_word(word);
+        }
+        if leaving_any {
+            cand &= !crate::soft::leaving_word(word);
+        }
+        if cand != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Lock-free check of whether 64 KiB `block` is a streamed page with no soft
@@ -7812,6 +7838,86 @@ pub(crate) fn guard_soft_aliases_ranges(ranges: &[(usize, usize)]) -> Vec<(usize
     guard_soft_aliases_ranges_with(ranges, true)
 }
 
+#[derive(Default)]
+struct SoftAliasGatherScratch {
+    pages: Vec<(usize, usize, usize)>,
+    others: Vec<usize>,
+    tmp_pages: Vec<(usize, usize, usize)>,
+    tmp_others: Vec<usize>,
+}
+
+impl SoftAliasGatherScratch {
+    fn clear(&mut self) {
+        self.pages.clear();
+        self.others.clear();
+        self.tmp_pages.clear();
+        self.tmp_others.clear();
+        if self.pages.capacity() > 65536 {
+            self.pages.shrink_to(4096);
+        }
+        if self.others.capacity() > 65536 {
+            self.others.shrink_to(4096);
+        }
+        if self.tmp_pages.capacity() > 65536 {
+            self.tmp_pages.shrink_to(4096);
+        }
+        if self.tmp_others.capacity() > 65536 {
+            self.tmp_others.shrink_to(4096);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SoftAliasCollectScratch {
+    newly_covered: Vec<(usize, usize, usize)>,
+    pending_pages: Vec<usize>,
+    keyed: Vec<(usize, usize)>,
+    multi_runs: Vec<(usize, usize)>,
+    single_runs: Vec<(usize, usize)>,
+    ordered_pages: Vec<usize>,
+    runs: Vec<(usize, usize)>,
+    newly_protected: std::collections::HashSet<usize>,
+    chunk_to_protect: Vec<usize>,
+    chunk_opened: Vec<(usize, bool, bool)>,
+    deferred_open: Vec<(usize, bool, bool)>,
+    multi_alias: Vec<usize>,
+}
+
+impl SoftAliasCollectScratch {
+    fn clear(&mut self) {
+        self.newly_covered.clear();
+        self.pending_pages.clear();
+        self.keyed.clear();
+        self.multi_runs.clear();
+        self.single_runs.clear();
+        self.ordered_pages.clear();
+        self.runs.clear();
+        self.newly_protected.clear();
+        self.chunk_to_protect.clear();
+        self.chunk_opened.clear();
+        self.deferred_open.clear();
+        self.multi_alias.clear();
+        if self.newly_covered.capacity() > 65536 {
+            self.newly_covered.shrink_to(4096);
+        }
+        if self.ordered_pages.capacity() > 65536 {
+            self.ordered_pages.shrink_to(4096);
+        }
+        if self.newly_protected.capacity() > 65536 {
+            self.newly_protected.shrink_to(4096);
+        }
+    }
+}
+
+thread_local! {
+    static SOFT_ALIAS_MERGED_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static SOFT_ALIAS_GATHER_SCRATCH: std::cell::RefCell<SoftAliasGatherScratch> =
+        std::cell::RefCell::new(SoftAliasGatherScratch::default());
+    static SOFT_ALIAS_COLLECT_SCRATCH: std::cell::RefCell<SoftAliasCollectScratch> =
+        std::cell::RefCell::new(SoftAliasCollectScratch::default());
+}
+
 /// [`guard_soft_aliases_ranges`] with control over whether the initial
 /// unguarded-page scan fans out onto `victory-wide-*` (`parallel = false` is
 /// used when the worker pool is already running ready refreshes concurrently).
@@ -7828,32 +7934,63 @@ pub(crate) fn guard_soft_aliases_ranges_with(ranges: &[(usize, usize)], parallel
         }
         return all;
     }
-    // Sort and merge overlapping/touching block-aligned ranges so no soft page
-    // is gathered twice.
-    let mut merged: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|&&(s, e)| s < e)
-        .map(|&(s, e)| (s / BLOCK * BLOCK, e.div_ceil(BLOCK) * BLOCK))
-        .collect();
-    if merged.is_empty() {
+    SOFT_ALIAS_MERGED_SCRATCH.with(|cell| {
+        let mut borrowed = cell.try_borrow_mut().ok();
+        let mut fallback = if borrowed.is_none() { Some(Vec::new()) } else { None };
+        let merged = borrowed.as_deref_mut().unwrap_or_else(|| fallback.as_mut().expect("fallback present"));
+        merged.clear();
+        merged.extend(
+            ranges
+                .iter()
+                .filter(|&&(s, e)| s < e)
+                .map(|&(s, e)| (s / BLOCK * BLOCK, e.div_ceil(BLOCK) * BLOCK)),
+        );
+        if merged.is_empty() {
+            return Vec::new();
+        }
+        merged.sort_unstable();
+        let mut w = 0usize;
+        for r in 1..merged.len() {
+            if merged[r].0 <= merged[w].1 {
+                merged[w].1 = merged[w].1.max(merged[r].1);
+            } else {
+                w += 1;
+                merged[w] = merged[r];
+            }
+        }
+        merged.truncate(w + 1);
+        let out = guard_soft_aliases_merged_ranges_with(merged, parallel);
+        merged.clear();
+        if merged.capacity() > 65536 {
+            merged.shrink_to(4096);
+        }
+        out
+    })
+}
+
+/// Variant of [`guard_soft_aliases_ranges_with`] accepting pre-sorted,
+/// non-overlapping block-aligned byte ranges to avoid duplicate sort/merge work.
+pub(crate) fn guard_soft_aliases_merged_ranges_with(
+    merged: &[(usize, usize)],
+    parallel: bool,
+) -> Vec<(usize, bool, bool)> {
+    if !view_guard() || merged.is_empty() {
         return Vec::new();
     }
-    merged.sort_unstable();
-    let mut w = 0usize;
-    for r in 1..merged.len() {
-        if merged[r].0 <= merged[w].1 {
-            merged[w].1 = merged[w].1.max(merged[r].1);
-        } else {
-            w += 1;
-            merged[w] = merged[r];
+    if !soft_guard_quick() {
+        let mut all = Vec::new();
+        for &(start, end) in merged {
+            if start < end {
+                all.extend(guard_soft_aliases_as_before(start, end));
+            }
         }
+        return all;
     }
-    merged.truncate(w + 1);
     if port_guard() && !vp_budget_has_room() {
         install();
         let by_bits = soft_quiet();
         let mut written: Vec<(usize, bool, bool)> = Vec::new();
-        for &(s, e) in &merged {
+        for &(s, e) in merged {
             let (first, last) = (s / BLOCK, e.div_ceil(BLOCK));
             for word in first / 64..last.div_ceil(64) {
                 let table = crate::soft::table_word(word) & in_word(word * 64, first, last);
@@ -7879,112 +8016,126 @@ pub(crate) fn guard_soft_aliases_ranges_with(ranges: &[(usize, usize)], parallel
         return written;
     }
 
-    let mut pages: Vec<(usize, usize, usize)> = Vec::new();
-    let mut others: Vec<usize> = Vec::new();
-    let mut quiet = 0u64;
-    let free = soft_guard_free();
-    if free {
-        use std::sync::atomic::Ordering::SeqCst;
-        for try_free in [true, false] {
-            pages.clear();
-            others.clear();
-            quiet = 0;
-            let mut noted = 0u64;
-            let mut skipped = 0u64;
-            let before = GUARDS_ALONE.load(SeqCst);
-            let run_free = try_free && before.is_multiple_of(2);
-            let total_blocks: usize = merged.iter().map(|&(s, e)| (e - s) / BLOCK).sum();
-            if parallel && (merged.len() >= 16 || total_blocks >= 256) {
-                const SLICE_BYTES: usize = 4 << 20;
-                let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(merged.len());
-                for &(mut s, e) in &merged {
-                    while e - s > SLICE_BYTES {
-                        pieces.push((s, s + SLICE_BYTES));
-                        s += SLICE_BYTES;
-                    }
-                    if s < e {
-                        pieces.push((s, e));
-                    }
-                }
-                let chunks = (crate::shadow::wide_threads_count() + 1).min(pieces.len()).max(1);
-                let pieces_arc = std::sync::Arc::new(pieces);
-                let out: std::sync::Arc<Vec<Mutex<Option<(Vec<(usize, usize, usize)>, Vec<usize>, u64, u64, u64)>>>> =
-                    std::sync::Arc::new((0..chunks).map(|_| Mutex::new(None)).collect());
-                let out_w = out.clone();
-                let chunk_len = pieces_arc.len().div_ceil(chunks);
-                crate::shadow::wide_each(chunks, move |c| {
-                    let lo = c * chunk_len;
-                    let hi = (lo + chunk_len).min(pieces_arc.len());
-                    if lo >= hi {
-                        return;
-                    }
-                    let (mut lp, mut lo_vec) = (Vec::new(), Vec::new());
-                    let (mut lq, mut ln, mut ls) = (0u64, 0u64, 0u64);
-                    for &(start, end) in &pieces_arc[lo..hi] {
-                        let (q, n, s) = table_pages_unguarded_in(start, end, run_free, &mut lp, &mut lo_vec);
-                        lq += q;
-                        ln += n;
-                        ls += s;
-                    }
-                    *out_w[c].lock().unwrap_or_else(|e| e.into_inner()) = Some((lp, lo_vec, lq, ln, ls));
-                });
-                for slot in out.iter() {
-                    if let Some((lp, lo_vec, lq, ln, ls)) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        quiet += lq;
-                        noted += ln;
-                        skipped += ls;
-                        if !lp.is_empty() {
-                            let base = others.len();
-                            others.extend_from_slice(&lo_vec);
-                            pages.extend(lp.into_iter().map(|(page, first, count)| (page, base + first, count)));
+    SOFT_ALIAS_GATHER_SCRATCH.with(|cell| {
+        let mut borrowed = cell.try_borrow_mut().ok();
+        let mut fallback = if borrowed.is_none() {
+            Some(SoftAliasGatherScratch::default())
+        } else {
+            None
+        };
+        let gather = borrowed.as_deref_mut().unwrap_or_else(|| fallback.as_mut().expect("fallback present"));
+        gather.clear();
+        let mut quiet = 0u64;
+        let free = soft_guard_free();
+        if free {
+            use std::sync::atomic::Ordering::SeqCst;
+            for try_free in [true, false] {
+                gather.pages.clear();
+                gather.others.clear();
+                quiet = 0;
+                let mut noted = 0u64;
+                let mut skipped = 0u64;
+                let before = GUARDS_ALONE.load(SeqCst);
+                let run_free = try_free && before.is_multiple_of(2);
+                let total_blocks: usize = merged.iter().map(|&(s, e)| (e - s) / BLOCK).sum();
+                if parallel && (merged.len() >= 16 || total_blocks >= 256) {
+                    const SLICE_BYTES: usize = 4 << 20;
+                    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(merged.len());
+                    for &(mut s, e) in merged {
+                        while e - s > SLICE_BYTES {
+                            pieces.push((s, s + SLICE_BYTES));
+                            s += SLICE_BYTES;
+                        }
+                        if s < e {
+                            pieces.push((s, e));
                         }
                     }
+                    let chunks = (crate::shadow::wide_threads_count() + 1).min(pieces.len()).max(1);
+                    let pieces_arc = std::sync::Arc::new(pieces);
+                    let out: std::sync::Arc<Vec<Mutex<Option<(Vec<(usize, usize, usize)>, Vec<usize>, u64, u64, u64)>>>> =
+                        std::sync::Arc::new((0..chunks).map(|_| Mutex::new(None)).collect());
+                    let out_w = out.clone();
+                    let chunk_len = pieces_arc.len().div_ceil(chunks);
+                    crate::shadow::wide_each(chunks, move |c| {
+                        let lo = c * chunk_len;
+                        let hi = (lo + chunk_len).min(pieces_arc.len());
+                        if lo >= hi {
+                            return;
+                        }
+                        let (mut lp, mut lo_vec) = (Vec::new(), Vec::new());
+                        let (mut lq, mut ln, mut ls) = (0u64, 0u64, 0u64);
+                        for &(start, end) in &pieces_arc[lo..hi] {
+                            let (q, n, s) = table_pages_unguarded_in(start, end, run_free, &mut lp, &mut lo_vec);
+                            lq += q;
+                            ln += n;
+                            ls += s;
+                        }
+                        *out_w[c].lock().unwrap_or_else(|e| e.into_inner()) = Some((lp, lo_vec, lq, ln, ls));
+                    });
+                    for slot in out.iter() {
+                        if let Some((lp, lo_vec, lq, ln, ls)) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            quiet += lq;
+                            noted += ln;
+                            skipped += ls;
+                            if !lp.is_empty() {
+                                let base = gather.others.len();
+                                gather.others.extend_from_slice(&lo_vec);
+                                gather
+                                    .pages
+                                    .extend(lp.into_iter().map(|(page, first, count)| (page, base + first, count)));
+                            }
+                        }
+                    }
+                } else {
+                    for &(start, end) in merged {
+                        let (q, n, s) =
+                            table_pages_unguarded_in(start, end, run_free, &mut gather.pages, &mut gather.others);
+                        quiet += q;
+                        noted += n;
+                        skipped += s;
+                    }
                 }
-            } else {
-                for &(start, end) in &merged {
-                    let (q, n, s) = table_pages_unguarded_in(start, end, run_free, &mut pages, &mut others);
-                    quiet += q;
-                    noted += n;
-                    skipped += s;
+                std::sync::atomic::fence(SeqCst);
+                if !run_free || GUARDS_ALONE.load(SeqCst) == before {
+                    if noted != 0 {
+                        SOFT_QUIET_COUNTS.add(1, noted);
+                    }
+                    if skipped != 0 {
+                        SOFT_QUIET_COUNTS.add(0, skipped);
+                    }
+                    break;
                 }
             }
-            std::sync::atomic::fence(SeqCst);
-            if !run_free || GUARDS_ALONE.load(SeqCst) == before {
-                if noted != 0 {
-                    SOFT_QUIET_COUNTS.add(1, noted);
+        } else {
+            for &(start, end) in merged {
+                crate::inplace::shown_elsewhere_into(
+                    start,
+                    end,
+                    |page| crate::soft::any(page, page + BLOCK),
+                    &mut gather.tmp_pages,
+                    &mut gather.tmp_others,
+                );
+                if !gather.tmp_pages.is_empty() {
+                    let base = gather.others.len();
+                    gather.others.extend_from_slice(&gather.tmp_others);
+                    gather
+                        .pages
+                        .extend(gather.tmp_pages.iter().map(|&(page, first, count)| (page, base + first, count)));
                 }
-                if skipped != 0 {
-                    SOFT_QUIET_COUNTS.add(0, skipped);
-                }
-                break;
             }
         }
-    } else {
-        let mut tmp_pages: Vec<(usize, usize, usize)> = Vec::new();
-        let mut tmp_others: Vec<usize> = Vec::new();
-        for &(start, end) in &merged {
-            crate::inplace::shown_elsewhere_into(
-                start,
-                end,
-                |page| crate::soft::any(page, page + BLOCK),
-                &mut tmp_pages,
-                &mut tmp_others,
-            );
-            if !tmp_pages.is_empty() {
-                let base = others.len();
-                others.extend_from_slice(&tmp_others);
-                pages.extend(tmp_pages.iter().map(|&(page, first, count)| (page, base + first, count)));
-            }
-        }
-    }
-    SOFT_ALIAS_LOOKS.add(0, 1);
-    SOFT_ALIAS_LOOKS.add(1, pages.len() as u64 + quiet);
-    SOFT_ALIAS_LOOKS.add(3, quiet);
-    if pages.is_empty() {
-        SOFT_ALIAS_LOOKS.add(2, quiet);
-        return Vec::new();
-    }
-    guard_soft_aliases_collected(&pages, &others, quiet)
+        SOFT_ALIAS_LOOKS.add(0, 1);
+        SOFT_ALIAS_LOOKS.add(1, gather.pages.len() as u64 + quiet);
+        SOFT_ALIAS_LOOKS.add(3, quiet);
+        let result = if gather.pages.is_empty() {
+            SOFT_ALIAS_LOOKS.add(2, quiet);
+            Vec::new()
+        } else {
+            guard_soft_aliases_collected(&gather.pages, &gather.others, quiet)
+        };
+        gather.clear();
+        result
+    })
 }
 
 fn guard_soft_aliases_collected(
@@ -7993,322 +8144,339 @@ fn guard_soft_aliases_collected(
     mut quiet: u64,
 ) -> Vec<(usize, bool, bool)> {
     install();
-    let mut written = Vec::new();
-    let by_bits = soft_quiet();
-    let mut newly_covered: Vec<(usize, usize, usize)> = Vec::new();
-    let collect_pending = |g: &Guards, newly_covered: &mut Vec<(usize, usize, usize)>, quiet: &mut u64| {
-        let mut pending_pages: Vec<usize> = Vec::new();
-        for (idx, &(page, first, count)) in pages.iter().enumerate() {
-            let page_others = &others[first..first + count];
-            // Every other view guarded for the table's pages already: nothing
-            // to change, nothing to tell (see [`soft_guard_quick`]).
-            let guarded_already = |other: usize| {
-                let block = other / BLOCK;
-                (g.protected.contains(block) && g.aliased.contains(block) && !BUSY.any(block, block + 1))
-                    || crate::soft::any(block * BLOCK, (block + 1) * BLOCK)
+    SOFT_ALIAS_COLLECT_SCRATCH.with(|cell| {
+        let mut borrowed = cell.try_borrow_mut().ok();
+        let mut fallback = if borrowed.is_none() {
+            Some(SoftAliasCollectScratch::default())
+        } else {
+            None
+        };
+        let sc = borrowed.as_deref_mut().unwrap_or_else(|| fallback.as_mut().expect("fallback present"));
+        sc.clear();
+        let mut written = Vec::new();
+        let by_bits = soft_quiet();
+        let collect_pending =
+            |g: &Guards,
+             newly_covered: &mut Vec<(usize, usize, usize)>,
+             pending_pages: &mut Vec<usize>,
+             quiet: &mut u64| {
+                pending_pages.clear();
+                for (idx, &(page, first, count)) in pages.iter().enumerate() {
+                    let page_others = &others[first..first + count];
+                    // Every other view guarded for the table's pages already: nothing
+                    // to change, nothing to tell (see [`soft_guard_quick`]).
+                    let guarded_already = |other: usize| {
+                        let block = other / BLOCK;
+                        (g.protected.contains(block) && g.aliased.contains(block) && !BUSY.any(block, block + 1))
+                            || crate::soft::any(block * BLOCK, (block + 1) * BLOCK)
+                    };
+                    if page_others.iter().all(|&other| guarded_already(other)) {
+                        *quiet += 1;
+                        if by_bits {
+                            newly_covered.push((page, first, count));
+                        }
+                        continue;
+                    }
+                    pending_pages.push(idx);
+                }
             };
-            if page_others.iter().all(|&other| guarded_already(other)) {
-                *quiet += 1;
-                if by_bits {
-                    newly_covered.push((page, first, count));
+        if port_guard() {
+            let g = guards_timed_shared();
+            collect_pending(&g, &mut sc.newly_covered, &mut sc.pending_pages, &mut quiet);
+            if !sc.pending_pages.is_empty() && !vp_budget_has_room() {
+                sc.deferred_open.clear();
+                sc.deferred_open.reserve(sc.pending_pages.len());
+                for &idx in &sc.pending_pages {
+                    let (page, _, _) = pages[idx];
+                    sc.deferred_open.push((page, false, false));
                 }
-                continue;
-            }
-            pending_pages.push(idx);
-        }
-        pending_pages
-    };
-    if port_guard() {
-        let g = guards_timed_shared();
-        let mut pending_pages = collect_pending(&g, &mut newly_covered, &mut quiet);
-        if !pending_pages.is_empty() && !vp_budget_has_room() {
-            let mut deferred_open: Vec<(usize, bool, bool)> = Vec::with_capacity(pending_pages.len());
-            for &idx in &pending_pages {
-                let (page, _, _) = pages[idx];
-                deferred_open.push((page, false, false));
-            }
-            stamp_soft_written(&deferred_open);
-            written.extend(deferred_open);
-        } else if !pending_pages.is_empty() {
-            let primary_block = |idx: usize| -> usize {
-                let (_, first, count) = pages[idx];
-                let slice = &others[first..first + count];
-                slice
-                    .iter()
-                    .copied()
-                    .find(|&other| !FAULT_VAD.has(other / BLOCK))
-                    .or_else(|| slice.first().copied())
-                    .map_or(0, |other| other / BLOCK)
-            };
-            pending_pages.sort_unstable_by_key(|&idx| primary_block(idx));
-            let mut multi_runs: Vec<(usize, usize)> = Vec::new();
-            let mut single_runs: Vec<(usize, usize)> = Vec::new();
-            let mut run_i = 0usize;
-            while run_i < pending_pages.len() {
-                let mut run_j = run_i + 1;
-                while run_j < pending_pages.len()
-                    && primary_block(pending_pages[run_j]) <= primary_block(pending_pages[run_j - 1]) + 1
-                {
-                    run_j += 1;
+                stamp_soft_written(&sc.deferred_open);
+                written.extend_from_slice(&sc.deferred_open);
+            } else if !sc.pending_pages.is_empty() {
+                let primary_block = |idx: usize| -> usize {
+                    let (_, first, count) = pages[idx];
+                    let slice = &others[first..first + count];
+                    slice
+                        .iter()
+                        .copied()
+                        .find(|&other| !FAULT_VAD.has(other / BLOCK))
+                        .or_else(|| slice.first().copied())
+                        .map_or(0, |other| other / BLOCK)
+                };
+                sc.keyed.clear();
+                sc.keyed.extend(sc.pending_pages.iter().map(|&idx| (primary_block(idx), idx)));
+                sc.keyed.sort_unstable_by_key(|&(b, _)| b);
+                sc.multi_runs.clear();
+                sc.single_runs.clear();
+                let mut run_i = 0usize;
+                while run_i < sc.keyed.len() {
+                    let mut run_j = run_i + 1;
+                    while run_j < sc.keyed.len() && sc.keyed[run_j].0 <= sc.keyed[run_j - 1].0 + 1 {
+                        run_j += 1;
+                    }
+                    if run_j - run_i >= 2 && sc.keyed[run_j - 1].0 > sc.keyed[run_i].0 {
+                        sc.multi_runs.push((run_i, run_j));
+                    } else {
+                        sc.single_runs.push((run_i, run_j));
+                    }
+                    run_i = run_j;
                 }
-                if run_j - run_i >= 2 && primary_block(pending_pages[run_j - 1]) > primary_block(pending_pages[run_i]) {
-                    multi_runs.push((run_i, run_j));
-                } else {
-                    single_runs.push((run_i, run_j));
+                sc.multi_runs.sort_unstable_by_key(|&(a, b)| std::cmp::Reverse(b - a));
+                sc.ordered_pages.clear();
+                sc.ordered_pages.reserve(sc.keyed.len());
+                sc.runs.clear();
+                sc.runs.reserve(sc.multi_runs.len() + sc.single_runs.len());
+                for &(a, b) in sc.multi_runs.iter().chain(sc.single_runs.iter()) {
+                    let mut s = a;
+                    while s < b {
+                        let e = (s + 1024).min(b);
+                        let start = sc.ordered_pages.len();
+                        sc.ordered_pages.extend(sc.keyed[s..e].iter().map(|&(_, idx)| idx));
+                        sc.runs.push((start, sc.ordered_pages.len()));
+                        s = e;
+                    }
                 }
-                run_i = run_j;
-            }
-            multi_runs.sort_unstable_by_key(|&(a, b)| std::cmp::Reverse(b - a));
-            let mut ordered_pages: Vec<usize> = Vec::with_capacity(pending_pages.len());
-            let mut runs: Vec<(usize, usize)> = Vec::with_capacity(multi_runs.len() + single_runs.len());
-            for (a, b) in multi_runs.into_iter().chain(single_runs) {
-                let mut s = a;
-                while s < b {
-                    let e = (s + 1024).min(b);
-                    let start = ordered_pages.len();
-                    ordered_pages.extend_from_slice(&pending_pages[s..e]);
-                    runs.push((start, ordered_pages.len()));
-                    s = e;
-                }
-            }
-            // Keep track of blocks newly transitioned RW -> RO earlier in this
-            // call so subsequent chunks sharing the same physical alias block
-            // still record `opened = true` and stamp their own soft pages.
-            let mut newly_protected = std::collections::HashSet::new();
-            let mut chunk_to_protect: Vec<usize> = Vec::new();
-            let mut chunk_opened: Vec<(usize, bool, bool)> = Vec::new();
-            let mut deferred_open: Vec<(usize, bool, bool)> = Vec::new();
-            let mut uncommitted: (usize, usize, bool) = (0, 0, false);
-            let mut run_pos = 0usize;
-            while run_pos < runs.len() {
-                let pos = runs[run_pos].0;
-                if !vp_budget_has_room() {
-                    chunk_opened.clear();
-                    for &idx in &ordered_pages[pos..] {
+                // Keep track of blocks newly transitioned RW -> RO earlier in this
+                // call so subsequent chunks sharing the same physical alias block
+                // still record `opened = true` and stamp their own soft pages.
+                sc.newly_protected.clear();
+                sc.deferred_open.clear();
+                let mut uncommitted: (usize, usize, bool) = (0, 0, false);
+                let mut run_pos = 0usize;
+                while run_pos < sc.runs.len() {
+                    let pos = sc.runs[run_pos].0;
+                    if !vp_budget_has_room() {
+                        sc.chunk_opened.clear();
+                        for &idx in &sc.ordered_pages[pos..] {
+                            let (page, first, count) = pages[idx];
+                            let page_others = &others[first..first + count];
+                            let (mut covered, mut opened) = (true, false);
+                            for &other in page_others {
+                                let block = other / BLOCK;
+                                let is_guarded = (g.protected.contains(block)
+                                    && g.aliased.contains(block)
+                                    && !BUSY.any(block, block + 1))
+                                    || crate::soft::any(block * BLOCK, (block + 1) * BLOCK);
+                                let newly = !sc.newly_protected.is_empty() && sc.newly_protected.contains(&block);
+                                covered &= is_guarded;
+                                opened |= is_guarded && newly;
+                            }
+                            if covered && by_bits {
+                                sc.newly_covered.push((page, first, count));
+                            }
+                            if opened {
+                                sc.chunk_opened.push((page, true, covered));
+                            } else if !covered {
+                                sc.deferred_open.push((page, false, false));
+                            }
+                        }
+                        if !sc.chunk_opened.is_empty() {
+                            stamp_soft_written(&sc.chunk_opened);
+                            written.extend_from_slice(&sc.chunk_opened);
+                        }
+                        break;
+                    }
+                    let mut pages_in_chunk = sc.runs[run_pos].1 - sc.runs[run_pos].0;
+                    let mut end_run = run_pos + 1;
+                    while end_run < sc.runs.len() && end_run - run_pos < 128 {
+                        let next_len = sc.runs[end_run].1 - sc.runs[end_run].0;
+                        if pages_in_chunk + next_len > 1024 {
+                            break;
+                        }
+                        pages_in_chunk += next_len;
+                        end_run += 1;
+                    }
+                    let chunk = &sc.ordered_pages[pos..sc.runs[end_run - 1].1];
+                    run_pos = end_run;
+                    sc.chunk_to_protect.clear();
+                    for &idx in chunk {
+                        let (_, first, count) = pages[idx];
+                        for &other in &others[first..first + count] {
+                            sc.chunk_to_protect.push(other / BLOCK);
+                        }
+                    }
+                    sc.chunk_to_protect.sort_unstable();
+                    sc.chunk_to_protect.dedup();
+                    let mut claims = Claims::none();
+                    let results =
+                        protect_aliases_batch_with_hint(&g, &sc.chunk_to_protect, Some(&mut claims), &mut uncommitted);
+                    for (r_idx, &(now, guarded)) in results.iter().enumerate() {
+                        if now && !guarded {
+                            sc.newly_protected.insert(sc.chunk_to_protect[r_idx]);
+                        }
+                    }
+                    sc.chunk_opened.clear();
+                    for &idx in chunk {
                         let (page, first, count) = pages[idx];
                         let page_others = &others[first..first + count];
                         let (mut covered, mut opened) = (true, false);
                         for &other in page_others {
                             let block = other / BLOCK;
-                            let is_guarded = (g.protected.contains(block)
-                                && g.aliased.contains(block)
-                                && !BUSY.any(block, block + 1))
-                                || crate::soft::any(block * BLOCK, (block + 1) * BLOCK);
-                            let newly = !newly_protected.is_empty() && newly_protected.contains(&block);
-                            covered &= is_guarded;
-                            opened |= is_guarded && newly;
+                            let (now, guarded) = sc
+                                .chunk_to_protect
+                                .binary_search(&block)
+                                .map_or((false, false), |p| results[p]);
+                            let newly = !sc.newly_protected.is_empty() && sc.newly_protected.contains(&block);
+                            covered &= now;
+                            opened |= now && (!guarded || newly);
                         }
                         if covered && by_bits {
-                            newly_covered.push((page, first, count));
+                            sc.newly_covered.push((page, first, count));
                         }
                         if opened {
-                            chunk_opened.push((page, true, covered));
+                            sc.chunk_opened.push((page, true, covered));
                         } else if !covered {
-                            deferred_open.push((page, false, false));
+                            sc.deferred_open.push((page, false, false));
                         }
                     }
-                    if !chunk_opened.is_empty() {
-                        stamp_soft_written(&chunk_opened);
-                        written.extend_from_slice(&chunk_opened);
+                    if !sc.chunk_opened.is_empty() {
+                        stamp_soft_written(&sc.chunk_opened);
+                        written.extend_from_slice(&sc.chunk_opened);
                     }
-                    break;
                 }
-                let mut pages_in_chunk = runs[run_pos].1 - runs[run_pos].0;
-                let mut end_run = run_pos + 1;
-                while end_run < runs.len() && end_run - run_pos < 128 {
-                    let next_len = runs[end_run].1 - runs[end_run].0;
-                    if pages_in_chunk + next_len > 1024 {
-                        break;
-                    }
-                    pages_in_chunk += next_len;
-                    end_run += 1;
+                if !sc.deferred_open.is_empty() {
+                    stamp_soft_written(&sc.deferred_open);
+                    written.extend_from_slice(&sc.deferred_open);
                 }
-                let chunk = &ordered_pages[pos..runs[end_run - 1].1];
-                run_pos = end_run;
-                chunk_to_protect.clear();
-                for &idx in chunk {
+            }
+        } else {
+            let g = guards_timed();
+            collect_pending(&g, &mut sc.newly_covered, &mut sc.pending_pages, &mut quiet);
+            if !sc.pending_pages.is_empty() {
+                sc.chunk_to_protect.clear();
+                for &idx in &sc.pending_pages {
                     let (_, first, count) = pages[idx];
                     for &other in &others[first..first + count] {
-                        chunk_to_protect.push(other / BLOCK);
+                        sc.chunk_to_protect.push(other / BLOCK);
                     }
                 }
-                chunk_to_protect.sort_unstable();
-                chunk_to_protect.dedup();
-                let mut claims = Claims::none();
-                let results = protect_aliases_batch_with_hint(&g, &chunk_to_protect, Some(&mut claims), &mut uncommitted);
-                for (r_idx, &(now, guarded)) in results.iter().enumerate() {
-                    if now && !guarded {
-                        newly_protected.insert(chunk_to_protect[r_idx]);
-                    }
-                }
-                chunk_opened.clear();
-                for &idx in chunk {
+                sc.chunk_to_protect.sort_unstable();
+                sc.chunk_to_protect.dedup();
+                let results = protect_aliases_batch(&g, &sc.chunk_to_protect, None);
+                for &idx in &sc.pending_pages {
                     let (page, first, count) = pages[idx];
                     let page_others = &others[first..first + count];
                     let (mut covered, mut opened) = (true, false);
                     for &other in page_others {
                         let block = other / BLOCK;
-                        let (now, guarded) = chunk_to_protect
+                        let (now, guarded) = sc
+                            .chunk_to_protect
                             .binary_search(&block)
-                            .map_or((false, false), |p| results[p]);
-                        let newly = !newly_protected.is_empty() && newly_protected.contains(&block);
+                            .map_or((false, false), |pos| results[pos]);
                         covered &= now;
-                        opened |= now && (!guarded || newly);
+                        opened |= now && !guarded;
                     }
                     if covered && by_bits {
-                        newly_covered.push((page, first, count));
+                        sc.newly_covered.push((page, first, count));
                     }
-                    if opened {
-                        chunk_opened.push((page, true, covered));
-                    } else if !covered {
-                        deferred_open.push((page, false, false));
+                    if !covered || opened {
+                        written.push((page, opened, covered));
                     }
                 }
-                if !chunk_opened.is_empty() {
-                    stamp_soft_written(&chunk_opened);
-                    written.extend_from_slice(&chunk_opened);
-                }
-            }
-            if !deferred_open.is_empty() {
-                stamp_soft_written(&deferred_open);
-                written.extend(deferred_open);
+                stamp_soft_written(&written);
             }
         }
-    } else {
-        let g = guards_timed();
-        let pending_pages = collect_pending(&g, &mut newly_covered, &mut quiet);
-        if !pending_pages.is_empty() {
-            let mut to_protect: Vec<usize> = Vec::new();
-            for &idx in &pending_pages {
-                let (_, first, count) = pages[idx];
-                for &other in &others[first..first + count] {
-                    to_protect.push(other / BLOCK);
+        if by_bits && !sc.newly_covered.is_empty() {
+            enum CoveredFast {
+                One(usize, usize),
+                Two(usize, usize, usize),
+            }
+            let mut noted = 0u64;
+            let mut quiet_covered: Vec<(usize, CoveredFast)> = Vec::new();
+            sc.multi_alias.clear();
+            for &(page, first, count) in &sc.newly_covered {
+                let slice = &others[first..first + count];
+                if count == 1
+                    && crate::inplace::alias_known(page) == Some(crate::inplace::Alias::One(slice[0]))
+                {
+                    quiet_covered.push((page / BLOCK, CoveredFast::One(page, slice[0])));
+                    noted += 1;
+                } else if count == 2
+                    && let Some(crate::inplace::Alias::Two(a, b)) = crate::inplace::alias_known(page)
+                    && ((a == slice[0] && b == slice[1]) || (a == slice[1] && b == slice[0]))
+                {
+                    quiet_covered.push((page / BLOCK, CoveredFast::Two(page, a, b)));
+                    noted += 1;
+                } else {
+                    sc.multi_alias.push(page);
                 }
             }
-            to_protect.sort_unstable();
-            to_protect.dedup();
-            let results = protect_aliases_batch(&g, &to_protect, None);
-            for idx in pending_pages {
-                let (page, first, count) = pages[idx];
-                let page_others = &others[first..first + count];
-                let (mut covered, mut opened) = (true, false);
-                for &other in page_others {
-                    let block = other / BLOCK;
-                    let (now, guarded) = to_protect
-                        .binary_search(&block)
-                        .map_or((false, false), |pos| results[pos]);
-                    covered &= now;
-                    opened |= now && !guarded;
-                }
-                if covered && by_bits {
-                    newly_covered.push((page, first, count));
-                }
-                if !covered || opened {
-                    written.push((page, opened, covered));
-                }
+            if !quiet_covered.is_empty() {
+                crate::soft::note_quiet_batch(&quiet_covered, |check| match *check {
+                    CoveredFast::One(page, other) => {
+                        crate::inplace::alias_known(page) == Some(crate::inplace::Alias::One(other))
+                            && guarded_for_table(other)
+                    }
+                    CoveredFast::Two(page, a, b) => {
+                        crate::inplace::alias_known(page) == Some(crate::inplace::Alias::Two(a, b))
+                            && guarded_for_table(a)
+                            && guarded_for_table(b)
+                    }
+                });
             }
-            stamp_soft_written(&written);
-        }
-    }
-    if by_bits && !newly_covered.is_empty() {
-        enum CoveredFast {
-            One(usize, usize),
-            Two(usize, usize, usize),
-        }
-        let mut noted = 0u64;
-        let mut quiet_covered: Vec<(usize, CoveredFast)> = Vec::new();
-        let mut multi_alias: Vec<usize> = Vec::new();
-        for (page, first, count) in newly_covered {
-            let slice = &others[first..first + count];
-            if count == 1
-                && crate::inplace::alias_known(page) == Some(crate::inplace::Alias::One(slice[0]))
-            {
-                quiet_covered.push((page / BLOCK, CoveredFast::One(page, slice[0])));
-                noted += 1;
-            } else if count == 2
-                && let Some(crate::inplace::Alias::Two(a, b)) = crate::inplace::alias_known(page)
-                && ((a == slice[0] && b == slice[1]) || (a == slice[1] && b == slice[0]))
-            {
-                quiet_covered.push((page / BLOCK, CoveredFast::Two(page, a, b)));
-                noted += 1;
-            } else {
-                multi_alias.push(page);
-            }
-        }
-        if !quiet_covered.is_empty() {
-            crate::soft::note_quiet_batch(&quiet_covered, |check| match *check {
-                CoveredFast::One(page, other) => {
-                    crate::inplace::alias_known(page) == Some(crate::inplace::Alias::One(other))
-                        && guarded_for_table(other)
-                }
-                CoveredFast::Two(page, a, b) => {
-                    crate::inplace::alias_known(page) == Some(crate::inplace::Alias::Two(a, b))
-                        && guarded_for_table(a)
-                        && guarded_for_table(b)
-                }
-            });
-        }
-        if !multi_alias.is_empty() {
-            // Keep lock order identical to `table_pages_unguarded`: open `ViewsCursor` (census read)
-            // before `note_quiet` (quiet page lock), only when `> 2` aliases require census lookup,
-            // and process in 8-page chunks with a fixed direct-mapped `VIEWS_GEN`-validated key cache.
-            let mut seen: [Option<((usize, u64), crate::inplace::KeyPeerScan, u64)>; 16] = [None; 16];
-            let mut cached_gen = u64::MAX;
-            for chunk in multi_alias.chunks(8) {
-                let mut cursor = crate::inplace::ViewsCursor::open();
-                let cur_gen = cursor.views_gen();
-                if cur_gen != cached_gen {
-                    seen.fill(None);
-                    cached_gen = cur_gen;
-                }
-                for &page in chunk {
-                    let Some(key) = cursor.phys_key(page) else {
-                        continue;
-                    };
-                    let slot_idx = ((key.0 >> 6).wrapping_mul(0x9e37_79b9)
-                        ^ ((key.1 as usize) >> 16).wrapping_mul(0x517c_c1b7))
-                        & 15;
-                    let (scan, soft_epoch) =
-                        if let Some((k, s, ep)) = seen[slot_idx]
-                            && k == key
-                        {
-                            (s, ep)
-                        } else {
-                            let soft_epoch = crate::soft::soft_clear_epoch();
-                            let scan = cursor.scan_key_peers_detailed(key, guarded_for_table);
-                            seen[slot_idx] = Some((key, scan, soft_epoch));
-                            (scan, soft_epoch)
+            if !sc.multi_alias.is_empty() {
+                // Keep lock order identical to `table_pages_unguarded`: open `ViewsCursor` (census read)
+                // before `note_quiet` (quiet page lock), only when `> 2` aliases require census lookup,
+                // and process in 8-page chunks with a fixed direct-mapped `VIEWS_GEN`-validated key cache.
+                let mut seen: [Option<((usize, u64), crate::inplace::KeyPeerScan, u64)>; 16] = [None; 16];
+                let mut cached_gen = u64::MAX;
+                for chunk in sc.multi_alias.chunks(8) {
+                    let mut cursor = crate::inplace::ViewsCursor::open();
+                    let cur_gen = cursor.views_gen();
+                    if cur_gen != cached_gen {
+                        seen.fill(None);
+                        cached_gen = cur_gen;
+                    }
+                    for &page in chunk {
+                        let Some(key) = cursor.phys_key(page) else {
+                            continue;
                         };
-                    if scan.peer_count == 0 || (scan.peer_count == 1 && scan.first_addr == page) {
-                        continue;
-                    }
-                    if (scan.all_guarded || scan.only_unguarded == Some(page))
-                        && (!scan.non_soft_overflow || scan.peer_count <= QUIET_OVERFLOW_FALLBACK_MAX)
-                    {
-                        crate::soft::note_quiet(page / BLOCK, || {
-                            if !scan.non_soft_overflow {
-                                crate::soft::soft_clear_unchanged(soft_epoch)
-                                    && scan.non_soft[..usize::from(scan.non_soft_len)]
-                                        .iter()
-                                        .copied()
-                                        .filter(|&p| p != page)
-                                        .all(guarded_for_table)
+                        let slot_idx = ((key.0 >> 6).wrapping_mul(0x9e37_79b9)
+                            ^ ((key.1 as usize) >> 16).wrapping_mul(0x517c_c1b7))
+                            & 15;
+                        let (scan, soft_epoch) =
+                            if let Some((k, s, ep)) = seen[slot_idx]
+                                && k == key
+                            {
+                                (s, ep)
                             } else {
-                                cursor.all_other_peers_match(key, page, guarded_for_table)
-                            }
-                        });
-                        noted += 1;
+                                let soft_epoch = crate::soft::soft_clear_epoch();
+                                let scan = cursor.scan_key_peers_detailed(key, guarded_for_table);
+                                seen[slot_idx] = Some((key, scan, soft_epoch));
+                                (scan, soft_epoch)
+                            };
+                        if scan.peer_count == 0 || (scan.peer_count == 1 && scan.first_addr == page) {
+                            continue;
+                        }
+                        if (scan.all_guarded || scan.only_unguarded == Some(page))
+                            && (!scan.non_soft_overflow || scan.peer_count <= QUIET_OVERFLOW_FALLBACK_MAX)
+                        {
+                            crate::soft::note_quiet(page / BLOCK, || {
+                                if !scan.non_soft_overflow {
+                                    crate::soft::soft_clear_unchanged(soft_epoch)
+                                        && scan.non_soft[..usize::from(scan.non_soft_len)]
+                                            .iter()
+                                            .copied()
+                                            .filter(|&p| p != page)
+                                            .all(guarded_for_table)
+                                } else {
+                                    cursor.all_other_peers_match(key, page, guarded_for_table)
+                                }
+                            });
+                            noted += 1;
+                        }
                     }
                 }
             }
+            if noted != 0 {
+                SOFT_QUIET_COUNTS.add(1, noted);
+            }
         }
-        if noted != 0 {
-            SOFT_QUIET_COUNTS.add(1, noted);
-        }
-    }
-    SOFT_ALIAS_LOOKS.add(2, quiet);
-    written.sort_unstable_by_key(|w| w.0);
-    written
+        SOFT_ALIAS_LOOKS.add(2, quiet);
+        written.sort_unstable_by_key(|w| w.0);
+        sc.clear();
+        written
+    })
 }
 
 /// The table's pages [`guard_soft_aliases`] answers (a view of theirs

@@ -2097,6 +2097,20 @@ pub(crate) fn is_block_unshown_lockfree(block: usize) -> Option<bool> {
     }
 }
 
+/// Lock-free 64-block word lookup over `SHOWN_BITS` (`None` when subpage views
+/// exist, no views are registered, or `word_idx` exceeds `SHOWN_MAX_PAGES / 64`).
+#[inline]
+pub(crate) fn shown_word_lockfree(word_idx: usize) -> Option<u64> {
+    if SHOWN_SUBPAGE_VIEWS.load(Ordering::Acquire) == 0
+        && SHOWN_VIEW_COUNT.load(Ordering::Acquire) > 0
+        && word_idx < SHOWN_MAX_PAGES / 64
+    {
+        Some(SHOWN_BITS.word(word_idx, false).map_or(0, |w| w.load(Ordering::Acquire)))
+    } else {
+        None
+    }
+}
+
 /// Lock-free check of whether 64 KiB `block` falls in any registered view
 /// (returns `true` when no views are registered at all, matching
 /// [`split_block_runs_by_views_annotated`]).

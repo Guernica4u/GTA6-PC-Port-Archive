@@ -920,7 +920,7 @@ pub(crate) fn sync_heaps() {
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         };
-        if found.len() <= 1 || parts.len() < 64 {
+        if found.len() <= 1 || parts.len() < 128 {
             for n in 0..found.len() {
                 run_sync_job(n);
             }
@@ -957,7 +957,7 @@ pub(crate) fn sync_heaps() {
                 host.mirror(index, start + u64::from(index) * step, false);
             }
         };
-        if make.len() < 64 {
+        if make.len() < 128 {
             run_make(&make);
         } else {
             let jobs = make.len().div_ceil(records_a_job);
@@ -2182,8 +2182,16 @@ fn maybe_sweep_idle_views() {
     if !has_candidate {
         return;
     }
-    let _prio = crate::inplace::HighPriorityGuard::enter();
-    let mut views = views_write();
+    let _prio;
+    let mut views = match VIEWS.try_write() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            LAST_SWEEP_FRAME.store(prev, Relaxed);
+            return;
+        }
+    };
+    _prio = crate::inplace::HighPriorityGuard::enter();
     if views.last_sweep_frame != now {
         views.last_sweep_frame = now;
         if !views.list.is_empty() {
@@ -2245,17 +2253,6 @@ fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
         Err(std::sync::TryLockError::WouldBlock) => {
             let _wait = crate::list::thin::timed(crate::list::thin::Cost::Views);
             VIEWS.read().unwrap_or_else(|e| e.into_inner())
-        }
-    }
-}
-
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    match VIEWS.try_write() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let _wait = crate::list::thin::timed(crate::list::thin::Cost::Views);
-            VIEWS.write().unwrap_or_else(|e| e.into_inner())
         }
     }
 }
@@ -4192,7 +4189,7 @@ mod tests {
         (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
         let (shape, _) = shape_of(false, &resource, &desc);
         let idx = {
-            let mut views = views_write();
+            let mut views = views_write_boosted();
             views.shape(shape).expect("inline shape slot available")
         };
         let expected_shape = views_read().shapes[idx as usize];

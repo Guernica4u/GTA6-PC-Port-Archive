@@ -1216,7 +1216,8 @@ impl Batch {
             let max_ready = max_span_ns.clone();
             let copy_sum_ready = copy_sum_us.clone();
             let tex_sum_ready = tex_sum_us.clone();
-            let ready_handle = refresh_each_spawn(ready_work.len() + ready_due.len(), move |i| {
+            let ready_len = ready_work.len() + ready_due.len();
+            let ready_handle = refresh_each_spawn(ready_len, move |i| {
                 let t0 = max_ready.is_some().then(std::time::Instant::now);
                 if let Some(i) = i.checked_sub(ready_due.len()) {
                     let (shadow, from, to, check_per_page) = &ready_work[i];
@@ -1234,9 +1235,10 @@ impl Batch {
                 }
             });
             let guard_started = track_time.then(std::time::Instant::now);
-            // `ready_handle` currently owns `victory-wide-*`; scanning inline on
-            // `victory-submit` avoids queueing behind ready refreshes and stalling overlap.
-            let _soft_preguarded = crate::soft::guard_views_ranges_scoped_inline(&soft_sr);
+            // Fan out soft-table scans onto `victory-wide-*` only when few ready
+            // items are running so we do not queue behind a full ready wave.
+            let parallel_guard = ready_len < crate::shadow::wide_threads_count() / 2;
+            let _soft_preguarded = crate::soft::guard_views_ranges_scoped_with(&soft_sr, parallel_guard);
             let guard_us = guard_started.map_or(0, |s| s.elapsed().as_micros() as u64);
             if guard_us > 0 {
                 SOFT_GUARD_US.fetch_add(guard_us, Ordering::Relaxed);

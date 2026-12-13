@@ -1053,9 +1053,6 @@ pub(crate) struct Recording {
     /// recording, and which part it is (1: the first later one).
     base: AtomicU64,
     part: AtomicU32,
-    /// Inherited split part cap (`0`: undecided; set once on root/split so
-    /// child parts keep the root's fan-out budget instead of shrinking to 2).
-    max_parts: AtomicU32,
     /// Claimed once by an R2 `SubmissionPrep` (prevents background inspection
     /// if the same recording is ever submitted twice without reset).
     prep_claimed: AtomicBool,
@@ -1110,8 +1107,6 @@ const DEEP: u64 = 4;
 /// Pieces queued behind a translating thread from which a second takes
 /// some (`VICTORY_THIN_SPLIT`).
 const SPLIT_MIN: u64 = 12;
-/// Lower pre-submit split piece threshold for direct command lists.
-const SPLIT_MIN_DIRECT: u64 = 8;
 /// Lower split threshold once the title has already submitted the list.
 const SPLIT_MIN_SUBMITTED: u64 = 4;
 /// Minimum leading pieces kept by a single split part (`split_keep` floor).
@@ -1149,11 +1144,9 @@ fn split_keep(left: u64, part: u32, max_parts: u32) -> u64 {
 
 #[inline]
 fn adaptive_split_parts_with_work(left: u64, queued_work: u64) -> u32 {
-    if left >= 10 && queued_work >= 512 {
-        6
-    } else if left >= 48 || (left >= 8 && queued_work >= 320) {
+    if left >= 48 || (left >= 8 && queued_work >= 384) {
         4
-    } else if left >= 32 || (left >= 6 && queued_work >= 160) {
+    } else if left >= 32 || (left >= 6 && queued_work >= 192) {
         3
     } else {
         2
@@ -1266,7 +1259,6 @@ impl Recording {
             segments_left: AtomicU32::new(0),
             base: AtomicU64::new(0),
             part: AtomicU32::new(0),
-            max_parts: AtomicU32::new(0),
             prep_claimed: AtomicBool::new(false),
             has_external: AtomicBool::new(false),
             front_closed: AtomicBool::new(false),
@@ -1403,15 +1395,10 @@ impl Recording {
             return;
         }
         let part = self.part.load(Relaxed);
-        let inherited_max = self.max_parts.load(Relaxed);
         let (max_parts, min_keep) = match split_parts_override() {
             Some(p) => (p, min_keep_override.unwrap_or(SPLIT_KEEP_MIN)),
             None => {
-                let p = if inherited_max != 0 {
-                    inherited_max
-                } else {
-                    adaptive_split_parts_with_work(left, queued_work_left)
-                };
+                let p = adaptive_split_parts_with_work(left, queued_work_left);
                 let default_min = if p > 2 { SPLIT_KEEP_ADAPTIVE_MIN } else { SPLIT_KEEP_MIN };
                 (p, min_keep_override.unwrap_or(default_min))
             }
@@ -1493,7 +1480,6 @@ impl Recording {
         let _ = child.start_shadow.set(Box::new(shadow.clone()));
         child.base.store(at, Relaxed);
         child.part.store(part + 1, Relaxed);
-        child.max_parts.store(max_parts, Relaxed);
         let back = back_list(self.kind);
         held(&child.inner).back = back as usize;
         let mut records = Box::default();
@@ -1707,17 +1693,11 @@ impl Recording {
                 || root.as_ref().is_some_and(|r| r.submitted_at.load(Relaxed) != 0);
             #[cfg(windows)]
             if crate::live::THIN_SPLIT.get() && split_kind_eligible(self.kind) {
-                const WORK_SPLIT_MIN: u64 = 128;
+                const WORK_SPLIT_MIN: u64 = 256;
                 const WORK_SPLIT_MIN_SUBMITTED: u64 = 48;
                 const WORK_SPLIT_KEEP_MIN: u64 = 2;
                 let sub_started = is_submitted || self.submitted_at.load(Relaxed) != 0;
-                let split_min = if sub_started {
-                    SPLIT_MIN_SUBMITTED
-                } else if self.kind == 0 {
-                    SPLIT_MIN_DIRECT
-                } else {
-                    SPLIT_MIN
-                };
+                let split_min = if sub_started { SPLIT_MIN_SUBMITTED } else { SPLIT_MIN };
                 let work_min = if sub_started { WORK_SPLIT_MIN_SUBMITTED } else { WORK_SPLIT_MIN };
                 let by_work = left >= 2 && queued_work_left >= work_min;
                 if left >= split_min || by_work {
@@ -3317,16 +3297,11 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_split_promotes_six_parts_and_max_parts_persists() {
-        assert_eq!(adaptive_split_parts_with_work(10, 512), 6);
-        assert_eq!(adaptive_split_parts_with_work(8, 320), 4);
-        assert_eq!(adaptive_split_parts_with_work(6, 160), 3);
-        assert_eq!(adaptive_split_parts_with_work(9, 512), 4);
-
-        let rec = Recording::new(0);
-        assert_eq!(rec.max_parts.load(Relaxed), 0);
-        rec.max_parts.store(6, Relaxed);
-        assert_eq!(rec.max_parts.load(Relaxed), 6);
+    fn adaptive_split_thresholds_cap_at_four_parts() {
+        assert_eq!(adaptive_split_parts_with_work(10, 512), 4);
+        assert_eq!(adaptive_split_parts_with_work(8, 384), 4);
+        assert_eq!(adaptive_split_parts_with_work(6, 192), 3);
+        assert_eq!(adaptive_split_parts_with_work(6, 128), 2);
     }
 
     #[test]

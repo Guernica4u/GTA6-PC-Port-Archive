@@ -8183,7 +8183,7 @@ impl Shadow {
     /// spans fan out even when called from inside [`wide_each`].
     fn take_all(&self, runs: &[(usize, usize, bool)]) -> usize {
         let idle_workers = wide_threads().saturating_sub(workers().active.load(Ordering::Relaxed));
-        let long = if idle_workers > 0 { 512 << 10 } else { 2 << 20 };
+        let long = if idle_workers > 0 { 512 << 10 } else { 1 << 20 };
         let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < long || !crate::watch::light() {
             for &(from, to, known) in runs {
@@ -8194,7 +8194,7 @@ impl Shadow {
         let target_chunks = ((wide_threads() + 1) * 2).max(1);
         let min_pages = if bytes >= (1 << 20) { 4 } else { 2 };
         let part = bytes.div_ceil(target_chunks).div_ceil(PAGE).max(min_pages) * PAGE;
-        let part = part.min(512 << 10);
+        let part = part.min(256 << 10);
         let mut parts = Vec::with_capacity(bytes / part + runs.len());
         for &(from, to, known) in runs {
             let mut at = from;
@@ -8213,9 +8213,9 @@ impl Shadow {
         }
         let len = parts.len();
         let min_helpers = if idle_workers == 0 {
-            if bytes >= (4 << 20) {
+            if bytes >= (2 << 20) {
                 wide_threads().min(4)
-            } else if bytes >= (2 << 20) {
+            } else if bytes >= (1 << 20) {
                 wide_threads().min(2)
             } else {
                 0
@@ -8525,7 +8525,7 @@ impl Shadow {
                 crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
-        } else if crate::watch::any_known_hole(from, to) || crate::watch::any_streamed(from, to) {
+        } else if crate::watch::any_known_hole(from, to) || crate::watch::any_unshown_streamed_hole(from, to) {
             let page = crate::soft::PAGE;
             let mut pos = from;
             let mut copy_from = from;
@@ -8785,7 +8785,9 @@ impl Shadow {
         let split_mixed = aligned_blocks
             && !all_soft
             && start.is_multiple_of(BLOCK)
-            && (crate::soft::any(aligned_from, aligned_to) || crate::watch::any_known_hole(aligned_from, aligned_to));
+            && (crate::soft::any(aligned_from, aligned_to)
+                || crate::watch::any_known_hole(aligned_from, aligned_to)
+                || crate::watch::any_unshown_streamed_hole(aligned_from, aligned_to));
         if all_soft || split_mixed {
             if from < aligned_from {
                 run_title_range(from, aligned_from, raw_epoch, epoch, &mut same, &mut sent, &mut wrong, &mut written);
@@ -8803,7 +8805,8 @@ impl Shadow {
                             1u8
                         } else if !crate::soft::any(pos, next)
                             && (next - pos) == page
-                            && crate::watch::is_known_hole(pos / page)
+                            && (crate::watch::is_known_hole(pos / page)
+                                || crate::watch::is_unshown_streamed_hole(pos / page))
                         {
                             2u8
                         } else {

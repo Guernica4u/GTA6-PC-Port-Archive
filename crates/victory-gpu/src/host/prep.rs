@@ -1015,6 +1015,37 @@ struct Turn {
     any: bool,
 }
 
+enum Covered {
+    One(usize, usize),
+    Many(Vec<(usize, usize)>),
+}
+
+impl Covered {
+    #[inline]
+    fn push(&mut self, range: (usize, usize)) {
+        match self {
+            Self::One(a, b) => {
+                if *a == range.0 && *b == range.1 {
+                    return;
+                }
+                *self = Self::Many(vec![(*a, *b), range]);
+            }
+            Self::Many(v) => v.push(range),
+        }
+    }
+}
+
+#[derive(Default)]
+struct OfCachedScratch {
+    covered: super::ByCopy<Covered>,
+    missing: super::ByCopy<Vec<(usize, usize)>>,
+}
+
+thread_local! {
+    static OF_CACHED_SCRATCH: std::cell::RefCell<OfCachedScratch> =
+        std::cell::RefCell::new(OfCachedScratch::default());
+}
+
 impl Turn {
     /// `whole`: what the lists refresh of each copy, joined ([`super::join_whole`]):
     /// what is brought up to date in front of the steps, and asked about.
@@ -1079,156 +1110,157 @@ impl Turn {
         // `turn.missing` (and is later stripped from `turn.covered` via
         // `subtract_missing`) instead of poisoning other joined lists' valid
         // sub-spans on the same copy.
-        enum Covered {
-            One(usize, usize),
-            Many(Vec<(usize, usize)>),
-        }
-        impl Covered {
-            #[inline]
-            fn push(&mut self, range: (usize, usize)) {
-                match self {
-                    Self::One(a, b) => {
-                        if *a == range.0 && *b == range.1 {
-                            return;
-                        }
-                        *self = Self::Many(vec![(*a, *b), range]);
-                    }
-                    Self::Many(v) => v.push(range),
-                }
-            }
-        }
-        let mut copy_covered: super::ByCopy<Covered> = Default::default();
-        let mut copy_missing: super::ByCopy<Vec<(usize, usize)>> = Default::default();
-        let mut fills_of = vec![false; preps.len()];
-        // Whether an earlier list of the turn has a step that writes title memory.
-        let mut saw_title_write = false;
-        let mut record_span = |early: Option<&crate::watch::EarlyAsk>, key: usize, from: usize, to: usize| {
-            if from >= to || crate::watch::skipped_by_kernel(from, to) {
-                return;
-            }
-            if early.is_some_and(|e| holds(e, from, to)) {
-                let pr = (from / PAGE, to.div_ceil(PAGE));
-                copy_covered
-                    .entry(key)
-                    .and_modify(|c| c.push(pr))
-                    .or_insert(Covered::One(pr.0, pr.1));
+        OF_CACHED_SCRATCH.with(|cell| {
+            let mut borrowed = cell.try_borrow_mut().ok();
+            let mut fallback = if borrowed.is_none() {
+                Some(OfCachedScratch::default())
             } else {
-                copy_missing.entry(key).or_default().push((from, to));
-            }
-        };
-        for list in lists {
-            let at = list.prep.as_ref().and_then(|(prep, _)| preps.iter().position(|p| Arc::ptr_eq(p, prep)));
-            // (What stands behind a wait in its lists is not asked early.)
-            let front_part = list.prep.as_ref().is_some_and(|(_, part)| *part == 0);
-            let early = at.filter(|_| front_part).and_then(asked);
-            turn.any |= early.is_some();
-            if early.is_some() {
-                for (shadow, from, to) in list.front.whole.iter().filter(|w| {
-                    *asked_cache
-                        .entry(Arc::as_ptr(&w.0) as usize)
-                        .or_insert_with(|| w.0.asked_ahead())
-                }) {
-                    record_span(early, Arc::as_ptr(shadow) as usize, *from, *to);
-                }
-                for g in &list.front.given {
-                    for (shadow, from, to) in g.iter() {
-                        if *asked_cache
-                            .entry(Arc::as_ptr(shadow) as usize)
-                            .or_insert_with(|| shadow.asked_ahead())
-                        {
-                            record_span(early, Arc::as_ptr(shadow) as usize, *from as usize, *to as usize);
-                        }
-                    }
-                }
-            }
-            if let (Some(at), Some(_), true, false) = (at, early, reuse_fills, saw_title_write)
-                && !std::mem::replace(&mut fills_of[at], true)
-            {
-                let res = &made[at].0;
-                for fill in &res.early_fills {
-                    // (By the list's steps as they were: one that was given
-                    // refreshes since has other fills at those places.)
-                    let same = lists.iter().any(|l| l.id == fill.list_id && l.mark == fill.mark);
-                    if same
-                        && !super::touches(air, fill.src, fill.src + fill.len)
-                        && crate::watch::our_any_writes_clean(fill.src, fill.src + fill.len, res.copy_write_gen)
-                    {
-                        turn.fills.insert((fill.list_id, fill.step));
-                    }
-                }
-            }
-            // Lists behind one that writes title memory do not take fills made
-            // before that write.
-            saw_title_write |= list.writes_title;
-        }
-        for &(shadow, from, to) in whole.iter().filter(|w| {
-            *asked_cache
-                .entry(Arc::as_ptr(w.0) as usize)
-                .or_insert_with(|| w.0.asked_ahead())
-        }) {
-            if from >= to || crate::watch::skipped_by_kernel(from, to) {
-                continue;
-            }
-            let key = Arc::as_ptr(shadow) as usize;
-            let Some(covered) = copy_covered.remove(&key) else {
-                turn.missing.push((from, to));
-                continue;
+                None
             };
-            if let Some(extra_miss) = copy_missing.remove(&key) {
-                turn.missing.extend(extra_miss);
-            }
-            let (first, last) = (from / PAGE, to.div_ceil(PAGE));
-            match covered {
-                Covered::One(pf, pl) => {
-                    let cf = pf.max(first);
-                    let cl = pl.min(last);
-                    if cf >= cl {
-                        turn.missing.push((from, to));
-                        continue;
+            let scratch = borrowed.as_deref_mut().unwrap_or_else(|| fallback.as_mut().expect("fallback present"));
+            scratch.covered.clear();
+            scratch.missing.clear();
+            let copy_covered = &mut scratch.covered;
+            let copy_missing = &mut scratch.missing;
+            let mut fills_of = vec![false; preps.len()];
+            // Whether an earlier list of the turn has a step that writes title memory.
+            let mut saw_title_write = false;
+            let mut record_span = |early: Option<&crate::watch::EarlyAsk>, key: usize, from: usize, to: usize| {
+                if from >= to || crate::watch::skipped_by_kernel(from, to) {
+                    return;
+                }
+                if early.is_some_and(|e| holds(e, from, to)) {
+                    let pr = (from / PAGE, to.div_ceil(PAGE));
+                    copy_covered
+                        .entry(key)
+                        .and_modify(|c| c.push(pr))
+                        .or_insert(Covered::One(pr.0, pr.1));
+                } else {
+                    copy_missing.entry(key).or_default().push((from, to));
+                }
+            };
+            for list in lists {
+                let at = list.prep.as_ref().and_then(|(prep, _)| preps.iter().position(|p| Arc::ptr_eq(p, prep)));
+                // (What stands behind a wait in its lists is not asked early.)
+                let front_part = list.prep.as_ref().is_some_and(|(_, part)| *part == 0);
+                let early = at.filter(|_| front_part).and_then(asked);
+                turn.any |= early.is_some();
+                if early.is_some() {
+                    for (shadow, from, to) in list.front.whole.iter().filter(|w| {
+                        *asked_cache
+                            .entry(Arc::as_ptr(&w.0) as usize)
+                            .or_insert_with(|| w.0.asked_ahead())
+                    }) {
+                        record_span(early, Arc::as_ptr(shadow) as usize, *from, *to);
                     }
-                    if cf > first {
-                        let gap_to = (cf * PAGE).min(to);
-                        if from < gap_to {
-                            turn.missing.push((from, gap_to));
-                        }
-                    }
-                    turn.covered.push((cf, cl));
-                    if cl < last {
-                        let gap_from = (cl * PAGE).max(from);
-                        if gap_from < to {
-                            turn.missing.push((gap_from, to));
+                    for g in &list.front.given {
+                        for (shadow, from, to) in g.iter() {
+                            if *asked_cache
+                                .entry(Arc::as_ptr(shadow) as usize)
+                                .or_insert_with(|| shadow.asked_ahead())
+                            {
+                                record_span(early, Arc::as_ptr(shadow) as usize, *from as usize, *to as usize);
+                            }
                         }
                     }
                 }
-                Covered::Many(parts) => {
-                    let merged = crate::watch::merge_page_ranges(parts);
-                    let mut cursor = first;
-                    for (pf, pl) in merged {
+                if let (Some(at), Some(_), true, false) = (at, early, reuse_fills, saw_title_write)
+                    && !std::mem::replace(&mut fills_of[at], true)
+                {
+                    let res = &made[at].0;
+                    for fill in &res.early_fills {
+                        // (By the list's steps as they were: one that was given
+                        // refreshes since has other fills at those places.)
+                        let same = lists.iter().any(|l| l.id == fill.list_id && l.mark == fill.mark);
+                        if same
+                            && !super::touches(air, fill.src, fill.src + fill.len)
+                            && crate::watch::our_any_writes_clean(fill.src, fill.src + fill.len, res.copy_write_gen)
+                        {
+                            turn.fills.insert((fill.list_id, fill.step));
+                        }
+                    }
+                }
+                // Lists behind one that writes title memory do not take fills made
+                // before that write.
+                saw_title_write |= list.writes_title;
+            }
+            for &(shadow, from, to) in whole.iter().filter(|w| {
+                *asked_cache
+                    .entry(Arc::as_ptr(w.0) as usize)
+                    .or_insert_with(|| w.0.asked_ahead())
+            }) {
+                if from >= to || crate::watch::skipped_by_kernel(from, to) {
+                    continue;
+                }
+                let key = Arc::as_ptr(shadow) as usize;
+                let Some(covered) = copy_covered.remove(&key) else {
+                    turn.missing.push((from, to));
+                    continue;
+                };
+                if let Some(extra_miss) = copy_missing.remove(&key) {
+                    turn.missing.extend(extra_miss);
+                }
+                let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+                match covered {
+                    Covered::One(pf, pl) => {
                         let cf = pf.max(first);
                         let cl = pl.min(last);
                         if cf >= cl {
+                            turn.missing.push((from, to));
                             continue;
                         }
-                        if cf > cursor {
-                            let gap_from = (cursor * PAGE).max(from);
+                        if cf > first {
                             let gap_to = (cf * PAGE).min(to);
+                            if from < gap_to {
+                                turn.missing.push((from, gap_to));
+                            }
+                        }
+                        turn.covered.push((cf, cl));
+                        if cl < last {
+                            let gap_from = (cl * PAGE).max(from);
+                            if gap_from < to {
+                                turn.missing.push((gap_from, to));
+                            }
+                        }
+                    }
+                    Covered::Many(parts) => {
+                        let merged = crate::watch::merge_page_ranges(parts);
+                        let mut cursor = first;
+                        for (pf, pl) in merged {
+                            let cf = pf.max(first);
+                            let cl = pl.min(last);
+                            if cf >= cl {
+                                continue;
+                            }
+                            if cf > cursor {
+                                let gap_from = (cursor * PAGE).max(from);
+                                let gap_to = (cf * PAGE).min(to);
+                                if gap_from < gap_to {
+                                    turn.missing.push((gap_from, gap_to));
+                                }
+                            }
+                            turn.covered.push((cf, cl));
+                            cursor = cl;
+                        }
+                        if cursor < last {
+                            let gap_from = (cursor * PAGE).max(from);
+                            let gap_to = (last * PAGE).min(to);
                             if gap_from < gap_to {
                                 turn.missing.push((gap_from, gap_to));
                             }
                         }
-                        turn.covered.push((cf, cl));
-                        cursor = cl;
-                    }
-                    if cursor < last {
-                        let gap_from = (cursor * PAGE).max(from);
-                        let gap_to = (last * PAGE).min(to);
-                        if gap_from < gap_to {
-                            turn.missing.push((gap_from, gap_to));
-                        }
                     }
                 }
             }
-        }
+            copy_covered.clear();
+            copy_missing.clear();
+            if copy_covered.capacity() > 4096 {
+                copy_covered.shrink_to(1024);
+            }
+            if copy_missing.capacity() > 4096 {
+                copy_missing.shrink_to(1024);
+            }
+        });
 
         // Any range present in `missing` (a later joined part needed it without
         // its own valid EarlyAsk, or a bucket was dirtied) MUST NOT remain in

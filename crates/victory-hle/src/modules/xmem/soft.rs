@@ -597,8 +597,8 @@ fn settle_ahead_items(items: impl IntoIterator<Item = (usize, Option<(usize, usi
     }
     asked.sort_unstable();
     asked.dedup();
-    let _wait_urgent = (asked.len() > 32).then(LeftWaitGuard::enter);
-    if asked.len() > 32 {
+    let _wait_urgent = (asked.len() > 16).then(LeftWaitGuard::enter);
+    if asked.len() > 16 {
         let mut queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
         let push_n = asked.len() / 2;
         for &at in &asked[asked.len() - push_n..] {
@@ -779,10 +779,8 @@ fn beside(unmap: &[usize], map: &[usize]) {
             }
         });
         for n in 0..BESIDE_THREADS {
-            let _ = std::thread::Builder::new().name(format!("victory-maps-{n}")).spawn(move || {
-                if n > 0 {
-                    victory_gpu::keep_on_other_cores("soft maps");
-                }
+            let _ = std::thread::Builder::new().name(format!("victory-maps-{n}")).spawn(|| {
+                victory_gpu::keep_on_other_cores("soft maps");
                 loop {
                     let (at, kind, _unmap_guard) = {
                         let mut queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -791,46 +789,60 @@ fn beside(unmap: &[usize], map: &[usize]) {
                                 let at = queue.urgent_unmap.pop_front().unwrap();
                                 break (at, WorkKind::UrgentUnmap, Some(BgUnmapGuard::enter()));
                             }
-                            let check_pause = |qlen: usize| {
-                                let fg_waiting = LEFT_WAITERS.load(Ordering::Relaxed) > 0;
-                                let bg_busy = BG_UNMAP_IN_FLIGHT.load(Ordering::SeqCst) > 0;
-                                let fg_vp =
-                                    !fg_waiting && victory_gpu::watch_vp_active() && (bg_busy || qlen < 16);
-                                let fault_pause = !fg_waiting
-                                    && FAULT_IN_FLIGHT.load(Ordering::SeqCst) > 0
-                                    && (bg_busy || qlen < 16);
-                                let cap_serial = cfg!(not(test)) && !fg_waiting && bg_busy && qlen < 32;
-                                fg_vp || fault_pause || cap_serial
-                            };
-                            if !queue.unmap.is_empty() && !check_pause(queue.unmap.len()) {
+                            if !queue.map.is_empty() && LEFT_WAITERS.load(Ordering::Relaxed) == 0 {
+                                let paused =
+                                    FAULT_IN_FLIGHT.load(Ordering::SeqCst) > 0 || victory_gpu::watch_vp_active();
+                                if !paused {
+                                    let at = queue.map.pop_front().unwrap();
+                                    break (at, WorkKind::Map, None);
+                                }
+                                if queue.unmap.is_empty() {
+                                    queue.sleeping += 1;
+                                    BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
+                                    // Re-check after publishing `BESIDE_SLEEPING` so dropping guards never skip notify.
+                                    let still_paused =
+                                        FAULT_IN_FLIGHT.load(Ordering::SeqCst) > 0 || victory_gpu::watch_vp_active();
+                                    if still_paused && !queue.map.is_empty() && queue.urgent_unmap.is_empty() {
+                                        let (g, _) = BESIDE
+                                            .1
+                                            .wait_timeout(queue, std::time::Duration::from_micros(250))
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        queue = g;
+                                    }
+                                    queue.sleeping -= 1;
+                                    BESIDE_SLEEPING.fetch_sub(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            }
+                            if !queue.unmap.is_empty() {
+                                let check_pause = |qlen: usize| {
+                                    let fg_waiting = LEFT_WAITERS.load(Ordering::Relaxed) > 0;
+                                    let bg_busy = BG_UNMAP_IN_FLIGHT.load(Ordering::SeqCst) > 0;
+                                    let fg_vp =
+                                        !fg_waiting && victory_gpu::watch_vp_active() && (bg_busy || qlen < 256);
+                                    let fault_pause = !fg_waiting
+                                        && FAULT_IN_FLIGHT.load(Ordering::SeqCst) > 0
+                                        && (bg_busy || qlen < 128);
+                                    let cap_serial = cfg!(not(test)) && !fg_waiting && bg_busy && qlen < 32;
+                                    fg_vp || fault_pause || cap_serial
+                                };
+                                if check_pause(queue.unmap.len()) {
+                                    queue.sleeping += 1;
+                                    BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
+                                    // Re-check after publishing `BESIDE_SLEEPING` to prevent missed-wakeup stalls.
+                                    if queue.urgent_unmap.is_empty() && check_pause(queue.unmap.len()) {
+                                        let (g, _) = BESIDE
+                                            .1
+                                            .wait_timeout(queue, std::time::Duration::from_micros(250))
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        queue = g;
+                                    }
+                                    queue.sleeping -= 1;
+                                    BESIDE_SLEEPING.fetch_sub(1, Ordering::Relaxed);
+                                    continue;
+                                }
                                 let at = queue.unmap.pop_front().unwrap();
                                 break (at, WorkKind::LazyUnmap, Some(BgUnmapGuard::enter()));
-                            }
-                            if !queue.map.is_empty()
-                                && LEFT_WAITERS.load(Ordering::Relaxed) == 0
-                                && !victory_gpu::watch_vp_active()
-                            {
-                                let at = queue.map.pop_front().unwrap();
-                                break (at, WorkKind::Map, None);
-                            }
-                            if !queue.unmap.is_empty() || !queue.map.is_empty() {
-                                queue.sleeping += 1;
-                                BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
-                                // Re-check after publishing `BESIDE_SLEEPING` to prevent missed-wakeup stalls.
-                                let unmap_paused = queue.unmap.is_empty() || check_pause(queue.unmap.len());
-                                let map_paused = queue.map.is_empty()
-                                    || LEFT_WAITERS.load(Ordering::Relaxed) > 0
-                                    || victory_gpu::watch_vp_active();
-                                if queue.urgent_unmap.is_empty() && unmap_paused && map_paused {
-                                    let (g, _) = BESIDE
-                                        .1
-                                        .wait_timeout(queue, std::time::Duration::from_micros(250))
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    queue = g;
-                                }
-                                queue.sleeping -= 1;
-                                BESIDE_SLEEPING.fetch_sub(1, Ordering::Relaxed);
-                                continue;
                             }
                             queue.sleeping += 1;
                             BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
@@ -845,9 +857,7 @@ fn beside(unmap: &[usize], map: &[usize]) {
                             leave_beside_with(at, false)
                         }
                         WorkKind::LazyUnmap => {
-                            if FAULT_IN_FLIGHT.load(Ordering::Acquire) > 0
-                                && LEFT_WAITERS.load(Ordering::Relaxed) == 0
-                            {
+                            if FAULT_IN_FLIGHT.load(Ordering::Acquire) > 0 {
                                 std::thread::yield_now();
                             }
                             leave_beside(at);
@@ -2958,8 +2968,8 @@ impl Drop for Mapping {
 }
 
 thread_local! {
-    /// `(last_page, ahead_end, streak)` this thread touched and mapped last.
-    static LAST_FAULT: Cell<(usize, usize, u8)> = const { Cell::new((0, 0, 0)) };
+    /// The page this thread touched and had mapped last.
+    static LAST_FAULT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// By thread, since the line: faults that mapped a page, nanoseconds in them,
@@ -2983,9 +2993,9 @@ thread_local! {
     static AHEAD_IN_TEST: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// This thread touched `page` and had it mapped, in `ns`; `after`: sequential
-/// continuation within the last fault or prefetched window.
-fn touched(page: usize, ns: u64, after: bool, pref_streak: u8) {
+/// This thread touched `page` and had it mapped, in `ns`; `after`: the page
+/// after the one before.
+fn touched(page: usize, ns: u64, after: bool) {
     if cfg!(test) || victory_core::logging::stats_enabled() || victory_gpu::panel_log_enabled() {
         // SAFETY: a plain query.
         let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
@@ -3000,11 +3010,8 @@ fn touched(page: usize, ns: u64, after: bool, pref_streak: u8) {
     if n == 0 || !after {
         return;
     }
-    let pref_n = (n << pref_streak.min(2)).min(16usize.max(n));
-    let (_, _, streak) = LAST_FAULT.get();
-    LAST_FAULT.set((page, page + pref_n * PAGE, streak));
     let mut next: Vec<usize> = Vec::new();
-    for_table_shards_in(page + PAGE, page + (pref_n + 1) * PAGE, |shard, lo, hi| {
+    for_table_shards_in(page + PAGE, page + (n + 1) * PAGE, |shard, lo, hi| {
         let table = table_shard(shard);
         next.extend(
             table
@@ -3092,15 +3099,8 @@ fn fault(at: usize, write: bool, pc: usize) -> bool {
         count(4, 1);
         let ns = started.elapsed().as_nanos() as u64;
         count(5, ns);
-        let (last_page, ahead_end, streak) = LAST_FAULT.get();
-        let after = last_page != 0
-            && page > last_page
-            && page <= ahead_end.saturating_add(PAGE)
-            && (page - last_page) <= 64 * PAGE;
-        let pref_streak = if after { streak } else { 0 };
-        let next_streak = if after { streak.saturating_add(1) } else { 0 };
-        LAST_FAULT.set((page, page, next_streak));
-        touched(page, ns, after, pref_streak);
+        let after = LAST_FAULT.replace(page) + PAGE == page;
+        touched(page, ns, after);
         let title = title_offset(pc);
         if title.is_some() {
             count(11, 1);
@@ -3320,12 +3320,12 @@ enum RunOp {
 
 /// Pre-faults prototype PTEs across all `Section::window` `RunOp::Copy` ops in
 /// a single batched `PrefetchVirtualMemory` call whenever total unfaulted
-/// copy bytes `>= 256 KiB` (handling scattered 64 KiB soft mappings cleanly).
+/// copy bytes `>= 128 KiB` (handling scattered 64 KiB soft mappings cleanly).
 fn prefetch_ops_windows(ops: &[RunOp], sections: &[std::sync::Arc<super::Section>]) {
     use std::sync::atomic::AtomicUsize;
     use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if victory_gpu::watch_vp_active() || FAULT_IN_FLIGHT.load(Ordering::Relaxed) > 0 {
+    if FAULT_IN_FLIGHT.load(Ordering::Acquire) > 0 {
         return;
     }
     let total_copy_bytes: usize = ops
@@ -3346,7 +3346,19 @@ fn prefetch_ops_windows(ops: &[RunOp], sections: &[std::sync::Arc<super::Section
         }
     }
     let _prefetch_guard = PrefetchGuard(&PREFETCH_IN_FLIGHT);
-    if PREFETCH_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= 1 {
+    if PREFETCH_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= 4 {
+        return;
+    }
+    let unfaulted_bytes: usize = ops
+        .iter()
+        .filter_map(|op| match op {
+            RunOp::Copy { src, bytes, sec_idx, .. } => {
+                Some(sections[*sec_idx].unfaulted_window_bytes(*src, *bytes))
+            }
+            _ => None,
+        })
+        .sum();
+    if unfaulted_bytes < 128 * 1024 {
         return;
     }
     thread_local! {
@@ -3360,8 +3372,7 @@ fn prefetch_ops_windows(ops: &[RunOp], sections: &[std::sync::Arc<super::Section
                 sections[*sec_idx].collect_unfaulted_window_ranges(*src, *bytes, ranges);
             }
         }
-        let unfaulted_bytes: usize = ranges.iter().map(|r| r.NumberOfBytes).sum();
-        if unfaulted_bytes < 256 * 1024 {
+        if ranges.is_empty() {
             return;
         }
         // SAFETY: every entry resides inside a live permanent `MapViewOfFile`

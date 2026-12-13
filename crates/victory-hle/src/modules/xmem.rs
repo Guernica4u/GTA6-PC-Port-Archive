@@ -887,7 +887,46 @@ impl Section {
 
     /// Collects unfaulted committed pages from `[addr, addr + bytes)` within
     /// `self.window` into `out_ranges` (merging adjacent contiguous ranges) and
-    /// `out_runs` as `(sec_idx, start_page, end_page)`.
+    fn window_page_span(&self, addr: usize, bytes: usize) -> Option<(usize, usize, usize)> {
+        if bytes == 0 || self.pages == 0 {
+            return None;
+        }
+        let &base = self.window.get()?;
+        if base == 0 || addr < base {
+            return None;
+        }
+        let rel_start = addr - base;
+        let rel_end = rel_start.saturating_add(bytes);
+        let start_page = rel_start / PAGE;
+        let end_page = rel_end.div_ceil(PAGE).min(self.pages);
+        (end_page > start_page).then_some((base, start_page, end_page))
+    }
+
+    /// Read-only count of committed but unfaulted `Section::window` bytes in `[addr, addr + bytes)`.
+    pub(super) fn unfaulted_window_bytes(&self, addr: usize, bytes: usize) -> usize {
+        use std::sync::atomic::Ordering;
+        let Some((_, start_page, end_page)) = self.window_page_span(addr, bytes) else {
+            return 0;
+        };
+        let first_word = start_page / 64;
+        let last_word = end_page.div_ceil(64);
+        let mut total_pages = 0usize;
+        for w in first_word..last_word {
+            let lo = if w == first_word { start_page % 64 } else { 0 };
+            let hi = if w + 1 == last_word {
+                let rem = end_page % 64;
+                if rem == 0 { 64 } else { rem }
+            } else {
+                64
+            };
+            let mask = (!0u64 >> (64 - (hi - lo))) << lo;
+            let committed = self.committed[w].load(Ordering::Acquire);
+            let faulted = self.window_faulted[w].load(Ordering::Acquire);
+            total_pages += (committed & !faulted & mask).count_ones() as usize;
+        }
+        total_pages * PAGE
+    }
+
     pub(super) fn collect_unfaulted_window_ranges(
         &self,
         addr: usize,
@@ -896,22 +935,9 @@ impl Section {
     ) {
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Memory::WIN32_MEMORY_RANGE_ENTRY;
-        if bytes == 0 || self.pages == 0 {
-            return;
-        }
-        let Some(&base) = self.window.get() else {
+        let Some((base, start_page, end_page)) = self.window_page_span(addr, bytes) else {
             return;
         };
-        if base == 0 || addr < base {
-            return;
-        }
-        let rel_start = addr - base;
-        let rel_end = rel_start.saturating_add(bytes);
-        let start_page = rel_start / PAGE;
-        let end_page = rel_end.div_ceil(PAGE).min(self.pages);
-        if end_page <= start_page {
-            return;
-        }
         let first_word = start_page / 64;
         let last_word = end_page.div_ceil(64);
         let mut cur_run: Option<(usize, usize)> = None;
@@ -1025,7 +1051,7 @@ impl Section {
     fn prefetch_window_range(&self, addr: usize, bytes: usize) {
         use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        if bytes < 256 * 1024 {
+        if self.unfaulted_window_bytes(addr, bytes) < 128 * 1024 {
             return;
         }
         let mut ranges: Vec<WIN32_MEMORY_RANGE_ENTRY> = Vec::new();
