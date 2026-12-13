@@ -2098,7 +2098,7 @@ fn collect_placed_in_ranges(
 /// was unmapped by the title and that no list or descriptor slot holds.
 /// Runs at the start of [`let_go_idle`] before querying DXGI VRAM pressure.
 #[cfg(windows)]
-fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u128) -> u64 {
+fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u128) {
     use std::sync::atomic::Ordering::Relaxed;
     const UNMAPPED_IDLE_MS: u64 = 250;
     const UNMAPPED_IDLE_FRAMES: u64 = 4;
@@ -2108,11 +2108,11 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
     const INITIAL_RETRIES: u8 = 16;
 
     if !reclaim_unmapped_enabled() {
-        return 0;
+        return;
     }
     let rem_us = total_budget_us.saturating_sub(sweep_began.elapsed().as_micros());
     if rem_us < 100 {
-        return 0;
+        return;
     }
     let max_reclaim_us = rem_us.min(MAX_RECLAIM_US);
     let mut ranges = {
@@ -2124,7 +2124,7 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
         std::mem::take(&mut *guard)
     };
     if ranges.is_empty() && deferred.is_empty() {
-        return 0;
+        return;
     }
     merge_unmapped_ranges(&mut ranges);
     if !ranges.is_empty() {
@@ -2140,7 +2140,7 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
         }
     }
     if deferred.is_empty() {
-        return 0;
+        return;
     }
     let raw_candidates: Vec<(u64, usize, u8)> = deferred
         .into_iter()
@@ -2322,7 +2322,6 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
             )
         });
     }
-    went
 }
 
 /// Every title texture alive (not buffers), by address: for the sweep and
@@ -4277,7 +4276,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> (bool, u64) {
         drop(replaced);
         crate::host::retire_batch(gone.into_iter().map(|(_, made)| made).collect());
     }
-    let reclaimed_went = reclaim_unmapped_placed(sweep_began, total_budget_us.saturating_sub(evict_reserve_us).min(900));
+    reclaim_unmapped_placed(sweep_began, total_budget_us.saturating_sub(evict_reserve_us).min(900));
     let censused = block_census(rem_pre().min(800));
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
@@ -4620,8 +4619,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> (bool, u64) {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    let max_evict_per_tick: u64 = (if drain && high_pressure { 128 } else if drain { 96 } else { 64 })
-        .min(128u64.saturating_sub(reclaimed_went));
+    let max_evict_per_tick: u64 = if drain && high_pressure { 128 } else if drain { 96 } else { 64 };
     let max_sweep_us: u128 = total_budget_us
         .saturating_sub(sweep_began.elapsed().as_micros())
         .min(if drain && high_pressure { 1_000 } else if drain { 900 } else { 600 });

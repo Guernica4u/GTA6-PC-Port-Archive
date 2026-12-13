@@ -878,10 +878,11 @@ fn sweep() {
     // reaches `target_percent + 2` (87%+), or with a 150 ms cooldown whenever
     // textures were refused for room (`vram::has_wanted`).)
     let early_wanted = crate::vram::has_wanted() && now >= last + 150;
+    let last_budget_check = LAST_BUDGET_CHECK.load(Ordering::Relaxed);
     let budget_probe_due = !early_wanted
         && now < last_full + 1000
         && now >= last + 250
-        && now >= LAST_BUDGET_CHECK.load(Ordering::Relaxed) + 250
+        && now >= last_budget_check + 250
         && crate::vram::budget_changed();
     let full_due = now >= last_full + 1000 || early_wanted;
     let drain_interval = if DRAIN_STREAK.load(Ordering::Relaxed) >= 2 && !crate::vram::has_wanted() {
@@ -892,16 +893,25 @@ fn sweep() {
     static CONTINUE_DRAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let continue_drain =
         !early_wanted && !full_due && now >= last + drain_interval && CONTINUE_DRAIN.load(Ordering::Acquire);
-    let due = full_due || continue_drain || budget_probe_due;
-    if !due
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
+    let sweep_due = full_due || continue_drain;
+    if !sweep_due && !budget_probe_due {
         return;
     }
-    if full_due {
-        LAST_FULL.store(now, Ordering::Relaxed);
+    if sweep_due {
+        if LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if full_due {
+            LAST_FULL.store(now, Ordering::Relaxed);
+        }
+    } else if LAST_BUDGET_CHECK
+        .compare_exchange(last_budget_check, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
     }
     // Offload all 1 Hz periodic housekeeping (`residency::refresh`, `commit`,
     // `QueryVideoMemoryInfo`/VRAM reserve, pool trimming, pipeline library trim,
@@ -931,6 +941,7 @@ fn sweep() {
             });
             if triggered {
                 run_full = true;
+                LAST.store(now, Ordering::Relaxed);
                 LAST_FULL.store(now, Ordering::Relaxed);
             } else if !continue_drain {
                 return;
