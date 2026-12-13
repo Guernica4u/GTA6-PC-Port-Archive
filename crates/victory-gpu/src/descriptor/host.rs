@@ -7619,7 +7619,7 @@ impl HostHeap {
         } else {
             None
         };
-        self.mirror_inner_locked(index, handle, key, for_draw, true, false, Some(view), pre_begun)
+        self.mirror_inner_locked(index, handle, key, for_draw, true, false, Some(view), pre_begun, None)
     }
 
     /// [`HostHeap::mirror`] for a draw-table read in `frame`, lending `&View`
@@ -7988,41 +7988,78 @@ impl HostHeap {
             {
                 return Some(view);
             }
+            let cur_shown = if !self.sampler { self.made.get(index) } else { None };
+            let needs_update = !self.sampler && cur_shown != Some(key);
+            let pre_old_shown = if needs_update { cur_shown.unwrap_or(0) } else { 0 };
+            let pre_old = (pre_old_shown != 0 && pre_old_shown != key)
+                .then(|| (pre_old_shown, view_at(pre_old_shown as u32, (pre_old_shown >> 32) as u32)));
+            let pre_waiting = !for_draw && view.waiting_texture().is_some();
             // Pre-evaluate `begun_before(&view)` OUTSIDE `self.made.lock(index)`
             // so host texture creation / residency waits (1-4 ms) do not hold
             // the sharded slot mutex and stall concurrent translating threads.
-            let pre_begun = if for_draw
-                && !self.sampler
+            let pre_begun = if needs_update
                 && show_new_later()
                 && is_texture_view(&view)
-                && self.made.get(index) != Some(key)
+                && (for_draw || (!pre_waiting && !matches!(view, View::Placed(..))))
             {
                 Some(begun_before(&view))
             } else {
                 None
             };
-            if for_draw && !self.sampler && pre_begun.is_none() && self.made.get(index) != Some(key) {
+            let want_prewarm = needs_update
+                && (for_draw || (!pre_waiting && self.table_read_now(index) && crate::tablewrite::on()));
+            if want_prewarm && pre_begun.is_none() {
                 match &view {
                     &View::Constant(address, size) => {
                         let _ = crate::shadow::find_with(address, u64::from(size), |_| ());
                     }
-                    View::Shader(res, _)
-                        if tlas_view_va(&view).is_none() && crate::resource::buffer_bytes(*res as _).is_none() =>
-                    {
-                        let r = crate::resource::direct_alias_of(*res as _).unwrap_or(*res as _);
-                        let _ = crate::resource::host_copy(r);
+                    View::Shader(res, _) if tlas_view_va(&view).is_none() => {
+                        if let Some((addr, len)) = buffer_range(&view)
+                            .or_else(|| crate::resource::buffer_bytes(*res as _).map(|(a, b)| (a as u64, b)))
+                        {
+                            let _ = crate::shadow::find_with(addr, len, |_| ());
+                        } else {
+                            let r = crate::resource::direct_alias_of(*res as _).unwrap_or(*res as _);
+                            let _ = crate::resource::host_copy(r);
+                        }
                     }
-                    View::Placed(false, resource, _) if resource[0] != 1 => {
-                        if let Some(View::Shader(res, _)) = placed_texture(&view) {
+                    View::Unordered(res, _, _) => {
+                        if let Some((addr, len)) = buffer_range(&view)
+                            .or_else(|| crate::resource::buffer_bytes(*res as _).map(|(a, b)| (a as u64, b)))
+                        {
+                            let _ = crate::shadow::find_with(addr, len, |_| ());
+                        } else {
+                            let r = crate::resource::direct_alias_of(*res as _).unwrap_or(*res as _);
+                            let _ = crate::resource::host_copy(r);
+                        }
+                    }
+                    View::Placed(unordered, resource, _) => {
+                        if resource[0] == 1 {
+                            if let Some((addr, len)) = buffer_range(&view) {
+                                let _ = crate::shadow::find_with(addr, len, |_| ());
+                            }
+                        } else if !unordered
+                            && let Some(View::Shader(res, _)) = placed_texture(&view)
+                        {
                             let _ = crate::resource::host_resource(res as _);
                         }
                     }
                     _ => {}
                 }
             }
-            return self.mirror_inner_locked(index, handle, key, for_draw, note_change, tabled_read, Some(view), pre_begun);
+            return self.mirror_inner_locked(
+                index,
+                handle,
+                key,
+                for_draw,
+                note_change,
+                tabled_read,
+                Some(view),
+                pre_begun,
+                pre_old,
+            );
         }
-        self.mirror_inner_locked(index, handle, key, for_draw, note_change, tabled_read, None, None)
+        self.mirror_inner_locked(index, handle, key, for_draw, note_change, tabled_read, None, None, None)
     }
 
     /// Commits a prepared [`MirrorCache`] entry into slot `index` under
@@ -8288,7 +8325,19 @@ impl HostHeap {
         tabled_read: bool,
         view: Option<View>,
         pre_begun: Option<Option<u64>>,
+        pre_old: Option<(u64, Option<View>)>,
     ) -> Option<View> {
+        let resolve_old = |s: u64| -> Option<View> {
+            if s == 0 {
+                None
+            } else if let Some((ps, ref pv)) = pre_old
+                && ps == s
+            {
+                pv.clone()
+            } else {
+                view_at(s as u32, (s >> 32) as u32)
+            }
+        };
         struct PendingWait(Option<super::WaitForAction>);
         impl Drop for PendingWait {
             fn drop(&mut self) {
@@ -8368,7 +8417,7 @@ impl HostHeap {
                 if later
                     && keep_views()
                     && shown != 0
-                    && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+                    && let Some(old) = resolve_old(shown)
                 {
                     let kin = kin(&old, &view);
                     let another = kin == Kin::Same && known == Some(crate::resource::There::Changed) && holds_other(&view);
@@ -8425,7 +8474,7 @@ impl HostHeap {
                     && let Some(after) = pre_begun.unwrap_or_else(|| begun_before(&view))
                 {
                     let kept = if shown != 0
-                        && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+                        && let Some(old) = resolve_old(shown)
                     {
                         let (_, opt_kept) = self.can_keep_previous_fast(index, (shown, &old), (key, &view), handle);
                         match opt_kept {
@@ -8568,7 +8617,7 @@ impl HostHeap {
                         || later
                             && shown_standin()
                             && shown != 0
-                            && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| is_texture_view(&old)));
+                            && resolve_old(shown).is_some_and(|old| is_texture_view(&old)));
                 let already_null = later && !self.sampler && !standin && self.is_null.contains(index);
                 // When a direct-table buffer ring slot is recycled on `for_draw = false`,
                 // `quick`/`made` are cleared so the draw re-commits it cleanly; keeping the

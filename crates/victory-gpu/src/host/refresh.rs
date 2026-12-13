@@ -1492,7 +1492,17 @@ impl Batch {
         due.retain(|(shadow, from, to)| !shadow.nothing_new_fast(*from, *to - *from));
         let mut guard_started_elapsed_us = 0u64;
         let _soft_preguarded = if !due.is_empty() {
-            let sr: Vec<(usize, usize)> = due.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
+            let sr: Vec<(usize, usize)> = due
+                .iter()
+                .filter(|r| {
+                    crate::soft::any(r.1, r.2)
+                        && !crate::watch::soft_only_settled(
+                            r.1 / crate::watch::PAGE,
+                            r.2.div_ceil(crate::watch::PAGE),
+                        )
+                })
+                .map(|r| (r.1, r.2))
+                .collect();
             if !sr.is_empty() {
                 let guard_started = track_time.then(std::time::Instant::now);
                 let guard = crate::soft::guard_views_ranges_scoped(&sr);
@@ -1613,7 +1623,12 @@ impl Batch {
             .filter_map(|s| {
                 let (at, len) = s.memory();
                 let end = at.saturating_add(len);
-                crate::soft::any(at, end).then_some((at, end))
+                (crate::soft::any(at, end)
+                    && !crate::watch::soft_only_settled(
+                        at / crate::watch::PAGE,
+                        end.div_ceil(crate::watch::PAGE),
+                    ))
+                .then_some((at, end))
             })
             .collect();
         let track_time = track_prep_timing();
@@ -1682,7 +1697,13 @@ impl Batch {
             let sr: Vec<(usize, usize)> = self
                 .refreshes
                 .iter()
-                .filter(|r| crate::soft::any(r.1, r.2))
+                .filter(|r| {
+                    crate::soft::any(r.1, r.2)
+                        && !crate::watch::soft_only_settled(
+                            r.1 / crate::watch::PAGE,
+                            r.2.div_ceil(crate::watch::PAGE),
+                        )
+                })
                 .map(|r| (r.1, r.2))
                 .collect();
             if !sr.is_empty() {

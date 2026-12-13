@@ -715,8 +715,13 @@ fn views() -> std::sync::RwLockReadGuard<'static, Views> {
 
 fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     let guard = VIEWS.write().unwrap_or_else(|e| e.into_inner());
-    VIEWS_GEN.fetch_add(1, Ordering::AcqRel);
+    VIEWS_GEN.fetch_add(1, Ordering::SeqCst);
     guard
+}
+
+#[inline]
+pub(crate) fn views_gen_unchanged(before: u64) -> bool {
+    VIEWS_GEN.load(Ordering::SeqCst) == before
 }
 
 /// The runtime made a section of `bytes` for physical pages; `committed`
@@ -1734,7 +1739,59 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
 /// [`shown_elsewhere`], with pages shown in up to `most` views (the runtime's
 /// table of streamed pages asks for all: `crate::soft`).
 pub(crate) fn shown_elsewhere_up_to(start: usize, end: usize, most: usize) -> Vec<(usize, Vec<usize>)> {
-    let v = views();
+    if start >= end || most < 2 || SHOWN_VIEW_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let first_page = start / K64;
+    let end_page = end.div_ceil(K64);
+    if SHOWN_SUBPAGE_VIEWS.load(Ordering::Acquire) == 0 && end_page <= SHOWN_MAX_PAGES {
+        let mut out = Vec::new();
+        let mut all_known = true;
+        'words: for word_idx in first_page / 64..end_page.div_ceil(64) {
+            let Some(word) = shown_word_lockfree(word_idx) else {
+                all_known = false;
+                break;
+            };
+            let bit_lo = first_page.saturating_sub(word_idx * 64);
+            let bit_hi = (end_page - word_idx * 64).min(64);
+            let mask = if bit_hi - bit_lo == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << (bit_hi - bit_lo)) - 1) << bit_lo
+            };
+            let mut bits = word & mask;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let page = (word_idx * 64 + bit) * K64;
+                match alias_known(page) {
+                    Some(Alias::Alone) => {}
+                    Some(Alias::One(other)) => {
+                        if 2 <= most {
+                            out.push((page, vec![other]));
+                        }
+                    }
+                    Some(Alias::Two(a, b)) => {
+                        if 3 <= most {
+                            out.push((page, vec![a, b]));
+                        }
+                    }
+                    Some(Alias::Many) | None => {
+                        all_known = false;
+                        break 'words;
+                    }
+                }
+            }
+        }
+        if all_known {
+            return out;
+        }
+    }
+    let _prio = HighPriorityGuard::enter();
+    shown_elsewhere_up_to_locked(&views(), start, end, most)
+}
+
+fn shown_elsewhere_up_to_locked(v: &Views, start: usize, end: usize, most: usize) -> Vec<(usize, Vec<usize>)> {
     let mut out = Vec::new();
     if start >= end || v.pages_twice == 0 {
         return out;
@@ -2523,8 +2580,57 @@ pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
 /// that touch as one: (address, bytes). Empty: nothing, or memory of another
 /// kind.
 pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 || SHOWN_VIEW_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let end = at.saturating_add(len);
-    let v = views();
+    let first_page = at / K64;
+    let end_page = end.div_ceil(K64);
+    if SHOWN_SUBPAGE_VIEWS.load(Ordering::Acquire) == 0 && end_page <= SHOWN_MAX_PAGES {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut all_words = true;
+        for word_idx in first_page / 64..end_page.div_ceil(64) {
+            let Some(word) = shown_word_lockfree(word_idx) else {
+                all_words = false;
+                break;
+            };
+            let bit_lo = first_page.saturating_sub(word_idx * 64);
+            let bit_hi = (end_page - word_idx * 64).min(64);
+            let mask = if bit_hi - bit_lo == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << (bit_hi - bit_lo)) - 1) << bit_lo
+            };
+            let mut bits = word & mask;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let run_len = (!(bits >> bit)).trailing_zeros() as usize;
+                let run_mask = if run_len == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << run_len) - 1) << bit
+                };
+                bits &= !run_mask;
+                let from = (word_idx * 64 + bit).saturating_mul(K64).max(at);
+                let to = (word_idx * 64 + bit + run_len).saturating_mul(K64).min(end);
+                if from < to {
+                    match runs.last_mut() {
+                        Some((run, bytes)) if *run + *bytes == from => *bytes += to - from,
+                        _ => runs.push((from, to - from)),
+                    }
+                }
+            }
+        }
+        if all_words {
+            return runs;
+        }
+    }
+    let _prio = HighPriorityGuard::enter();
+    shown_runs_locked(&views(), at, len)
+}
+
+fn shown_runs_locked(v: &Views, at: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back();
     let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
     let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -4087,5 +4193,79 @@ pub(crate) mod tests {
 
         views_gone(b, K64);
         views_gone(c, K64);
+    }
+
+    #[test]
+    fn shown_elsewhere_and_shown_runs_lockfree_match_views_oracle() {
+        let _one = crate::watch::one_test_at_a_time();
+        let sec = 101usize;
+        let base = 0x7_f200_0000usize;
+        let p_alone = base;
+        let p_one_a = base + 2 * K64;
+        let p_one_b = base + 10 * K64;
+        let p_two_a = base + 4 * K64;
+        let p_two_b = base + 11 * K64;
+        let p_two_c = base + 12 * K64;
+        let p_many_a = base + 6 * K64;
+        let p_many_b = base + 13 * K64;
+        let p_many_c = base + 14 * K64;
+        let p_many_d = base + 15 * K64;
+
+        replace_soft_views_batch(
+            &[],
+            &[
+                (p_alone, K64, sec, 0),
+                (p_one_a, K64, sec, K64 as u64),
+                (p_one_b, K64, sec, K64 as u64),
+                (p_two_a, K64, sec, (2 * K64) as u64),
+                (p_two_b, K64, sec, (2 * K64) as u64),
+                (p_two_c, K64, sec, (2 * K64) as u64),
+                (p_many_a, K64, sec, (3 * K64) as u64),
+                (p_many_b, K64, sec, (3 * K64) as u64),
+                (p_many_c, K64, sec, (3 * K64) as u64),
+                (p_many_d, K64, sec, (3 * K64) as u64),
+                // Adjacent page for `shown_runs` coalescing.
+                (base + 3 * K64, K64, sec, (4 * K64) as u64),
+            ],
+        );
+
+        // Warm `ALIASES` slots on the non-Many pages, then test `most = 1, 2, 3` lock-free fast path.
+        assert_eq!(alias_of(p_alone), Alias::Alone);
+        assert_eq!(alias_of(p_one_a), Alias::One(p_one_b));
+        assert!(matches!(alias_of(p_two_a), Alias::Two(_, _)));
+        assert_eq!(alias_of(base + 3 * K64), Alias::Alone);
+
+        for (q_start, q_end) in [
+            (base + 128, base + 5 * K64 - 64),
+            (base + K64, base + 5 * K64 + 100),
+            (base + 7 * K64, base + 9 * K64),
+        ] {
+            for most in [1usize, 2, 3, usize::MAX] {
+                let got = shown_elsewhere_up_to(q_start, q_end, most);
+                let oracle = shown_elsewhere_up_to_locked(&views(), q_start, q_end, most);
+                assert_eq!(got, oracle, "range {q_start:#x}..{q_end:#x} most={most}");
+            }
+        }
+        // Range touching `Alias::Many` falls back safely and still matches oracle.
+        let got_many = shown_elsewhere_up_to(base, base + 8 * K64, usize::MAX);
+        let oracle_many = shown_elsewhere_up_to_locked(&views(), base, base + 8 * K64, usize::MAX);
+        assert_eq!(got_many, oracle_many);
+
+        for (r_at, r_len) in [
+            (base + 128, 7 * K64 - 200),
+            (base + 2 * K64, 3 * K64),
+            (base + 7 * K64, 2 * K64),
+            (base + 10 * K64 + 17, 6 * K64),
+        ] {
+            assert_eq!(
+                shown_runs(r_at, r_len),
+                shown_runs_locked(&views(), r_at, r_len),
+                "shown_runs mismatch for {r_at:#x}+{r_len:#x}"
+            );
+        }
+
+        views_gone(base, 16 * K64);
+        assert!(shown_elsewhere_up_to(base, base + 16 * K64, usize::MAX).is_empty());
+        assert!(shown_runs(base, 16 * K64).is_empty());
     }
 }

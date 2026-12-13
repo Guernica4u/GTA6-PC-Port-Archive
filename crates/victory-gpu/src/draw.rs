@@ -7411,20 +7411,22 @@ impl State {
         None
     }
 
-    /// [`State::constants_in_place`] without port 5 (shaders read constant
-    /// buffers through constant buffer views): every constant buffer the
-    /// table names is in title memory in place and on 256 bytes, so the view
-    /// `table_entry`'s mirror makes in the title's slot is the host's as
-    /// well, read where the title wrote it when the list runs (the title's
-    /// constant ring is written once per allocation, and a page is used
-    /// again only after the card is past it). With the title's constant
-    /// buffers put on 256 bytes (`VICTORY_TITLE_CBV_ALIGN`, the loader),
-    /// most tables with constant buffers stay direct; without, the few on
-    /// 256 bytes by chance do.
-    fn constants_direct(
-        &self,
+    /// Shared CBV-slot verification loop for [`Self::constants_direct`] and
+    /// [`Self::constants_in_place`].
+    fn verify_constant_slots(
+        &mut self,
         group: &TableGroup,
         resolved: Option<(u64, &'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)>,
+        copies_stamp: u64,
+        require_twin: bool,
+        mut commit: impl FnMut(
+            &crate::descriptor::host::HostHeap,
+            u32,
+            u64,
+            u64,
+            u32,
+            &crate::shadow::Shadow,
+        ) -> Result<(), crate::port_cbv::Afresh>,
     ) -> Result<(), crate::port_cbv::Afresh> {
         use crate::port_cbv::Afresh;
         if !group.indexed.is_empty() {
@@ -7433,9 +7435,13 @@ impl State {
         let Some((table, heap, host)) = resolved.filter(|(_, h, _)| !h.samplers()) else {
             return Err(Afresh::Heap);
         };
+        let heap_ptr = (std::ptr::from_ref(heap) as usize) | usize::from(require_twin);
         for &table_offset_dwords in &group.cbv_dwords {
             let handle = table + u64::from(table_offset_dwords) * 4;
-            let Some(index) = heap.index(handle).filter(|&i| i < host.count()) else {
+            let Some(index) = heap
+                .index(handle)
+                .filter(|&i| i < host.count() && (!require_twin || host.has_twin(i)))
+            else {
                 return Err(Afresh::Slot);
             };
             // SAFETY: descriptor slot in title memory, as `descriptor::view` reads it.
@@ -7454,29 +7460,57 @@ impl State {
             } else {
                 0
             };
+            // Fast hit: this list already verified this slot+record at the current
+            // shadow-copies epoch and the host slot still shows it.
+            if self.cbv_verified.hit(heap_ptr, index, key, copies_stamp) && host.made_from(index, words) {
+                continue;
+            }
             // (The copy lent, `crate::shadow::find_with`.)
             let fits = crate::shadow::find_with(address, u64::from(size), |shadow| {
                 if !shadow.in_place() {
                     Err(Afresh::NotInPlace)
                 } else {
-                    let gpu = shadow.gpu(address);
-                    if !gpu.is_multiple_of(256) {
-                        Err(Afresh::Unaligned)
-                    } else if !host.shows_or_unmade_key(index, key, &shadow.buffer) {
-                        Err(Afresh::Stale)
-                    } else {
-                        // Commit the direct CBV slot right here while we hold
-                        // `(gpu, &shadow.buffer)` so `table_entry` immediately
-                        // hits `host.made_from` instead of repeating `view_at`
-                        // + `find_with` + staged `CopyDescriptorsSimple`.
-                        host.commit_direct_cbv_key(index, key, address, size, gpu, &shadow.buffer);
-                        Ok(())
-                    }
+                    commit(host, index, key, address, size, shadow)
                 }
             });
             fits.unwrap_or(Err(Afresh::NotInPlace))?;
+            self.cbv_verified.note(heap_ptr, index, key, copies_stamp);
         }
         Ok(())
+    }
+
+    /// [`State::constants_in_place`] without port 5 (shaders read constant
+    /// buffers through constant buffer views): every constant buffer the
+    /// table names is in title memory in place and on 256 bytes, so the view
+    /// `table_entry`'s mirror makes in the title's slot is the host's as
+    /// well, read where the title wrote it when the list runs (the title's
+    /// constant ring is written once per allocation, and a page is used
+    /// again only after the card is past it). With the title's constant
+    /// buffers put on 256 bytes (`VICTORY_TITLE_CBV_ALIGN`, the loader),
+    /// most tables with constant buffers stay direct; without, the few on
+    /// 256 bytes by chance do.
+    fn constants_direct(
+        &mut self,
+        group: &TableGroup,
+        resolved: Option<(u64, &'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)>,
+        copies_stamp: u64,
+    ) -> Result<(), crate::port_cbv::Afresh> {
+        use crate::port_cbv::Afresh;
+        self.verify_constant_slots(group, resolved, copies_stamp, false, |host, index, key, address, size, shadow| {
+            let gpu = shadow.gpu(address);
+            if !gpu.is_multiple_of(256) {
+                Err(Afresh::Unaligned)
+            } else if !host.shows_or_unmade_key(index, key, &shadow.buffer) {
+                Err(Afresh::Stale)
+            } else {
+                // Commit the direct CBV slot right here while we hold
+                // `(gpu, &shadow.buffer)` so `table_entry` immediately
+                // hits `host.made_from` instead of repeating `view_at`
+                // + `find_with` + staged `CopyDescriptorsSimple`.
+                host.commit_direct_cbv_key(index, key, address, size, gpu, &shadow.buffer);
+                Ok(())
+            }
+        })
     }
 
     /// Whether a table holding constant buffers can keep the title's own
@@ -7496,73 +7530,31 @@ impl State {
         copies_stamp: u64,
     ) -> Result<(), crate::port_cbv::Afresh> {
         use crate::port_cbv::Afresh;
-        if !group.indexed.is_empty() {
-            return Err(Afresh::Indexed);
-        }
-        let Some((table, heap, host)) = resolved.filter(|(_, h, _)| !h.samplers()) else {
-            return Err(Afresh::Heap);
-        };
-        let heap_ptr = std::ptr::from_ref(heap) as usize;
-        for &table_offset_dwords in &group.cbv_dwords {
-            let handle = table + u64::from(table_offset_dwords) * 4;
-            let Some(index) = heap.index(handle).filter(|&i| i < host.count() && host.has_twin(i)) else {
-                return Err(Afresh::Slot);
-            };
-            // SAFETY: descriptor slot in title memory, as `descriptor::view` reads it.
-            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-            let Some((address, size)) = crate::descriptor::inline_constant(words)
-                .or_else(|| match crate::descriptor::view(handle) {
-                    Some(View::Constant(a, s)) => Some((a, s)),
-                    _ => None,
-                })
-                .filter(|&(_, size)| size > 0)
-            else {
-                return Err(Afresh::View);
-            };
-            let key = if words[0] == crate::descriptor::VIEW_TAG {
-                u64::from(words[2]) << 32 | u64::from(words[1])
+        self.verify_constant_slots(group, resolved, copies_stamp, true, |host, index, key, address, size, shadow| {
+            let offset = shadow.offset(address);
+            let width = shadow.width();
+            if !crate::descriptor::host::constant_raw_offset_fits(offset, width) {
+                Err(Afresh::Unaligned)
+            } else if !host.shows_or_unmade_key(index, key, &shadow.buffer) {
+                Err(Afresh::Stale)
             } else {
-                0
-            };
-            // Fast hit: this list already verified this slot+record in place
-            // at the current shadow-copies epoch and the host slot still shows it.
-            if self.cbv_verified.hit(heap_ptr, index, key, copies_stamp) && host.made_from(index, words) {
-                continue;
+                // Commit raw SRV twin directly here while we hold
+                // `(gpu, offset, width, &shadow.buffer)` so `table_entry`
+                // hits `host.made_from` immediately without a second
+                // `find_with`, `GetGPUVirtualAddress`/`GetDesc`, or staging copy.
+                host.commit_in_place_cbv_key(
+                    index,
+                    key,
+                    address,
+                    size,
+                    shadow.gpu(address),
+                    offset,
+                    width,
+                    &shadow.buffer,
+                );
+                Ok(())
             }
-            // (The copy lent, `crate::shadow::find_with`.)
-            let fits = crate::shadow::find_with(address, u64::from(size), |shadow| {
-                if !shadow.in_place() {
-                    Err(Afresh::NotInPlace)
-                } else {
-                    let offset = shadow.offset(address);
-                    let width = shadow.width();
-                    if !crate::descriptor::host::constant_raw_offset_fits(offset, width) {
-                        Err(Afresh::Unaligned)
-                    } else if !host.shows_or_unmade_key(index, key, &shadow.buffer) {
-                        Err(Afresh::Stale)
-                    } else {
-                        // Commit raw SRV twin directly here while we hold
-                        // `(gpu, offset, width, &shadow.buffer)` so `table_entry`
-                        // hits `host.made_from` immediately without a second
-                        // `find_with`, `GetGPUVirtualAddress`/`GetDesc`, or staging copy.
-                        host.commit_in_place_cbv_key(
-                            index,
-                            key,
-                            address,
-                            size,
-                            shadow.gpu(address),
-                            offset,
-                            width,
-                            &shadow.buffer,
-                        );
-                        Ok(())
-                    }
-                }
-            });
-            fits.unwrap_or(Err(Afresh::NotInPlace))?;
-            self.cbv_verified.note(heap_ptr, index, key, copies_stamp);
-        }
-        Ok(())
+        })
     }
 
     /// [`readable`] for the table entry at `handle`, which held `words`
@@ -7838,7 +7830,7 @@ impl State {
                 && cbv_direct()
                 && (!crate::port_cbv::on() || victory_shader::emit::raw_views() == 0)
             {
-                Some(self.constants_direct(group, group_res))
+                Some(self.constants_direct(group, group_res, copies_stamp))
             } else {
                 None
             };

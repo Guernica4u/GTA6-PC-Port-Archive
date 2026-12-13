@@ -2675,17 +2675,27 @@ impl Staging {
         // mapped: read through it, never in place, which would map them.)
         if use_copy || crate::soft::any(start, start + size) {
             return with_read(size, |tiled| {
-                let soft_copied = !through_copy() && crate::soft::all(start, start + size) && {
+                let mut streaming = (!through_copy() && crate::soft::all(start, start + size))
+                    .then(|| StreamingLevelDigests::new(&self.layout, self.first, size, last.hash.is_none()));
+                let soft_copied = if let Some(stream) = streaming.as_mut() {
                     let mut pos = 0usize;
                     crate::soft::visit_read_all(start, size, &mut |_, data, n| {
                         let dst = &mut tiled[pos..pos + n];
                         match data {
-                            Some(slice) => dst.copy_from_slice(slice),
-                            None => dst.fill(0),
+                            Some(slice) => {
+                                dst.copy_from_slice(slice);
+                                stream.feed_slice(slice);
+                            }
+                            None => {
+                                dst.fill(0);
+                                stream.feed_zeros(n);
+                            }
                         }
                         pos += n;
                     }) == Some(true)
                         && pos == size
+                } else {
+                    false
                 };
                 if !soft_copied {
                     crate::host::copy_mapped(tiled.as_mut_ptr(), self.memory, size, false);
@@ -2694,8 +2704,14 @@ impl Staging {
                 if raced_coming(last) {
                     return 0;
                 }
-                let (hash, digests) =
-                    digest_maybe_levels(&self.layout, self.first, tiled, last.hash.is_none());
+                let (hash, digests) = if soft_copied
+                    && let Some(stream) = streaming
+                {
+                    let (h, levels) = stream.finish();
+                    (h, last.hash.is_none().then_some(levels))
+                } else {
+                    digest_maybe_levels(&self.layout, self.first, tiled, last.hash.is_none())
+                };
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
@@ -3427,14 +3443,9 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     same
 }
 
-fn level_digests_inner(
-    layout: &victory_formats::texture::Layout,
-    first: u32,
-    tiled: &[u8],
-    need_whole: bool,
-) -> (Option<(Digest, bool)>, Vec<(usize, Digest)>) {
+fn mip_tail_bounds_desc(layout: &victory_formats::texture::Layout, first: u32, total_len: usize) -> Vec<usize> {
     let mut ns: Vec<usize> = Vec::new();
-    let mut last = tiled.len();
+    let mut last = total_len;
     for level in first + 1..layout.mips.len() as u32 {
         let n = layout.bytes_from(level) as usize;
         if n > 0 && n < last {
@@ -3442,6 +3453,84 @@ fn level_digests_inner(
             last = n;
         }
     }
+    ns
+}
+
+/// Computes `Digest` and optional mip-tail prefix digests incrementally as
+/// contiguous texture slices or zero gaps arrive from `soft::visit_read_all`.
+struct StreamingLevelDigests {
+    hasher: DigestHasher,
+    bounds_asc: Vec<usize>,
+    bound_idx: usize,
+    pos: usize,
+    out_asc: Vec<(usize, Digest)>,
+}
+
+impl StreamingLevelDigests {
+    fn new(layout: &victory_formats::texture::Layout, first: u32, total_len: usize, need_levels: bool) -> Self {
+        let mut bounds_asc = if need_levels {
+            mip_tail_bounds_desc(layout, first, total_len)
+        } else {
+            Vec::new()
+        };
+        bounds_asc.reverse();
+        let cap = bounds_asc.len();
+        Self {
+            hasher: DigestHasher::new(),
+            bounds_asc,
+            bound_idx: 0,
+            pos: 0,
+            out_asc: Vec::with_capacity(cap),
+        }
+    }
+
+    fn feed_slice(&mut self, bytes: &[u8]) {
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let next_bound = self.bounds_asc.get(self.bound_idx).copied().unwrap_or(usize::MAX);
+            let until = next_bound.saturating_sub(self.pos).min(bytes.len() - off);
+            if until > 0 {
+                self.hasher.update_slice(&bytes[off..off + until]);
+                self.pos += until;
+                off += until;
+            }
+            if self.pos == next_bound {
+                self.out_asc.push((next_bound, self.hasher.clone().finish().0));
+                self.bound_idx += 1;
+            }
+        }
+    }
+
+    fn feed_zeros(&mut self, mut len: usize) {
+        while len > 0 {
+            let next_bound = self.bounds_asc.get(self.bound_idx).copied().unwrap_or(usize::MAX);
+            let until = next_bound.saturating_sub(self.pos).min(len);
+            if until > 0 {
+                self.hasher.update_zeros(until);
+                self.pos += until;
+                len -= until;
+            }
+            if self.pos == next_bound {
+                self.out_asc.push((next_bound, self.hasher.clone().finish().0));
+                self.bound_idx += 1;
+            }
+        }
+    }
+
+    fn finish(mut self) -> (Digest, Vec<(usize, Digest)>) {
+        let (whole, _) = self.hasher.finish();
+        self.out_asc.reverse();
+        (whole, self.out_asc)
+    }
+}
+
+fn level_digests_inner(
+    layout: &victory_formats::texture::Layout,
+    first: u32,
+    tiled: &[u8],
+    need_whole: bool,
+) -> (Option<(Digest, bool)>, Vec<(usize, Digest)>) {
+    let ns = mip_tail_bounds_desc(layout, first, tiled.len());
     if ns.is_empty() && !need_whole {
         return (None, Vec::new());
     }
@@ -4728,5 +4817,56 @@ mod gpu_written_tests {
         }
         assert!(!naive.is_empty());
         assert_eq!(streaming, naive);
+    }
+
+    #[test]
+    fn streaming_fused_level_digests_matches_digest_maybe_levels_across_splits() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 512,
+            height: 512,
+            depth: 1,
+            mips: 10,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S_X,
+        };
+        let layout = Layout::new(&desc).unwrap();
+        let total = layout.size as usize;
+        let mut tiled = vec![0u8; total];
+        for (i, b) in tiled.iter_mut().enumerate() {
+            *b = ((i * 97 + 13) & 0xff) as u8;
+        }
+        // Punch zero gaps covering multiple mip boundaries to exercise `feed_zeros`.
+        let zero_span_a = 512..65_600;
+        let zero_span_b = (total / 2)..(total / 2 + 131_072).min(total);
+        tiled[zero_span_a.clone()].fill(0);
+        tiled[zero_span_b.clone()].fill(0);
+
+        let (expected_hash, expected_levels) = super::digest_maybe_levels(&layout, 0, &tiled, true);
+        let expected_levels = expected_levels.expect("first_time levels");
+
+        let mut stream = super::StreamingLevelDigests::new(&layout, 0, total, true);
+        let chunk_sizes = [1usize, 7, 63, 64, 65, 4093, 65_536];
+        let mut pos = 0usize;
+        let mut ci = 0usize;
+        while pos < total {
+            let take = chunk_sizes[ci % chunk_sizes.len()].min(total - pos);
+            ci += 1;
+            let end = pos + take;
+            if (pos >= zero_span_a.start && end <= zero_span_a.end)
+                || (pos >= zero_span_b.start && end <= zero_span_b.end)
+            {
+                stream.feed_zeros(take);
+            } else {
+                stream.feed_slice(&tiled[pos..end]);
+            }
+            pos = end;
+        }
+        let (got_hash, got_levels) = stream.finish();
+        assert_eq!(got_hash, expected_hash);
+        assert_eq!(got_levels, expected_levels);
     }
 }

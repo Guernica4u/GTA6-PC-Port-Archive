@@ -819,11 +819,11 @@ fn beside(unmap: &[usize], map: &[usize]) {
                                     let fg_waiting = LEFT_WAITERS.load(Ordering::Relaxed) > 0;
                                     let bg_busy = BG_UNMAP_IN_FLIGHT.load(Ordering::SeqCst) > 0;
                                     let fg_vp =
-                                        !fg_waiting && victory_gpu::watch_vp_active() && (bg_busy || qlen < 256);
+                                        !fg_waiting && victory_gpu::watch_vp_active() && (bg_busy || qlen < 64);
                                     let fault_pause = !fg_waiting
                                         && FAULT_IN_FLIGHT.load(Ordering::SeqCst) > 0
-                                        && (bg_busy || qlen < 128);
-                                    let cap_serial = cfg!(not(test)) && !fg_waiting && bg_busy && qlen < 32;
+                                        && (bg_busy || qlen < 32);
+                                    let cap_serial = cfg!(not(test)) && !fg_waiting && bg_busy && qlen < 16;
                                     fg_vp || fault_pause || cap_serial
                                 };
                                 if check_pause(queue.unmap.len()) {
@@ -1526,9 +1526,8 @@ fn leaves_batch(items: &[(usize, &Slice)]) {
     if items.is_empty() {
         return;
     }
-    for &(at, _) in items {
-        victory_gpu::title_memory_leaving(at, true);
-    }
+    let addrs: Vec<usize> = items.iter().map(|&(at, _)| at).collect();
+    victory_gpu::title_memory_leaving_batch(&addrs, true);
     let now = std::time::Instant::now();
     {
         let mut l = leaving();
@@ -3325,7 +3324,7 @@ fn prefetch_ops_windows(ops: &[RunOp], sections: &[std::sync::Arc<super::Section
     use std::sync::atomic::AtomicUsize;
     use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if FAULT_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+    if FAULT_IN_FLIGHT.load(Ordering::Acquire) >= 4 {
         return;
     }
     let total_copy_bytes: usize = ops

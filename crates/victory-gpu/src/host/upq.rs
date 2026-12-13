@@ -378,7 +378,7 @@ pub(super) fn give_back(mut slot: Slot) {
     }
 }
 
-/// Lets go of idle slots' buffers nothing sent through for a while, past 32
+/// Lets go of idle slots' buffers nothing sent through for a while, past 48
 /// MB of them (`crate::vram::trim_idle`): each is as big as the most a
 /// submission of its slot ever sent.
 pub(super) fn trim() {
@@ -394,7 +394,7 @@ pub(super) fn trim() {
             q.free.iter().map(|s| (s.bounce.as_ref().map_or(0, |b| b.1), now.saturating_sub(s.used))).collect();
         let mut out = Vec::new();
         // (Idle slots' buffers are not in use: their submissions ran.)
-        for i in crate::vram::idle_beyond(&things, 32 << 20) {
+        for i in crate::vram::idle_beyond(&things, 48 << 20) {
             if let Some((buf, gone)) = q.free[i].bounce.take() {
                 q.held -= gone;
                 crate::vram::TRIMMED[0].fetch_add(gone, Relaxed);

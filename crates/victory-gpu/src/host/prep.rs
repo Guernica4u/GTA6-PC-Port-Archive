@@ -911,6 +911,10 @@ fn run_prep(prep: &SubmissionPrep) {
                         to.saturating_sub(*from) <= MAX_R2_SPAN_BYTES
                             && !super::touches(&air, *from, *to)
                             && crate::soft::any(*from, *to)
+                            && !crate::watch::soft_only_settled(
+                                *from / crate::watch::PAGE,
+                                to.div_ceil(crate::watch::PAGE),
+                            )
                             && !shadow.nothing_new_fast(*from, *to - *from)
                     })
                     .map(|(_, from, to)| (*from, *to))

@@ -1135,10 +1135,10 @@ struct RecInner {
     /// [`Self::invalidate_indirect_sync`] invalidates per-buffer
     /// `EXECUTE_INDIRECT` synchronization (never 0).
     indirect_sync_gen: AtomicU32,
-    /// Lock-free 4-slot cache of `(resource_raw_ptr, sync_gen)` pairs that have
+    /// Lock-free 16-slot cache of `(resource_raw_ptr, sync_gen)` pairs that have
     /// already received a targeted `-> EXECUTE_INDIRECT` buffer barrier at the
     /// current `indirect_sync_gen`.
-    indirect_synced_bufs: [(AtomicUsize, AtomicU32); 4],
+    indirect_synced_bufs: [(AtomicUsize, AtomicU32); 16],
     indirect_synced_next: AtomicU8,
     /// Lock-free 4-slot cache of `(resource_raw_ptr, sync_gen)` pairs that have
     /// already received a targeted `-> COMPUTE_SHADING / SHADER_RESOURCE` buffer
@@ -1466,7 +1466,7 @@ impl RecInner {
             copy_dirty: AtomicBool::new(false),
             pfp_sync_pending: AtomicBool::new(false),
             indirect_sync_gen: AtomicU32::new(1),
-            indirect_synced_bufs: [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 4],
+            indirect_synced_bufs: [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 16],
             indirect_synced_next: AtomicU8::new(0),
             srv_synced_bufs: [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 4],
             srv_synced_next: AtomicU8::new(0),
@@ -2315,7 +2315,7 @@ impl RecInner {
         if let Some(raw) = target_raw {
             let epoch = self.indirect_sync_gen.load(Relaxed);
             if scope_covers_indirect_arg_with(scopes, copy_dirty) {
-                let idx = (self.indirect_synced_next.fetch_add(1, Relaxed) as usize) & 3;
+                let idx = (self.indirect_synced_next.fetch_add(1, Relaxed) as usize) & 15;
                 self.indirect_synced_bufs[idx].0.store(raw, Relaxed);
                 self.indirect_synced_bufs[idx].1.store(epoch, Relaxed);
             }
@@ -2588,7 +2588,7 @@ impl RecInner {
         self.pfp_sync_pending.store(false, Relaxed);
         for slot in need.iter().take(n) {
             let (_, raw) = slot.expect("populated above");
-            let idx = (self.indirect_synced_next.fetch_add(1, Relaxed) as usize) & 3;
+            let idx = (self.indirect_synced_next.fetch_add(1, Relaxed) as usize) & 15;
             self.indirect_synced_bufs[idx].0.store(raw, Relaxed);
             self.indirect_synced_bufs[idx].1.store(epoch, Relaxed);
         }

@@ -1,7 +1,7 @@
 //! Async-ripened device-local (`DEFAULT`) buffer heap pool (`VICTORY_CARD_POOL=0` disables).
 //!
 //! Card copies, upload-queue bounce buffers, and indirect scratch buffers up to
-//! [`MOST`] (`8 MiB`) are placed inside shared `ID3D12Heap` slabs (`32 MiB` on
+//! [`MOST`] (`16 MiB`) are placed inside shared `ID3D12Heap` slabs (`32 MiB` on
 //! normal GPUs, `16 MiB` when [`crate::vram::small_card::on()`]) via
 //! `CreatePlacedResource`, pre-ripened asynchronously on `victory-card-ripener`
 //! using `EnqueueMakeResident` whenever VRAM headroom stays within 75% of budget.
@@ -25,10 +25,10 @@ const SLOT: u64 = 64 << 10;
 const BLOCK_NORMAL: u64 = 32 << 20;
 /// Slab size on small-VRAM GPUs (16 MiB = 256 slots = 4 u64 words).
 const BLOCK_LIMITED: u64 = 16 << 20;
-/// Largest buffer eligible for the card pool (`8 MiB` = 128 slots).
-pub(crate) const MOST: u64 = 8 << 20;
-/// Largest power-of-two buffer placed in a normal slab (`8 MiB` = 128 slots).
-const MAX_ONE_NORMAL: u64 = 8 << 20;
+/// Largest buffer eligible for the card pool (`16 MiB` = 256 slots).
+pub(crate) const MOST: u64 = 16 << 20;
+/// Largest power-of-two buffer placed in a normal slab (`16 MiB` = 256 slots).
+const MAX_ONE_NORMAL: u64 = 16 << 20;
 /// Largest power-of-two buffer placed in a limited slab (`4 MiB` = 64 slots).
 const MAX_ONE_LIMITED: u64 = 4 << 20;
 const RIPEN_TARGET_NORMAL: usize = 1;
@@ -155,7 +155,7 @@ impl SlabBits {
     /// Reserves `n` contiguous slots (`n` in `1..=self.total`, crossing 64-slot words if needed),
     /// returning `(first_slot, fresh)` where `fresh` is true iff none of those slots were previously used.
     fn take_with_fresh(&mut self, n: usize) -> Option<(usize, bool)> {
-        if self.free < n || n == 0 || n > self.total || n > 128 {
+        if self.free < n || n == 0 || n > self.total || n > (MOST / SLOT) as usize {
             return None;
         }
         let mut cur_start = 0usize;
@@ -751,7 +751,9 @@ mod tests {
         assert_eq!(slots_for_size(4_784_128, MAX_ONE_NORMAL), Some(73));
         assert_eq!(slots_for_size(5_242_880, MAX_ONE_NORMAL), Some(80));
         assert_eq!(slots_for_size(8 << 20, MAX_ONE_NORMAL), Some(128));
-        assert_eq!(slots_for_size((8 << 20) + 1, MAX_ONE_NORMAL), None);
+        assert_eq!(slots_for_size(16 << 20, MAX_ONE_NORMAL), Some(256));
+        assert_eq!(slots_for_size((16 << 20) + 1, MAX_ONE_NORMAL), None);
+        assert_eq!(slots_for_size((4 << 20) + 1, MAX_ONE_LIMITED), None);
 
         assert!(!bits.give(128, 64));
         assert_eq!(bits.take(64), Some(128));
@@ -833,5 +835,22 @@ mod tests {
         assert_eq!(bits.take_with_fresh(16), Some((16, false)));
         // A disjoint never-used tail range is fresh (`fresh = true`).
         assert_eq!(bits.take_with_fresh(16), Some((48, true)));
+    }
+
+    #[test]
+    fn slab_bits_allocates_and_reclaims_sixteen_mib_span() {
+        let mut pack = SlabBits::new(512);
+        let big_slots = slots_for_size(16 << 20, MAX_ONE_NORMAL).expect("16 MiB fits in normal slab");
+        assert_eq!(big_slots, 256);
+        assert_eq!(pack.take_with_fresh(big_slots), Some((0, true)));
+        assert_eq!(pack.take_with_fresh(big_slots), Some((256, true)));
+        assert_eq!(pack.free, 0);
+        assert_eq!(pack.take_with_fresh(1), None);
+        assert!(!pack.give(0, big_slots));
+        assert_eq!(pack.free, 256);
+        assert_eq!(pack.take_with_fresh(big_slots), Some((0, false)));
+        assert!(!pack.give(256, big_slots));
+        assert!(pack.give(0, big_slots));
+        assert_eq!(pack.free, 512);
     }
 }

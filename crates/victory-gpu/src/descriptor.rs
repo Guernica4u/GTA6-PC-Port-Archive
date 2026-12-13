@@ -957,15 +957,16 @@ pub(crate) fn sync_heaps() {
                 host.mirror(index, start + u64::from(index) * step, false);
             }
         };
-        if make.len() < 128 {
+        if make.len() < 32 {
             run_make(&make);
         } else {
-            let jobs = make.len().div_ceil(records_a_job);
+            let make_chunk = if make.len() < 128 { 16 } else { records_a_job };
+            let jobs = make.len().div_ceil(make_chunk);
             if jobs <= 1 {
                 run_make(&make);
             } else {
                 crate::land::each_view(true, jobs, &|n| {
-                    run_make(make.chunks(records_a_job).nth(n).unwrap_or_default());
+                    run_make(make.chunks(make_chunk).nth(n).unwrap_or_default());
                 });
             }
         }
@@ -2805,6 +2806,7 @@ pub(crate) fn make_waiting_of(made: Vec<usize>) {
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut cached_heap: Option<(u64, u64, usize)> = None;
+    let mut work: Vec<(&crate::descriptor::host::HostHeap, u32, u64)> = Vec::new();
     for (resource, slots) in drained {
         for (handle, _) in slots {
             // Only if the slot still holds a view of that texture: the
@@ -2834,9 +2836,22 @@ pub(crate) fn make_waiting_of(made: Vec<usize>) {
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+                work.push((host, index, handle));
             }
         }
+    }
+    const WAITING_CHUNK: usize = 16;
+    if work.len() < 32 {
+        for &(host, index, handle) in &work {
+            host.mirror(index, handle, true);
+        }
+    } else {
+        let jobs = work.len().div_ceil(WAITING_CHUNK);
+        crate::land::each_view(true, jobs, &|n| {
+            for &(host, index, handle) in work.chunks(WAITING_CHUNK).nth(n).unwrap_or_default() {
+                host.mirror(index, handle, true);
+            }
+        });
     }
 }
 

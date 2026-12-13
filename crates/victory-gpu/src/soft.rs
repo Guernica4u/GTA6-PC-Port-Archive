@@ -1211,6 +1211,32 @@ fn clear_pending_page_for_test(page: usize) {
     }
 }
 
+fn any_stamped_in_sorted(mut pages: impl Iterator<Item = usize>) -> bool {
+    let Some(mut first) = pages.next() else {
+        return false;
+    };
+    loop {
+        let word = first / 64;
+        let mut mask = 1u64 << (first % 64);
+        let mut next_word_page = None;
+        for p in pages.by_ref() {
+            if p / 64 == word {
+                mask |= 1u64 << (p % 64);
+            } else {
+                next_word_page = Some(p);
+                break;
+            }
+        }
+        if STAMPED.word(word) & mask != 0 {
+            return true;
+        }
+        match next_word_page {
+            Some(p) => first = p,
+            None => return false,
+        }
+    }
+}
+
 /// The pages of `pages` (sorted, deduplicated page numbers) are not the table's
 /// any more: their stamps go in one batched lock acquisition.
 fn unstamp_pages(pages: &[usize]) {
@@ -1231,7 +1257,7 @@ fn unstamp_pages(pages: &[usize]) {
             while j < pages.len() && stamp_shard_index(pages[j]) == shard {
                 j += 1;
             }
-            if !pages[i..j].iter().any(|&p| STAMPED.get(p)) {
+            if !any_stamped_in_sorted(pages[i..j].iter().copied()) {
                 i = j;
                 continue;
             }
@@ -1257,7 +1283,7 @@ fn unstamp_pages(pages: &[usize]) {
             while j < by_shard.len() && by_shard[j].0 == shard {
                 j += 1;
             }
-            if !by_shard[i..j].iter().any(|&(_, p)| STAMPED.get(p)) {
+            if !any_stamped_in_sorted(by_shard[i..j].iter().map(|&(_, p)| p)) {
                 i = j;
                 continue;
             }
@@ -1306,6 +1332,15 @@ pub fn title_memory_soft_clear_bit(at: usize) {
     clear.note_cleared(SOFT.clear_was_seq_cst(at / PAGE));
 }
 
+fn collect_sorted_unique_pages(addrs: &[usize]) -> Vec<usize> {
+    let mut pages: Vec<usize> = addrs.iter().map(|&at| at / PAGE).collect();
+    if !pages.windows(2).all(|w| w[0] < w[1]) {
+        pages.sort_unstable();
+        pages.dedup();
+    }
+    pages
+}
+
 /// Batched version of [`title_memory_soft_clear_bit`] for 64 KiB page-aligned
 /// addresses, clearing all `SOFT` bits under a single [`SoftClearScope`] and a
 /// single `SeqCst` fence instead of 5 `SeqCst` atomic RMWs per page.
@@ -1313,9 +1348,7 @@ pub fn title_memory_soft_clear_bits_batch(addrs: &[usize]) {
     if addrs.is_empty() {
         return;
     }
-    let mut pages: Vec<usize> = addrs.iter().map(|&at| at / PAGE).collect();
-    pages.sort_unstable();
-    pages.dedup();
+    let pages = collect_sorted_unique_pages(addrs);
     let mut clear = SoftClearScope::begin();
     if SOFT.set_sorted_iter_no_fence(pages.iter().copied(), false) {
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -1352,9 +1385,7 @@ fn title_memory_soft_batch_impl(
     bits_already_cleared: bool,
 ) {
     if !removed.is_empty() {
-        let mut rem_pages: Vec<usize> = removed.iter().map(|&at| at / PAGE).collect();
-        rem_pages.sort_unstable();
-        rem_pages.dedup();
+        let rem_pages = collect_sorted_unique_pages(removed);
         if !bits_already_cleared {
             let mut clear = SoftClearScope::begin();
             if SOFT.set_sorted_iter_no_fence(rem_pages.iter().copied(), false) {
@@ -1372,9 +1403,7 @@ fn title_memory_soft_batch_impl(
     }
     if !added.is_empty() {
         ANY.store(true, Ordering::Release);
-        let mut add_pages: Vec<usize> = added.iter().map(|&at| at / PAGE).collect();
-        add_pages.sort_unstable();
-        add_pages.dedup();
+        let add_pages = collect_sorted_unique_pages(added);
         if !remapped_follows {
             quiet_lost(&add_pages);
         }
@@ -1572,6 +1601,48 @@ pub fn title_memory_leaving(at: usize, leaves: bool) {
     }
 }
 
+/// Batched [`title_memory_leaving`] updating `LEAVING` bits per 64-page word
+/// and adjusting `LEAVES` cleanly.
+pub fn title_memory_leaving_batch(addrs: &[usize], leaves: bool) {
+    if addrs.is_empty() {
+        return;
+    }
+    if addrs.len() == 1 {
+        title_memory_leaving(addrs[0], leaves);
+        return;
+    }
+    let pages = collect_sorted_unique_pages(addrs);
+    if leaves {
+        LEAVES.fetch_add(pages.len(), Ordering::SeqCst);
+    }
+    let mut delta = 0usize;
+    let mut idx = 0usize;
+    while idx < pages.len() {
+        let word = pages[idx] / 64;
+        let mut mask = 1u64 << (pages[idx] % 64);
+        idx += 1;
+        while idx < pages.len() && pages[idx] / 64 == word {
+            mask |= 1u64 << (pages[idx] % 64);
+            idx += 1;
+        }
+        if let Some(piece) = LEAVING.piece(word, leaves) {
+            let slot = &piece[word % WORDS];
+            if leaves {
+                let prev = slot.fetch_or(mask, Ordering::SeqCst);
+                delta += (prev & mask).count_ones() as usize;
+            } else if (slot.load(Ordering::Acquire) & mask) != 0 {
+                let prev = slot.fetch_and(!mask, Ordering::SeqCst);
+                delta += (prev & mask).count_ones() as usize;
+            }
+        } else if leaves {
+            delta += mask.count_ones() as usize;
+        }
+    }
+    if delta > 0 {
+        LEAVES.fetch_sub(delta, Ordering::SeqCst);
+    }
+}
+
 #[inline]
 pub(crate) fn leaving_any() -> bool {
     LEAVES.load(Ordering::SeqCst) != 0
@@ -1607,8 +1678,16 @@ pub fn soft_told() -> bool {
 }
 
 /// The pages bytes are coming into ([`title_memory_coming`]), each with how
-/// many writes are under way, and their bits.
-static COMING: std::sync::Mutex<std::collections::BTreeMap<usize, u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// many writes are under way, and their bits (64 shards by 1 MiB page stripe).
+const COMING_SHARDS: usize = 64;
+
+#[inline]
+fn coming_shard(page: usize) -> usize {
+    (page >> 4) & (COMING_SHARDS - 1)
+}
+
+static COMING: [std::sync::Mutex<std::collections::BTreeMap<usize, u32>>; COMING_SHARDS] =
+    [const { std::sync::Mutex::new(std::collections::BTreeMap::new()) }; COMING_SHARDS];
 static COMING_BITS: Bits = Bits::new();
 /// Monotonic counter incremented on every [`title_memory_coming`] call so
 /// texture readers can detect a DirectStorage write that started and finished
@@ -1627,6 +1706,21 @@ static COMING_RECENT: std::sync::Mutex<([(usize, usize, u64); COMING_RECENT_LEN]
 /// ([`title_memory_coming`]).
 pub struct Coming(Vec<(usize, usize)>);
 
+fn for_each_coming_shard_chunk(
+    first: usize,
+    last: usize,
+    mut f: impl FnMut(&mut std::collections::BTreeMap<usize, u32>, usize, usize),
+) {
+    let mut page = first;
+    while page < last {
+        let shard = coming_shard(page);
+        let end = ((page & !15) + 16).min(last);
+        let mut coming = COMING[shard].lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut coming, page, end);
+        page = end;
+    }
+}
+
 /// The runtime is about to write the bytes of the ranges `ranges` (address,
 /// bytes: every address that shows them) through a view of its own, which no
 /// guard sees, and tells of them once they are there. Until what this returns
@@ -1640,12 +1734,16 @@ pub fn title_memory_coming(ranges: &[(usize, usize)]) -> Coming {
         .map(|&(at, len)| (at / PAGE, at.saturating_add(len).div_ceil(PAGE)))
         .collect();
     if !ranges.is_empty() {
-        let mut coming = COMING.lock().unwrap_or_else(|e| e.into_inner());
         for &(first, last) in &ranges {
-            for page in first..last {
-                *coming.entry(page).or_default() += 1;
-                COMING_BITS.set(page, true);
-            }
+            for_each_coming_shard_chunk(first, last, |coming, lo, hi| {
+                for page in lo..hi {
+                    let count = coming.entry(page).or_default();
+                    *count += 1;
+                    if *count == 1 {
+                        COMING_BITS.set(page, true);
+                    }
+                }
+            });
         }
         let seq = COMING_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         let mut recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1660,17 +1758,18 @@ pub fn title_memory_coming(ranges: &[(usize, usize)]) -> Coming {
 
 impl Drop for Coming {
     fn drop(&mut self) {
-        let mut coming = COMING.lock().unwrap_or_else(|e| e.into_inner());
         for &(first, last) in &self.0 {
-            for page in first..last {
-                if let Some(n) = coming.get_mut(&page) {
-                    *n -= 1;
-                    if *n == 0 {
-                        coming.remove(&page);
-                        COMING_BITS.set(page, false);
+            for_each_coming_shard_chunk(first, last, |coming, lo, hi| {
+                for page in lo..hi {
+                    if let Some(n) = coming.get_mut(&page) {
+                        *n -= 1;
+                        if *n == 0 {
+                            coming.remove(&page);
+                            COMING_BITS.set(page, false);
+                        }
                     }
                 }
-            }
+            });
         }
     }
 }
@@ -2874,6 +2973,50 @@ mod preguarded_tests {
         title_memory_soft_batch(&addrs, &[]);
         assert!(soft_clear_epoch() > ep2);
         assert!(!soft_clear_unchanged(ep2));
+    }
+
+    #[test]
+    fn title_memory_leaving_batch_and_sharded_coming_cross_boundaries() {
+        let _one = crate::watch::one_test_at_a_time();
+        let base_page = 0x55_0000usize;
+        let base_addr = base_page * PAGE;
+        // Cross 16-page COMING shards and 64-page LEAVING words, with unordered duplicates.
+        let addrs = [
+            (base_page + 65) * PAGE,
+            (base_page + 1) * PAGE,
+            (base_page + 63) * PAGE,
+            (base_page + 1) * PAGE,
+            (base_page + 64) * PAGE,
+        ];
+        title_memory_leaving_batch(&addrs, true);
+        for p in [1usize, 63, 64, 65] {
+            assert!(LEAVING.get(base_page + p), "expected leaving page {p}");
+        }
+        assert!(leaving(base_addr + PAGE, base_addr + 66 * PAGE));
+        title_memory_leaving_batch(&[(base_page + 1) * PAGE, (base_page + 64) * PAGE], false);
+        assert!(!LEAVING.get(base_page + 1));
+        assert!(LEAVING.get(base_page + 63));
+        assert!(!LEAVING.get(base_page + 64));
+        assert!(LEAVING.get(base_page + 65));
+        title_memory_leaving_batch(&addrs, false);
+        assert!(!leaving(base_addr, base_addr + 70 * PAGE));
+
+        // Multi-shard COMING span across 20 pages (> 16-page shard boundary).
+        let mark = coming_seq();
+        let c1 = title_memory_coming(&[(base_addr, 20 * PAGE)]);
+        let c2 = title_memory_coming(&[(base_addr + 15 * PAGE, 4 * PAGE)]);
+        assert!(coming_since(base_addr, base_addr + 20 * PAGE, mark));
+        for p in 0..20 {
+            assert!(COMING_BITS.get(base_page + p));
+        }
+        drop(c1);
+        for p in 15..19 {
+            assert!(COMING_BITS.get(base_page + p), "refcount > 0 at {p}");
+        }
+        assert!(!COMING_BITS.get(base_page + 14));
+        assert!(!COMING_BITS.get(base_page + 19));
+        drop(c2);
+        assert!(!COMING_BITS.any_in(base_page, base_page + 20));
     }
 }
 
