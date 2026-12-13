@@ -4268,9 +4268,11 @@ fn batch_i_rsqrt_nonuniform_barriers_and_no_unroll() {
     //    Wave-0-only reduction barrier (`tid < 32 -> tid < 16`) to `8`, keeps `9`
     //    before full-group LDS read.
     {
-        let mut m = Module::default();
-        m.threads = Some([128, 1, 1]);
-        m.host_wave_min = 32;
+        let mut m = Module {
+            threads: Some([128, 1, 1]),
+            host_wave_min: 32,
+            ..Default::default()
+        };
         let i32t = m.int(32);
         let voidt = m.void();
         let lds_ty = m.array(64, i32t);
@@ -4352,8 +4354,10 @@ fn batch_i_rsqrt_nonuniform_barriers_and_no_unroll() {
     // 4. `mark_no_unroll_large_loops`: marks heavy texture/atomic loop with `!llvm.loop.unroll.disable`
     //    and writes valid bitcode containing the metadata string.
     {
-        let mut m = Module::default();
-        m.threads = Some([8, 8, 1]);
+        let mut m = Module {
+            threads: Some([8, 8, 1]),
+            ..Default::default()
+        };
         let i32t = m.int(32);
         let voidt = m.void();
         let gid_ty = m.func_ty(i32t, vec![i32t, i32t]);

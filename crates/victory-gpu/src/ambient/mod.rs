@@ -3155,7 +3155,7 @@ mod tests {
         // 4. Exterior over-bright (y=250, x=200): clamped down to <= min_top (0.8 * 4 = 3.2)!
         let clamped = unpack_r9(got_light[(250 * W + 200) as usize]);
         let cluma = 0.2126 * clamped[0] + 0.7152 * clamped[1] + 0.0722 * clamped[2];
-        assert!(cluma <= 3.25 && cluma >= 3.10, "expected clamp near 3.2, got {cluma} ({clamped:?})");
+        assert!((3.10..=3.25).contains(&cluma), "expected clamp near 3.2, got {cluma} ({clamped:?})");
         // 5. Exterior isolated firefly spike (y=309, x=213 -> x%16==5, y%16==5): suppressed below 2.5!
         let ff = unpack_r9(got_light[(309 * W + 213) as usize]);
         assert!(ff[0] < 2.5, "expected firefly suppression, got {ff:?}");

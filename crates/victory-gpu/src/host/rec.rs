@@ -3748,11 +3748,24 @@ mod tests {
     #[test]
     fn compute_rec_sanitizes_global_barriers() {
         use crate::list::groups::{Scopes, access, scopes_valid, sync};
+        use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
         let Some(host) = crate::host::host() else { return };
-        let Ok(hl) = host.new_list() else { return };
-        let rec = &hl.list;
+        let Ok(alloc) = (unsafe {
+            host.device
+                .CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_COMPUTE)
+        }) else {
+            return;
+        };
+        let Ok(raw): windows::core::Result<ID3D12GraphicsCommandList> = (unsafe {
+            host.device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None)
+        }) else {
+            return;
+        };
+        let rec = Rec::new_with(raw, true);
         if !rec.has_enhanced() {
-            hl.close();
+            // SAFETY: open command list.
+            let _ = unsafe { rec.close_now() };
             return;
         }
         assert!(rec.is_compute());
@@ -3770,7 +3783,8 @@ mod tests {
         if on() {
             assert_eq!(rec.0.held.lock().unwrap().1, Some(expected));
         }
-        hl.close();
+        // SAFETY: open compute command list being closed at end of recording.
+        assert!(unsafe { rec.close_now() }.is_ok());
         assert_eq!(host.log_messages(), None);
     }
 

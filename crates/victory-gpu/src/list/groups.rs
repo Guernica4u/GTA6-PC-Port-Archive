@@ -1101,9 +1101,9 @@ pub(crate) fn plan_with_info(
 ) -> (Plan, bool) {
     let (mut before, mut after, mut any, mut used_targets) = (Joined::default(), Joined::default(), false, false);
     let mut uav: Vec<This> = Vec::new();
-    #[cfg(feature = "diagnostics")]
+    #[cfg(all(feature = "diagnostics", not(test)))]
     let (mut item_kinds, mut tex_kinds) = (0u8, 0u8);
-    #[cfg(feature = "diagnostics")]
+    #[cfg(all(feature = "diagnostics", not(test)))]
     let mut plain_shapes: Vec<(u32, u32, u32, u32)> = Vec::new();
     for item in items {
         let (scopes, is_texture) = match item {
@@ -1117,7 +1117,7 @@ pub(crate) fn plan_with_info(
             Err(why) => return (Plan::Drain(why), false),
         };
         if enhanced {
-            #[cfg(feature = "diagnostics")]
+            #[cfg(all(feature = "diagnostics", not(test)))]
             {
                 match item {
                     Item::Global(_) => item_kinds |= 1,
@@ -1174,7 +1174,7 @@ pub(crate) fn plan_with_info(
         let ((sync_before, access_before), (sync_after, access_after)) = (before.get(), after.get());
         match valid(Scopes { sync_before, sync_after, access_before, access_after }) {
             Some(s) => {
-                #[cfg(feature = "diagnostics")]
+                #[cfg(all(feature = "diagnostics", not(test)))]
                 {
                     if item_kinds & 1 != 0 {
                         GLOBAL_BY_KIND[0].fetch_add(1, Relaxed);

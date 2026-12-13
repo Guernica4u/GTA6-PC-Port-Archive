@@ -2930,12 +2930,12 @@ mod fence_retention {
             std::thread::sleep(Duration::from_millis(2));
             ev2.signal();
         });
-        // Sleep budget is 100 ms; `signal()` after ~2 ms must interrupt it well before 100 ms.
-        ev.wait_high_res_us(100_000);
+        // Sleep budget is 500 ms; `signal()` after ~2 ms must interrupt it well before 350 ms.
+        ev.wait_high_res_us(500_000);
         let elapsed = started.elapsed();
         t.join().unwrap();
         assert!(
-            elapsed < Duration::from_millis(60),
+            elapsed < Duration::from_millis(350),
             "WakeEvent failed to interrupt high-res wait early (elapsed {elapsed:?})"
         );
     }

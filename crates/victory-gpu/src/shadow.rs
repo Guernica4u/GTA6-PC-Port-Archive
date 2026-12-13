@@ -13353,7 +13353,15 @@ mod copy_filter_tests {
             super::InFlightClaim::Waited(ok) => ok,
             super::InFlightClaim::Owner(_) => panic!("expected waiter"),
         });
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        // `slots` + `g1` already hold 2 refs; refcount reaches 3 once `waiter` takes the `existing` branch.
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while Arc::strong_count(&g1.slot) < 3 {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "timed out waiting for peer thread to enter claim_or_wait"
+            );
+            std::thread::yield_now();
+        }
         drop(g1);
         assert!(!waiter.join().unwrap());
     }

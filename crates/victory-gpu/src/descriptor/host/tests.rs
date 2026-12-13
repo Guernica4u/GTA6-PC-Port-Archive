@@ -2328,18 +2328,23 @@ fn make_listed_reuses_mirror_cache_and_constant_raw_uses_held() {
 
     // 1) `constant_raw_at` writes directly using `(offset, width)` and holds via `held`,
     //    leaving `heap.kept` untouched (zero per-slot atomic swap / retirement).
-    assert!(heap.constant_raw_at(base, &buf, gpu + 16, 16, 4096, 64, Some(&mut held)));
-    assert!(heap.kept[base as usize].load(Ordering::Acquire).is_null());
-    assert!(heap.twins[base as usize].load(Ordering::Relaxed));
-    assert_eq!(held.len(), 1);
-    // Unaligned offset or out-of-range offset must fail cleanly.
-    assert!(!heap.constant_raw_at(base + 1, &buf, gpu + 4, 4, 4096, 64, Some(&mut held)));
-    assert!(!heap.constant_raw_at(base + 1, &buf, gpu + 4096, 4096, 4096, 64, Some(&mut held)));
+    //    On headless WARP adapters without raw twins (`heap.raw == 0`), skip raw twin assertions.
+    if heap.raw > 0 {
+        assert!(heap.constant_raw_at(base, &buf, gpu + 16, 16, 4096, 64, Some(&mut held)));
+        assert!(heap.kept[base as usize].load(Ordering::Acquire).is_null());
+        assert!(heap.twins[base as usize].load(Ordering::Relaxed));
+        assert_eq!(held.len(), 1);
+        // Unaligned offset or out-of-range offset must fail cleanly.
+        assert!(!heap.constant_raw_at(base + 1, &buf, gpu + 4, 4, 4096, 64, Some(&mut held)));
+        assert!(!heap.constant_raw_at(base + 1, &buf, gpu + 4096, 4096, 4096, 64, Some(&mut held)));
+    }
 
     // 2) `constant_at_offset` uses known offset directly and holds via `held`.
     heap.constant_at_offset(base + 1, &buf, gpu + 256, 256, 256, Some(&mut held));
     assert!(heap.kept[(base + 1) as usize].load(Ordering::Acquire).is_null());
-    assert!(heap.twins[(base + 1) as usize].load(Ordering::Relaxed));
+    if !heap.twins.is_empty() {
+        assert!(heap.twins[(base + 1) as usize].load(Ordering::Relaxed));
+    }
     assert_eq!(held.len(), 1);
 
     // 3) `make_listed` populates `MirrorCache` on recording 1 and reuses it on recording 2.

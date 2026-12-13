@@ -1637,6 +1637,8 @@ struct Views {
     sweep_cursor: usize,
     /// Last frame a sweep slice ran.
     last_sweep_frame: u64,
+    /// Whether mutations publish to global [`SHAPE_COUNT`] and [`GENERATIONS_SEEN`].
+    publish_global: bool,
 }
 
 impl Views {
@@ -1651,6 +1653,14 @@ impl Views {
             shape_cap: shape_cap.min(SHAPES),
             sweep_cursor: 0,
             last_sweep_frame: 0,
+            publish_global: false,
+        }
+    }
+
+    fn global_with_shape_cap(shape_cap: usize) -> Self {
+        Self {
+            publish_global: true,
+            ..Self::with_shape_cap(shape_cap)
         }
     }
 }
@@ -1661,7 +1671,7 @@ impl Views {
 /// or shape), idle eviction, and a released resource take it alone.
 static VIEWS: std::sync::LazyLock<std::sync::RwLock<Views>> = std::sync::LazyLock::new(|| {
     let cap = if view_evict_on() { PLACED_SHAPE_CAP } else { SHAPES };
-    std::sync::RwLock::new(Views::with_shape_cap(cap))
+    std::sync::RwLock::new(Views::global_with_shape_cap(cap))
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1968,7 +1978,9 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
-        SHAPE_COUNT.store(self.shapes.len(), std::sync::atomic::Ordering::Release);
+        if self.publish_global {
+            SHAPE_COUNT.store(self.shapes.len(), std::sync::atomic::Ordering::Release);
+        }
         Some(at)
     }
 
@@ -2027,7 +2039,9 @@ impl Views {
             slot.live = false;
             slot.generation = ((old_gen + 1) & GENERATIONS).max(1);
             // (Readers without the lock see no view, as `forget` leaves it.)
-            publish_generation(idx as u32, 0);
+            if self.publish_global {
+                publish_generation(idx as u32, 0);
+            }
             self.free.push(idx as u32);
             evicted += 1;
         }
@@ -2067,7 +2081,9 @@ impl Views {
                 };
                 // Only now, with the view in place, may readers without the
                 // lock take (i, generation) for it ([`view_at`]).
-                publish_generation(i, self.list[i as usize].generation);
+                if self.publish_global {
+                    publish_generation(i, self.list[i as usize].generation);
+                }
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
