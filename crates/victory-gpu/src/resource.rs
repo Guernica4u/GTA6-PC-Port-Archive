@@ -4203,16 +4203,11 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> bool {
     let _stall = crate::StallProbe::begin("vram_evict", 0, 0);
     let sweep_began = std::time::Instant::now();
     let target_pct = u128::from(crate::vram::target_percent());
-    let high_pct = u128::from(
-        crate::vram::room_percent()
-            .saturating_sub(2)
-            .max(crate::vram::target_percent() + 3),
-    );
     let over_target = memory.is_some_and(|[budget, used, ..]| {
         budget > 0 && u128::from(used) * 100 >= u128::from(budget) * target_pct
     });
     let mut high_pressure = memory.is_some_and(|[budget, used, ..]| {
-        budget > 0 && u128::from(used) * 100 >= u128::from(budget) * high_pct
+        budget > 0 && u128::from(used) * 100 >= u128::from(budget) * (target_pct + 2)
     });
     let mut total_budget_us: u128 = if high_pressure { 5_000 } else if over_target { 4_000 } else { 2_200 };
     let evict_reserve_us: u128 = if high_pressure { 2_200 } else if over_target { 1_700 } else { 600 };

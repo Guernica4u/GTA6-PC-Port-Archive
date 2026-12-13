@@ -870,18 +870,13 @@ fn sweep() {
     static LAST_BUDGET_CHECK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static LAST_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static DRAIN_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    static LAST_POOL_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static FUTILE_DRAIN_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
     let last_full = LAST_FULL.load(Ordering::Relaxed);
-    let high_pct = crate::vram::room_percent()
-        .saturating_sub(2)
-        .max(crate::vram::target_percent() + 3);
     // (`VICTORY_VRAM_POLICY`: react with a 250–500 ms cooldown when a DXGI
     // budget-change event signals a >= 256 MiB drop while >= target or usage
-    // reaches `high_pct` (`room_percent - 2`, 91% by default), or with a 150 ms
-    // cooldown whenever textures were refused for room (`vram::has_wanted`).)
+    // reaches `target_percent + 2` (87%+), or with a 150 ms cooldown whenever
+    // textures were refused for room (`vram::has_wanted`).)
     let early_wanted = crate::vram::has_wanted() && now >= last + 150;
     let early_budget = !early_wanted
         && now < last_full + 1000
@@ -903,7 +898,7 @@ fn sweep() {
                     && budget.saturating_add(256 << 20) <= prev
                     && u128::from(used) * 100 >= u128::from(budget) * target;
                 let high_use = now >= last + 500
-                    && u128::from(used) * 100 >= u128::from(budget) * u128::from(high_pct);
+                    && u128::from(used) * 100 >= u128::from(budget) * (target + 2);
                 large_drop || high_use
             })
         };
@@ -938,20 +933,8 @@ fn sweep() {
             let memory = host().and_then(|h| h.video_memory());
             crate::pool::room(memory);
             let more_drain = crate::resource::let_go_idle(memory);
-            let released_now = crate::pool::usage().released;
-            let prev_released = LAST_POOL_RELEASED.swap(released_now, Ordering::Relaxed);
-            let near_room = memory.is_some_and(|[b, u, ..]| {
-                b > 0 && u128::from(u) * 100 >= u128::from(b) * u128::from(high_pct)
-            });
-            let continue_next = if released_now > prev_released || crate::vram::has_wanted() || near_room || !more_drain {
-                FUTILE_DRAIN_STREAK.store(0, Ordering::Relaxed);
-                more_drain
-            } else {
-                let streak = FUTILE_DRAIN_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
-                streak < 3
-            };
-            CONTINUE_DRAIN.store(continue_next, Ordering::Release);
-            if continue_next
+            CONTINUE_DRAIN.store(more_drain, Ordering::Release);
+            if more_drain
                 && !crate::vram::has_wanted()
                 && memory.is_some_and(|[b, u, ..]| u < b / 100 * (target_pct + 4))
             {
@@ -1018,20 +1001,8 @@ fn sweep() {
             crate::texture::trim_through();
         }
         let more_drain = crate::resource::let_go_idle(memory);
-        let released_now = crate::pool::usage().released;
-        let prev_released = LAST_POOL_RELEASED.swap(released_now, Ordering::Relaxed);
-        let near_room = memory.is_some_and(|[b, u, ..]| {
-            b > 0 && u128::from(u) * 100 >= u128::from(b) * u128::from(high_pct)
-        });
-        let continue_next = if released_now > prev_released || crate::vram::has_wanted() || near_room || !more_drain {
-            FUTILE_DRAIN_STREAK.store(0, Ordering::Relaxed);
-            more_drain
-        } else {
-            let streak = FUTILE_DRAIN_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
-            streak < 3
-        };
-        CONTINUE_DRAIN.store(continue_next, Ordering::Release);
-        if continue_next
+        CONTINUE_DRAIN.store(more_drain, Ordering::Release);
+        if more_drain
             && !crate::vram::has_wanted()
             && memory.is_some_and(|[b, u, ..]| u < b / 100 * (target_pct + 4))
         {

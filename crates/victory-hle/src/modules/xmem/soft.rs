@@ -921,7 +921,8 @@ fn wait_not_busy(slices: &[(usize, Option<Slice>)]) {
         let Some(at) = busy_at else {
             return;
         };
-        slow.turn(at);
+        slow.check(at);
+        wait_while_entry_busy(table_shard_index(at), at, false);
     }
 }
 
@@ -964,7 +965,8 @@ fn wait_page_not_busy(at: usize) {
                 return;
             }
         }
-        slow.turn(at);
+        slow.check(at);
+        wait_while_entry_busy(shard, at, false);
     }
 }
 
@@ -1467,12 +1469,6 @@ impl Slow {
             );
         }
     }
-
-    /// Gives the other thread a turn.
-    fn turn(&mut self, at: usize) {
-        self.check(at);
-        std::thread::yield_now();
-    }
 }
 
 static BUSY_WAIT: (std::sync::Mutex<()>, std::sync::Condvar) =
@@ -1505,14 +1501,14 @@ fn notify_busy_cleared() {
 /// Parks the caller on [`BUSY_WAIT`] until `page`'s `Entry::busy` bit clears
 /// or 10 ms elapses, eliminating `yield_now()` + `RwLock::write()` spin thrashing.
 #[inline]
-fn wait_while_entry_busy(shard: usize, page: usize) {
+fn wait_while_entry_busy(shard: usize, page: usize, stop_if_mapped: bool) {
     let wg = BUSY_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
     let _waiter = BusyWaiterGuard::enter();
     let still_busy = {
         let table = table_shard(shard);
         table
             .get(&page)
-            .is_some_and(|e| !e.mapped && e.busy.load(Ordering::SeqCst))
+            .is_some_and(|e| (!stop_if_mapped || !e.mapped) && e.busy.load(Ordering::SeqCst))
     };
     if still_busy {
         let _ = BUSY_WAIT
@@ -1536,7 +1532,7 @@ fn free_of_shard(shard: usize, pages: &[(usize, usize)]) -> TableMut {
         };
         drop(table);
         slow.check(busy);
-        wait_while_entry_busy(shard, busy);
+        wait_while_entry_busy(shard, busy, false);
     }
 }
 
@@ -2134,7 +2130,8 @@ pub(super) fn take(physical: &mut Physical, base: usize, len: usize) {
                 break table;
             };
             drop(table);
-            slow.turn(busy);
+            slow.check(busy);
+            wait_while_entry_busy(shard, busy, false);
         };
         CHANGING.set(true);
         let at: Vec<usize> = table.range(lo..hi).map(|(&at, _)| at).collect();
@@ -2704,7 +2701,7 @@ fn map_now(page: usize, write: bool) -> bool {
         }
         drop(table);
         slow.check(page);
-        wait_while_entry_busy(shard, page);
+        wait_while_entry_busy(shard, page, true);
     };
     // A view before it that could not be unmapped: once more.
     if LEAVES.load(Ordering::Acquire) != 0 && leaving().views.get(&page).is_some_and(|left| left.stays) {
