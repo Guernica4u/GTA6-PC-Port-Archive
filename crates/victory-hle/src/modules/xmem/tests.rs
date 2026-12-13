@@ -993,3 +993,90 @@ fn watched_default_blocks_alloc_below_40bit_and_free() {
     // Unaligned addresses bypass the lock and return false.
     assert!(!free_watched((at as usize + 16) as *mut c_void));
 }
+
+#[test]
+fn sharded_shown_handles_long_views_batch_updates_and_concurrency() {
+    // 72 pages > SHORT (64) to exercise both `SHOWN_LONG` and multiple 16-page shards.
+    let pages = allocate(72);
+    let slices: Vec<Slice> = {
+        let table = page_table();
+        pages.iter().map(|p| table.pages.get(p).cloned().unwrap()).collect()
+    };
+    let opt_slices: Vec<Option<Slice>> = slices.iter().cloned().map(Some).collect();
+    let long_base = 0x5000_0000_0000usize;
+    let alias_a = 0x5100_0000_0000usize;
+    let alias_b = 0x5200_0000_0000usize;
+
+    // 1. Long view (> 64 pages) + short alias on pages 15..18 (crossing a 16-page shard boundary).
+    shown_note(long_base, 72 * PAGE, &slices[0]);
+    shown_note(alias_a, 3 * PAGE, &slices[15]);
+    assert_eq!(
+        shown_of(&opt_slices[15..18], 0, 3 * PAGE),
+        vec![(long_base + 15 * PAGE, 3 * PAGE), (alias_a, 3 * PAGE)]
+    );
+
+    // 2. Batch update replacing `alias_a` with `alias_b` and promoting One -> Many -> One.
+    let changes = vec![
+        (alias_a, Some(slices[15].clone()), None),
+        (alias_b, None, Some(slices[15].clone())),
+        (alias_b + PAGE, None, Some(slices[16].clone())),
+        (alias_a + 2 * PAGE, Some(slices[17].clone()), Some(slices[15].clone())),
+    ];
+    shown_update_batch(&changes);
+    let mut got_15 = shown_of(&opt_slices[15..16], 0, PAGE);
+    got_15.sort_unstable();
+    let mut exp_15 = vec![
+        (long_base + 15 * PAGE, PAGE),
+        (alias_b, PAGE),
+        (alias_a + 2 * PAGE, PAGE),
+    ];
+    exp_15.sort_unstable();
+    assert_eq!(got_15, exp_15);
+
+    // 3. Concurrent readers and writers across distinct shards.
+    let slices_arc = Arc::new(slices.clone());
+    let mut handles = Vec::new();
+    for tid in 0..4usize {
+        let slices_ref = slices_arc.clone();
+        handles.push(std::thread::spawn(move || {
+            let base = 0x5400_0000_0000usize + tid * 0x0100_0000;
+            for iter in 0..100usize {
+                let idx = (tid * 16 + (iter % 12)) % 64;
+                let addr = base + idx * PAGE;
+                shown_note(addr, PAGE, &slices_ref[idx]);
+                let found = shown_of(&[Some(slices_ref[idx].clone())], 0, PAGE);
+                assert!(found.iter().any(|&(a, l)| a == addr && l == PAGE));
+                shown_forget(addr, PAGE, &slices_ref[idx]);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // 4. Sharded `coming_into` concurrency across 16-page shard boundaries.
+    let pages_arc = Arc::new(pages.clone());
+    let mut c_handles = Vec::new();
+    for tid in 0..4usize {
+        let pages_ref = pages_arc.clone();
+        c_handles.push(std::thread::spawn(move || {
+            for iter in 0..80usize {
+                let start_pg = (tid * 16 + (iter % 10)) % 60;
+                let g = soft::coming_into(&pages_ref[start_pg..start_pg + 4], 0, 4 * PAGE);
+                drop(g);
+            }
+        }));
+    }
+    for h in c_handles {
+        h.join().unwrap();
+    }
+
+    // Cleanup all test mappings in SHOWN.
+    shown_forget(long_base, 72 * PAGE, &slices[0]);
+    shown_forget(alias_a + PAGE, PAGE, &slices[16]);
+    shown_forget(alias_a + 2 * PAGE, PAGE, &slices[15]);
+    shown_forget(alias_b, PAGE, &slices[15]);
+    shown_forget(alias_b + PAGE, PAGE, &slices[16]);
+    assert!(shown_of(&opt_slices, 0, 72 * PAGE).is_empty());
+    assert_eq!(XMemFreePhysicalPages(72, pages.as_ptr()), 1);
+}

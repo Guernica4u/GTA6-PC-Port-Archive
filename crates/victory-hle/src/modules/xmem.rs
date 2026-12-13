@@ -953,68 +953,259 @@ struct Pages {
     pages: HashMap<usize, Slice>,
 }
 
-/// Where the title sees its pages: [`Physical::views`] the other way.
-/// Locked apart from them, and only for a moment ([`PAGES`]).
+/// Fast non-cryptographic hasher for internal integer keys `(section, index)`
+/// in [`SHOWN_SHARDS_MAP`] and [`soft`]'s sharded coming-slice maps.
 #[derive(Default)]
-struct Shown {
-    /// The addresses that show a page, by the page's section and index.
-    /// Views of more than [`SHORT`] pages are in `long`.
-    pages: HashMap<(usize, usize), Vec<usize>>,
-    /// Address, bytes, section, first page.
-    long: Vec<(usize, usize, usize, usize)>,
-}
+pub(super) struct KeyHash(u64);
 
-/// Pages of a view noted page by page in [`Shown::pages`].
-const SHORT: usize = 64;
-
-/// Taken after [`PHYSICAL`] where both are.
-static SHOWN: LazyLock<RwLock<Shown>> = LazyLock::new(Default::default);
-
-fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
-    SHOWN.write().unwrap_or_else(|e| e.into_inner())
-}
-
-impl Shown {
-    fn note(&mut self, base: usize, len: usize, slice: &Slice) {
-        let section = Arc::as_ptr(&slice.section) as usize;
-        if len / PAGE > SHORT {
-            self.long.push((base, len, section, slice.index));
-            return;
-        }
-        for k in 0..len / PAGE {
-            self.pages.entry((section, slice.index + k)).or_default().push(base + k * PAGE);
+impl std::hash::Hasher for KeyHash {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
     }
 
-    fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
-        if len / PAGE > SHORT {
-            self.long.retain(|view| view.0 != base);
-            return;
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+/// Addresses showing one physical page in [`ShownShard`]. Almost every page is
+/// shown at a single title address, so storing one inline avoids a heap `Vec`
+/// per mapped page.
+enum ShownAddrs {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl ShownAddrs {
+    #[inline]
+    fn push(&mut self, addr: usize) {
+        match self {
+            ShownAddrs::One(first) => *self = ShownAddrs::Many(vec![*first, addr]),
+            ShownAddrs::Many(v) => v.push(addr),
         }
-        let section = Arc::as_ptr(&slice.section) as usize;
-        for k in 0..len / PAGE {
-            let key = (section, slice.index + k);
-            if let Some(at) = self.pages.get_mut(&key) {
-                at.retain(|&at| at != base + k * PAGE);
-                if at.is_empty() {
-                    self.pages.remove(&key);
+    }
+
+    /// Removes every occurrence of `addr`; returns `true` if no address remains.
+    #[inline]
+    fn remove(&mut self, addr: usize) -> bool {
+        match self {
+            ShownAddrs::One(first) => *first == addr,
+            ShownAddrs::Many(v) => {
+                v.retain(|&a| a != addr);
+                match v.len() {
+                    0 => true,
+                    1 => {
+                        let only = v[0];
+                        *self = ShownAddrs::One(only);
+                        false
+                    }
+                    _ => false,
                 }
             }
         }
     }
 
-    /// Where the title sees the page at `slice`: addresses and bytes.
-    fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
+    #[inline]
+    fn push_ranges(&self, out: &mut Vec<(usize, usize)>, lo: usize, bytes: usize) {
+        match self {
+            ShownAddrs::One(at) => out.push((*at + lo, bytes)),
+            ShownAddrs::Many(v) => out.extend(v.iter().map(|&at| (at + lo, bytes))),
+        }
+    }
+
+    #[inline]
+    fn push_addrs(&self, out: &mut Vec<usize>) {
+        match self {
+            ShownAddrs::One(at) => out.push(*at),
+            ShownAddrs::Many(v) => out.extend_from_slice(v),
+        }
+    }
+}
+
+/// Pages of a view noted page by page in [`SHOWN_SHARDS_MAP`].
+const SHORT: usize = 64;
+/// Number of independent [`ShownShard`] locks (power of two).
+const SHOWN_SHARDS: usize = 64;
+const SHOWN_SHARD_MASK: usize = SHOWN_SHARDS - 1;
+
+type ShownPageMap = HashMap<(usize, usize), ShownAddrs, std::hash::BuildHasherDefault<KeyHash>>;
+
+#[repr(align(64))]
+struct ShownShard(RwLock<ShownPageMap>);
+
+/// Where the title sees its pages: [`Physical::views`] the other way.
+/// Sharded across 64 cache-line-padded `RwLock`s by 1 MiB physical chunks so
+/// DirectStorage workers (`shown_of`) and title scattered maps (`apply_aside`,
+/// `replace`) do not serialize on a single global `RwLock`. Taken after
+/// [`PHYSICAL`] where both are; never more than one shard lock held at a time.
+static SHOWN_SHARDS_MAP: LazyLock<[ShownShard; SHOWN_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| ShownShard(RwLock::new(ShownPageMap::default()))));
+
+/// Views longer than [`SHORT`] pages: `(base, bytes, section, first_page)`.
+/// Guarded by an atomic count fast-path so lookups skip the lock when empty.
+static SHOWN_LONG_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SHOWN_LONG: LazyLock<RwLock<Vec<(usize, usize, usize, usize)>>> = LazyLock::new(Default::default);
+
+#[inline]
+fn shown_shard_index(section: usize, index: usize) -> usize {
+    // 16 consecutive 64 KiB pages (1 MiB) share one shard so contiguous
+    // DirectStorage requests hit 1-2 shards while distinct chunks spread across 64.
+    let h = (section >> 6).wrapping_mul(0x9e37_79b9) ^ (index >> 4).wrapping_mul(0x85eb_ca6b);
+    (h ^ (h >> 16)) & SHOWN_SHARD_MASK
+}
+
+#[inline]
+fn shown_shard_read(shard: usize) -> RwLockReadGuard<'static, ShownPageMap> {
+    SHOWN_SHARDS_MAP[shard].0.read().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn shown_shard_write(shard: usize) -> RwLockWriteGuard<'static, ShownPageMap> {
+    SHOWN_SHARDS_MAP[shard].0.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn shown_insert_in(map: &mut ShownPageMap, key: (usize, usize), addr: usize) {
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().push(addr),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(ShownAddrs::One(addr));
+        }
+    }
+}
+
+#[inline]
+fn shown_remove_in(map: &mut ShownPageMap, key: (usize, usize), addr: usize) {
+    if let std::collections::hash_map::Entry::Occupied(mut e) = map.entry(key)
+        && e.get_mut().remove(addr)
+    {
+        e.remove();
+    }
+}
+
+fn shown_note(base: usize, len: usize, slice: &Slice) {
+    let section = Arc::as_ptr(&slice.section) as usize;
+    let pages = len / PAGE;
+    if pages > SHORT {
+        let mut long = SHOWN_LONG.write().unwrap_or_else(|e| e.into_inner());
+        long.push((base, len, section, slice.index));
+        SHOWN_LONG_COUNT.store(long.len(), Ordering::Release);
+        return;
+    }
+    let mut held: Option<(usize, RwLockWriteGuard<'static, ShownPageMap>)> = None;
+    for k in 0..pages {
+        let idx = slice.index + k;
+        let shard = shown_shard_index(section, idx);
+        if held.as_ref().is_none_or(|(s, _)| *s != shard) {
+            drop(held.take());
+            held = Some((shard, shown_shard_write(shard)));
+        }
+        shown_insert_in(&mut held.as_mut().unwrap().1, (section, idx), base + k * PAGE);
+    }
+}
+
+fn shown_forget(base: usize, len: usize, slice: &Slice) {
+    let pages = len / PAGE;
+    if pages > SHORT {
+        let mut long = SHOWN_LONG.write().unwrap_or_else(|e| e.into_inner());
+        long.retain(|view| view.0 != base);
+        SHOWN_LONG_COUNT.store(long.len(), Ordering::Release);
+        return;
+    }
+    let section = Arc::as_ptr(&slice.section) as usize;
+    let mut held: Option<(usize, RwLockWriteGuard<'static, ShownPageMap>)> = None;
+    for k in 0..pages {
+        let idx = slice.index + k;
+        let shard = shown_shard_index(section, idx);
+        if held.as_ref().is_none_or(|(s, _)| *s != shard) {
+            drop(held.take());
+            held = Some((shard, shown_shard_write(shard)));
+        }
+        shown_remove_in(&mut held.as_mut().unwrap().1, (section, idx), base + k * PAGE);
+    }
+}
+
+/// Applies a batch of single-page `(at, old, new)` changes to [`SHOWN_SHARDS_MAP`],
+/// grouping operations by shard so each touched shard is write-locked at most
+/// once while preserving each key's exact `forget`-then-`note` order.
+fn shown_update_batch(changes: &[(usize, Option<Slice>, Option<Slice>)]) {
+    if changes.is_empty() {
+        return;
+    }
+    // `(shard, orig_idx, is_note, at, section, slice_index)`
+    let mut ops: Vec<(usize, usize, bool, usize, usize, usize)> = Vec::with_capacity(changes.len() * 2);
+    for (orig_idx, (at, old, new)) in changes.iter().enumerate() {
+        if let Some(old) = old {
+            let section = Arc::as_ptr(&old.section) as usize;
+            ops.push((shown_shard_index(section, old.index), orig_idx, false, *at, section, old.index));
+        }
+        if let Some(new) = new {
+            let section = Arc::as_ptr(&new.section) as usize;
+            ops.push((shown_shard_index(section, new.index), orig_idx, true, *at, section, new.index));
+        }
+    }
+    if ops.is_empty() {
+        return;
+    }
+    ops.sort_unstable_by_key(|&(shard, orig_idx, is_note, _, _, _)| (shard, orig_idx, is_note));
+    let mut i = 0;
+    while i < ops.len() {
+        let shard = ops[i].0;
+        let mut map = shown_shard_write(shard);
+        while i < ops.len() && ops[i].0 == shard {
+            let (_, _, is_note, at, section, idx) = ops[i];
+            if is_note {
+                shown_insert_in(&mut map, (section, idx), at);
+            } else {
+                shown_remove_in(&mut map, (section, idx), at);
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Returns all title page addresses currently showing any slice in `slices`.
+fn shown_addrs_for_slices(slices: &[Slice]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(slices.len());
+    let mut held: Option<(usize, RwLockReadGuard<'static, ShownPageMap>)> = None;
+    for slice in slices {
         let section = Arc::as_ptr(&slice.section) as usize;
-        let mut out: Vec<(usize, usize)> =
-            self.pages.get(&(section, slice.index)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
-        for &(base, len, of, index) in &self.long {
-            if of == section && (index..index + len / PAGE).contains(&slice.index) {
-                out.push((base + (slice.index - index) * PAGE, PAGE));
+        let shard = shown_shard_index(section, slice.index);
+        if held.as_ref().is_none_or(|(s, _)| *s != shard) {
+            drop(held.take());
+            held = Some((shard, shown_shard_read(shard)));
+        }
+        if let Some(addrs) = held.as_ref().unwrap().1.get(&(section, slice.index)) {
+            addrs.push_addrs(&mut out);
+        }
+    }
+    drop(held);
+    if SHOWN_LONG_COUNT.load(Ordering::Acquire) != 0 {
+        let long = SHOWN_LONG.read().unwrap_or_else(|e| e.into_inner());
+        for slice in slices {
+            let section = Arc::as_ptr(&slice.section) as usize;
+            for &(base, len, of, index) in long.iter() {
+                if of == section && (index..index + len / PAGE).contains(&slice.index) {
+                    out.push(base + (slice.index - index) * PAGE);
+                }
             }
         }
-        out
     }
+    out
 }
 
 /// Whether the streaming path of 11:55 runs (`legacy`): the table of
@@ -1354,8 +1545,10 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
         let table = page_table();
         numbers.iter().filter_map(|n| table.pages.get(n)).cloned().collect()
     };
-    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
-    let mut at: Vec<(usize, usize)> = slices.iter().flat_map(|slice| shown.at(slice)).collect();
+    let mut at: Vec<(usize, usize)> = shown_addrs_for_slices(&slices)
+        .into_iter()
+        .map(|addr| (addr, PAGE))
+        .collect();
     at.sort_unstable();
     at
 }
@@ -1472,26 +1665,55 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 /// the first.
 fn shown_of(slices: &[Option<Slice>], offset: usize, len: usize) -> Vec<(usize, usize)> {
     let end = offset + len;
-    let mut pieces: Vec<(usize, usize)> = Vec::new();
-    {
-        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(slices.len());
+    let mut held: Option<(usize, RwLockReadGuard<'static, ShownPageMap>)> = None;
+    for (i, slice) in slices.iter().enumerate() {
+        let Some(slice) = slice else { continue };
+        // The bytes of this page that the write covers.
+        let lo = if i == 0 { offset } else { 0 };
+        let hi = (end - i * PAGE).min(PAGE);
+        let bytes = hi - lo;
+        let section = Arc::as_ptr(&slice.section) as usize;
+        let shard = shown_shard_index(section, slice.index);
+        if held.as_ref().is_none_or(|(s, _)| *s != shard) {
+            drop(held.take());
+            held = Some((shard, shown_shard_read(shard)));
+        }
+        if let Some(addrs) = held.as_ref().unwrap().1.get(&(section, slice.index)) {
+            addrs.push_ranges(&mut pieces, lo, bytes);
+        }
+    }
+    drop(held);
+    if SHOWN_LONG_COUNT.load(Ordering::Acquire) != 0 {
+        let long = SHOWN_LONG.read().unwrap_or_else(|e| e.into_inner());
         for (i, slice) in slices.iter().enumerate() {
             let Some(slice) = slice else { continue };
-            // The bytes of this page that the write covers.
             let lo = if i == 0 { offset } else { 0 };
             let hi = (end - i * PAGE).min(PAGE);
-            pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
+            let bytes = hi - lo;
+            let section = Arc::as_ptr(&slice.section) as usize;
+            for &(base, view_len, of, index) in long.iter() {
+                if of == section && (index..index + view_len / PAGE).contains(&slice.index) {
+                    pieces.push((base + (slice.index - index) * PAGE + lo, bytes));
+                }
+            }
         }
     }
-    pieces.sort_unstable();
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (at, bytes) in pieces {
-        match runs.last_mut() {
-            Some((start, n)) if *start + *n == at => *n += bytes,
-            _ => runs.push((at, bytes)),
+    if pieces.len() > 1 {
+        pieces.sort_unstable();
+        let mut w = 0;
+        for r in 1..pieces.len() {
+            let (at, bytes) = pieces[r];
+            if pieces[w].0 + pieces[w].1 == at {
+                pieces[w].1 += bytes;
+            } else {
+                w += 1;
+                pieces[w] = (at, bytes);
+            }
         }
+        pieces.truncate(w + 1);
     }
-    runs
+    pieces
 }
 
 /// DirectStorage has put bytes `[offset, offset + len)` of `pages` into
@@ -2931,7 +3153,7 @@ fn map_run(physical: &mut Physical, run: Vec<Op>) -> Result<(), Vec<Op>> {
             continue;
         }
         if let Some((size, shown)) = physical.views.remove(&at) {
-            shown_mut().forget(at, size, &shown);
+            shown_forget(at, size, &shown);
         }
         victory_gpu::title_memory_unmapping(at, size);
         // SAFETY: a view we mapped; it becomes a placeholder again.
@@ -2972,7 +3194,7 @@ fn map_run(physical: &mut Physical, run: Vec<Op>) -> Result<(), Vec<Op>> {
         return Err(run);
     }
     // As in `map`.
-    shown_mut().note(base, len, &slice);
+    shown_note(base, len, &slice);
     victory_gpu::title_memory_remapped(base, len);
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
@@ -3075,7 +3297,7 @@ fn prepare(physical: &mut Physical, ops: Vec<Op>) -> Vec<Op> {
         match there {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
-                    shown_mut().forget(op.at, size, &slice);
+                    shown_forget(op.at, size, &slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
@@ -3103,11 +3325,11 @@ fn prepare(physical: &mut Physical, ops: Vec<Op>) -> Vec<Op> {
 }
 
 /// The pages mapped by `done` are told: where their pages are seen
-/// ([`Shown`]), and the GPU side (as in `map`). Under the change of mapping.
+/// ([`SHOWN_SHARDS_MAP`]), and the GPU side (as in `map`). Under the change of mapping.
 fn tell(done: &[(Op, bool)]) {
     for (op, done) in done {
         if let (Some(slice), true) = (&op.slice, *done) {
-            shown_mut().note(op.at, PAGE, slice);
+            shown_note(op.at, PAGE, slice);
             victory_gpu::title_memory_remapped(op.at, PAGE);
             victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
         }
@@ -3152,7 +3374,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.
-    shown_mut().note(base, len, &slice);
+    shown_note(base, len, &slice);
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
@@ -3333,7 +3555,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
-        shown_mut().forget(at, size, &slice);
+        shown_forget(at, size, &slice);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
             victory_gpu::title_memory_splitting(at, size);

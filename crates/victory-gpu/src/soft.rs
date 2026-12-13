@@ -130,6 +130,19 @@ impl Bits {
         }
     }
 
+    fn set_mask(&self, word: usize, mask: u64, on: bool) {
+        if mask == 0 {
+            return;
+        }
+        if let Some(piece) = self.piece(word, on) {
+            if on {
+                piece[word % WORDS].fetch_or(mask, Ordering::SeqCst);
+            } else {
+                piece[word % WORDS].fetch_and(!mask, Ordering::SeqCst);
+            }
+        }
+    }
+
     fn get(&self, page: usize) -> bool {
         self.word(page / 64) >> (page % 64) & 1 != 0
     }
@@ -914,26 +927,153 @@ pub fn soft_told() -> bool {
     crate::toggled!("VICTORY_SOFT_TOLD")
 }
 
-/// The pages bytes are coming into ([`title_memory_coming`]), each with how
-/// many writes are under way, and their bits.
-static COMING: std::sync::Mutex<std::collections::BTreeMap<usize, u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Sharded refcounts for pages bytes are coming into ([`title_memory_coming`]).
+/// Sharded by `page / 64` (the [`COMING_BITS`] word index) so all pages sharing
+/// a bitmask word serialize under the same shard lock: `0 -> 1` and `1 -> 0`
+/// bit transitions cannot race, contiguous runs update one `u64` mask per word,
+/// and concurrent DirectStorage workers spread cleanly across 64 cache lines.
+const COMING_SHARD_COUNT: usize = 64;
+const COMING_SHARD_MASK: usize = COMING_SHARD_COUNT - 1;
+
+type ComingMap = std::collections::HashMap<
+    usize,
+    u32,
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
+#[repr(align(64))]
+struct ComingShard(std::sync::Mutex<ComingMap>);
+
+static COMING: std::sync::LazyLock<[ComingShard; COMING_SHARD_COUNT]> =
+    std::sync::LazyLock::new(|| {
+        std::array::from_fn(|_| ComingShard(std::sync::Mutex::new(ComingMap::default())))
+    });
+
 static COMING_BITS: Bits = Bits::new();
-/// Monotonic counter incremented on every [`title_memory_coming`] call so
-/// texture readers can detect a DirectStorage write that started and finished
-/// during a read without taking a lock on the common path.
+/// Published span count in [`COMING_RECENT`], monotonically updated with
+/// `fetch_max` after each slot finishes writing so texture readers can check
+/// for completed or raced DirectStorage writes completely lock-free.
 static COMING_SEQ: AtomicU64 = AtomicU64::new(0);
-/// Capacity of [`COMING_RECENT`] (power of two). Under heavy DirectStorage
-/// bursts (>3,000 requests/s) a 64-entry ring overflowed within ~20 ms and
-/// caused spurious `coming_since()` aborts on unrelated textures.
-const COMING_RECENT_LEN: usize = 1024;
+/// Next monotonic ticket into [`COMING_RECENT`] (0-based; published `seq = ticket + 1`).
+static COMING_RECENT_TICKET: AtomicU64 = AtomicU64::new(0);
+/// Capacity of [`COMING_RECENT`] (power of two). Sized at 2048 so even
+/// 10,000 req/s DirectStorage bursts give >150 ms of history before wrapping.
+const COMING_RECENT_LEN: usize = 2048;
 const COMING_RECENT_MASK: usize = COMING_RECENT_LEN - 1;
-/// Recent `(first_page, last_page, seq)` spans started by [`title_memory_coming`].
-static COMING_RECENT: std::sync::Mutex<([(usize, usize, u64); COMING_RECENT_LEN], usize)> =
-    std::sync::Mutex::new(([(0, 0, 0); COMING_RECENT_LEN], 0));
+/// Safety margin subtracted from [`COMING_RECENT_LEN`] when checking overflow
+/// so in-flight writers near the ring head cannot cause missed overlaps.
+const COMING_RECENT_SAFE_SPAN: u64 = (COMING_RECENT_LEN - 64) as u64;
+
+/// Lock-free seqlock slot holding one recently completed or raced `(first, last)`
+/// page span in [`COMING_RECENT`].
+struct RecentSlot {
+    /// Even = stable, odd = writer updating `(first, last, seq)`.
+    state: AtomicU64,
+    seq: AtomicU64,
+    first: AtomicUsize,
+    last: AtomicUsize,
+}
+
+impl RecentSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            seq: AtomicU64::new(0),
+            first: AtomicUsize::new(0),
+            last: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Recent `(first_page, last_page, seq)` spans completed by [`Coming`] drop or
+/// flagged by [`title_memory_coming_raced`].
+static COMING_RECENT: [RecentSlot; COMING_RECENT_LEN] = [const { RecentSlot::new() }; COMING_RECENT_LEN];
+
+#[inline]
+fn record_recent(first: usize, last: usize) {
+    let ticket = COMING_RECENT_TICKET.fetch_add(1, Ordering::AcqRel);
+    let seq = ticket + 1;
+    let slot = &COMING_RECENT[(ticket as usize) & COMING_RECENT_MASK];
+    loop {
+        let st = slot.state.load(Ordering::Relaxed);
+        if st & 1 == 0
+            && slot
+                .state
+                .compare_exchange_weak(st, st.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            slot.first.store(first, Ordering::Relaxed);
+            slot.last.store(last, Ordering::Relaxed);
+            slot.seq.store(seq, Ordering::Relaxed);
+            slot.state.store(st.wrapping_add(2), Ordering::Release);
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    COMING_SEQ.fetch_max(seq, Ordering::Release);
+}
+
+#[inline]
+fn coming_add_span(first: usize, last: usize) {
+    let mut page = first;
+    while page < last {
+        let word = page >> 6;
+        let word_end = ((word + 1) << 6).min(last);
+        let shard = &COMING[word & COMING_SHARD_MASK];
+        let mut map = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set_bits = 0u64;
+        for p in page..word_end {
+            let entry = map.entry(p).or_default();
+            if *entry == 0 {
+                set_bits |= 1u64 << (p & 63);
+            }
+            *entry += 1;
+        }
+        if set_bits != 0 {
+            COMING_BITS.set_mask(word, set_bits, true);
+        }
+        page = word_end;
+    }
+}
+
+#[inline]
+fn coming_sub_span(first: usize, last: usize) {
+    // Publish completion to `COMING_RECENT` strictly BEFORE clearing
+    // `COMING_BITS` so any concurrent `coming_since` check that observes the
+    // cleared bit is guaranteed to see the completed span in `COMING_RECENT`.
+    record_recent(first, last);
+    let mut page = first;
+    while page < last {
+        let word = page >> 6;
+        let word_end = ((word + 1) << 6).min(last);
+        let shard = &COMING[word & COMING_SHARD_MASK];
+        let mut map = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clear_bits = 0u64;
+        for p in page..word_end {
+            if let Some(n) = map.get_mut(&p) {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(&p);
+                    clear_bits |= 1u64 << (p & 63);
+                }
+            }
+        }
+        if clear_bits != 0 {
+            COMING_BITS.set_mask(word, clear_bits, false);
+        }
+        page = word_end;
+    }
+}
+
+enum ComingRanges {
+    Empty,
+    One(usize, usize),
+    Many(Vec<(usize, usize)>),
+}
 
 /// Bytes are being written into title memory until this goes
 /// ([`title_memory_coming`]).
-pub struct Coming(Vec<(usize, usize)>);
+pub struct Coming(ComingRanges);
 
 /// The runtime is about to write the bytes of the ranges `ranges` (address,
 /// bytes: every address that shows them) through a view of its own, which no
@@ -942,41 +1082,34 @@ pub struct Coming(Vec<(usize, usize)>);
 /// there ([`unchanged_since`]): it may hold half of them, and the telling comes
 /// after it was read, which says nothing to who asks in between.
 pub fn title_memory_coming(ranges: &[(usize, usize)]) -> Coming {
-    let ranges: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|r| r.1 > 0)
-        .map(|&(at, len)| (at / PAGE, at.saturating_add(len).div_ceil(PAGE)))
-        .collect();
-    if !ranges.is_empty() {
-        let mut coming = COMING.lock().unwrap_or_else(|e| e.into_inner());
-        for &(first, last) in &ranges {
-            for page in first..last {
-                *coming.entry(page).or_default() += 1;
-                COMING_BITS.set(page, true);
+    let mut stored = ComingRanges::Empty;
+    for &(at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let first = at / PAGE;
+        let last = at.saturating_add(len).div_ceil(PAGE);
+        coming_add_span(first, last);
+        stored = match stored {
+            ComingRanges::Empty => ComingRanges::One(first, last),
+            ComingRanges::One(f0, l0) => ComingRanges::Many(vec![(f0, l0), (first, last)]),
+            ComingRanges::Many(mut v) => {
+                v.push((first, last));
+                ComingRanges::Many(v)
             }
-        }
-        let seq = COMING_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
-        for &(first, last) in &ranges {
-            let slot = recent.1;
-            recent.0[slot] = (first, last, seq);
-            recent.1 = (slot + 1) & COMING_RECENT_MASK;
-        }
+        };
     }
-    Coming(ranges)
+    Coming(stored)
 }
 
 impl Drop for Coming {
     fn drop(&mut self) {
-        let mut coming = COMING.lock().unwrap_or_else(|e| e.into_inner());
-        for &(first, last) in &self.0 {
-            for page in first..last {
-                if let Some(n) = coming.get_mut(&page) {
-                    *n -= 1;
-                    if *n == 0 {
-                        coming.remove(&page);
-                        COMING_BITS.set(page, false);
-                    }
+        match &self.0 {
+            ComingRanges::Empty => {}
+            &ComingRanges::One(first, last) => coming_sub_span(first, last),
+            ComingRanges::Many(v) => {
+                for &(first, last) in v {
+                    coming_sub_span(first, last);
                 }
             }
         }
@@ -1002,14 +1135,10 @@ pub fn title_memory_coming_raced(at: usize, len: usize) {
     }
     let first = at / PAGE;
     let last = at.saturating_add(len).div_ceil(PAGE);
-    let seq = COMING_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-    let mut recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = recent.1;
-    recent.0[slot] = (first, last, seq);
-    recent.1 = (slot + 1) & COMING_RECENT_MASK;
+    record_recent(first, last);
 }
 
-/// Whether bytes are currently coming into `[start, end)` or began coming into
+/// Whether bytes are currently coming into `[start, end)` or completed/raced on
 /// any page of `[start, end)` after `before` ([`coming_seq`]).
 pub(crate) fn coming_since(start: usize, end: usize, before: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -1017,14 +1146,31 @@ pub(crate) fn coming_since(start: usize, end: usize, before: u64) -> bool {
         return true;
     }
     let now = COMING_SEQ.load(Ordering::Acquire);
-    if now == before {
+    if now <= before {
         return false;
     }
-    if now.saturating_sub(before) > COMING_RECENT_LEN as u64 {
+    if now - before > COMING_RECENT_SAFE_SPAN {
         return true;
     }
-    let recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    recent.0.iter().any(|&(f, l, seq)| seq > before && f < last && l > first)
+    for ticket in before..now {
+        let slot = &COMING_RECENT[(ticket as usize) & COMING_RECENT_MASK];
+        let st1 = slot.state.load(Ordering::Acquire);
+        if st1 & 1 != 0 {
+            return true;
+        }
+        let f = slot.first.load(Ordering::Relaxed);
+        let l = slot.last.load(Ordering::Relaxed);
+        let seq = slot.seq.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let st2 = slot.state.load(Ordering::Relaxed);
+        if st1 != st2 || seq != ticket + 1 {
+            return true;
+        }
+        if f < last && l > first {
+            return true;
+        }
+    }
+    false
 }
 
 /// Since the start: uploads of textures that read their memory while bytes
@@ -1779,6 +1925,68 @@ mod preguarded_tests {
         assert!(coming_since(base, base + PAGE, mark));
         assert!(!coming_since(unrelated, unrelated + PAGE, mark));
         drop(guards);
+        assert!(coming_since(base, base + PAGE, mark));
+        assert!(coming_since(base + 199 * PAGE, base + 200 * PAGE, mark));
+        assert!(!coming_since(unrelated, unrelated + PAGE, mark));
+    }
+
+    #[test]
+    fn coming_sharded_refcounts_cross_word_boundaries_and_catch_mid_read_drop() {
+        // Cross a 64-page (4 MiB) word boundary so two shards are touched.
+        let base = 0x28_0000_0000usize + 62 * PAGE;
+        let unrelated = 0x34_0000_0000usize;
+        let g1 = title_memory_coming(&[(base, 4 * PAGE)]);
+        let g2 = title_memory_coming(&[(base + PAGE, 2 * PAGE), (base + 6 * PAGE, PAGE)]);
+        // Start observing while `g1` is already live.
+        let before = coming_seq();
+        assert!(coming(base, base + 4 * PAGE));
+        assert!(coming(base + 6 * PAGE, base + 7 * PAGE));
+        // Drop `g1`: inner overlapping pages stay set because `g2` still holds them.
+        drop(g1);
+        assert!(!coming(base, base + PAGE));
+        assert!(coming(base + PAGE, base + 3 * PAGE));
+        assert!(!coming(base + 3 * PAGE, base + 4 * PAGE));
+        // `g1` dropped AFTER `before`, so `coming_since` must still catch the outer pages!
+        assert!(coming_since(base, base + PAGE, before));
+        assert!(coming_since(base + 3 * PAGE, base + 4 * PAGE, before));
+        assert!(!coming_since(unrelated, unrelated + PAGE, before));
+        drop(g2);
+        assert!(!coming(base, base + 7 * PAGE));
+        assert!(coming_since(base + 6 * PAGE, base + 7 * PAGE, before));
+        let after = coming_seq();
+        assert!(!coming_since(base, base + 7 * PAGE, after));
+    }
+
+    #[test]
+    fn coming_multithreaded_stress_leaves_zero_stale_bits() {
+        let base = 0x2c_0000_0000usize;
+        let unrelated = 0x38_0000_0000usize;
+        let threads: Vec<_> = (0..8)
+            .map(|tid| {
+                std::thread::spawn(move || {
+                    for iter in 0..250usize {
+                        let before = coming_seq();
+                        let off = ((tid * 17 + iter) % 128) * PAGE;
+                        let g = title_memory_coming(&[(base + off, 3 * PAGE)]);
+                        assert!(coming(base + off, base + off + 3 * PAGE));
+                        drop(g);
+                        assert!(coming_since(base + off, base + off + 3 * PAGE, before));
+                        if iter % 32 == 0 {
+                            let raced_before = coming_seq();
+                            title_memory_coming_raced(base + off, PAGE);
+                            assert!(coming_since(base + off, base + off + PAGE, raced_before));
+                        }
+                        let _ = coming_since(unrelated, unrelated + PAGE, before);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(!coming(base, base + 131 * PAGE));
+        let clean = coming_seq();
+        assert!(!coming_since(base, base + 131 * PAGE, clean));
     }
 }
 
