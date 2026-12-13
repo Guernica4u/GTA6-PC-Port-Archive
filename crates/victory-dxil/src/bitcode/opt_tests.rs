@@ -6578,6 +6578,63 @@ fn v52_f32_bits_finite_exp_nonpos_and_nonzero_facts() {
     m.write();
 }
 
+#[test]
+fn ashr_of_shl_preserves_sign_extension_and_folds_strictly_nonneg() {
+    let Kit { mut m, b, reads, writes, .. } = kit();
+    let k0 = m.i32(0);
+    let k1 = m.i32(1);
+    let k16 = m.i32(16);
+    let k24 = m.i32(24);
+    let k_ff = m.i32(0xFF);
+    let k_ffff = m.i32(0xFFFF);
+    let k_7f = m.i32(0x7F);
+    let k_7fff = m.i32(0x7FFF);
+
+    let raw = m.call(b, reads, vec![k0, k1]);
+
+    // 8-bit (`rx.max = 255`) and 16-bit (`rx.max = 65535`) sign extensions must stay intact
+    // because bit `bits - k - 1` (the sign bit of the shifted value) may be 1.
+    let m8 = m.bin(b, Bin::And, raw, k_ff);
+    let s8 = m.bin(b, Bin::Shl, m8, k24);
+    let ext8 = m.bin(b, Bin::AShr, s8, k24);
+
+    let m16 = m.bin(b, Bin::And, raw, k_ffff);
+    let s16 = m.bin(b, Bin::Shl, m16, k16);
+    let ext16 = m.bin(b, Bin::AShr, s16, k16);
+
+    // Strictly non-negative ranges (`rx.max = 127 < 128`, `32767 < 32768`) fold `AShr(Shl(x, k), k)` -> `x`.
+    let p7 = m.bin(b, Bin::And, raw, k_7f);
+    let sp7 = m.bin(b, Bin::Shl, p7, k24);
+    let fold8 = m.bin(b, Bin::AShr, sp7, k24);
+
+    let p15 = m.bin(b, Bin::And, raw, k_7fff);
+    let sp15 = m.bin(b, Bin::Shl, p15, k16);
+    let fold16 = m.bin(b, Bin::AShr, sp15, k16);
+
+    m.call(b, writes, vec![ext8, ext16]);
+    m.call(b, writes, vec![fold8, fold16]);
+    m.terminate(b, Term::Ret);
+
+    m.optimise(ALL);
+    let remaining_ashr: Vec<V> = m.blocks[b]
+        .body
+        .iter()
+        .copied()
+        .filter(|&id| matches!(m.insts[id as usize].op, Op::Bin(Bin::AShr, _, _)))
+        .map(V::Inst)
+        .collect();
+    assert_eq!(
+        remaining_ashr.len(),
+        2,
+        "only sign-extending 8-bit/16-bit AShr(Shl) must remain; non-negative 7-bit/15-bit must fold"
+    );
+    assert!(
+        remaining_ashr.contains(&ext8) && remaining_ashr.contains(&ext16),
+        "expected ext8 and ext16 to retain Bin::AShr"
+    );
+    m.write();
+}
+
 
 
 

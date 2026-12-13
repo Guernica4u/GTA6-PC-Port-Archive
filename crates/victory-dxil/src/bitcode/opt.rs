@@ -5027,7 +5027,7 @@ impl Module {
                             && ka == kb
                             && self
                                 .int_range(x, facts)
-                                .is_some_and(|(_, rx)| rx.max < (1u64 << (u64::from(bits) - ka)))
+                                .is_some_and(|(_, rx)| rx.max < (1u64 << (u64::from(bits) - ka - 1)))
                         {
                             return Some(x);
                         }
