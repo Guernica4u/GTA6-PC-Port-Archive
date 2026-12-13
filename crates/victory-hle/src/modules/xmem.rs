@@ -804,6 +804,9 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// A bit per page: whether [`Section::window`]'s prototype PTEs have been
+    /// pre-faulted via `PrefetchVirtualMemory`.
+    window_faulted: Box<[std::sync::atomic::AtomicU64]>,
 }
 
 impl Section {
@@ -881,6 +884,104 @@ impl Section {
         let committed = (self.committed[index / 64].load(Ordering::Acquire) >> (index % 64)) & 1 != 0;
         committed.then_some(base + index * PAGE)
     }
+
+    /// Pre-faults committed `Section::window` prototype PTEs covering
+    /// `[addr, addr + bytes)` in one batched `PrefetchVirtualMemory` call so
+    /// subsequent multi-threaded copies avoid per-4 KiB hardware soft-fault
+    /// serialization on `AddressCreationLock`.
+    fn prefetch_window_range(&self, addr: usize, bytes: usize) {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if bytes < 256 * 1024 {
+            return;
+        }
+        let Some(&base) = self.window.get() else {
+            return;
+        };
+        if base == 0 || addr < base {
+            return;
+        }
+        let rel_start = addr - base;
+        let rel_end = rel_start.saturating_add(bytes);
+        let start_page = rel_start / PAGE;
+        let end_page = rel_end.div_ceil(PAGE).min(self.pages);
+        if end_page <= start_page {
+            return;
+        }
+        let first_word = start_page / 64;
+        let last_word = end_page.div_ceil(64);
+        let mut any_needed = false;
+        for w in first_word..last_word {
+            let lo = if w == first_word { start_page % 64 } else { 0 };
+            let hi = if w + 1 == last_word {
+                let rem = end_page % 64;
+                if rem == 0 { 64 } else { rem }
+            } else {
+                64
+            };
+            let mask = (!0u64 >> (64 - (hi - lo))) << lo;
+            let committed = self.committed[w].load(Ordering::Acquire);
+            let faulted = self.window_faulted[w].load(Ordering::Acquire);
+            if (committed & !faulted & mask) != 0 {
+                any_needed = true;
+                break;
+            }
+        }
+        if !any_needed {
+            return;
+        }
+        let mut ranges: Vec<WIN32_MEMORY_RANGE_ENTRY> = Vec::new();
+        let mut page_runs: Vec<(usize, usize)> = Vec::new();
+        let mut page = start_page;
+        while page < end_page {
+            let word = page / 64;
+            let bit = 1u64 << (page % 64);
+            let need = (self.committed[word].load(Ordering::Acquire) & bit) != 0
+                && (self.window_faulted[word].load(Ordering::Acquire) & bit) == 0;
+            if !need {
+                page += 1;
+                continue;
+            }
+            let run_start = page;
+            page += 1;
+            while page < end_page {
+                let w = page / 64;
+                let b = 1u64 << (page % 64);
+                let ok = (self.committed[w].load(Ordering::Acquire) & b) != 0
+                    && (self.window_faulted[w].load(Ordering::Acquire) & b) == 0;
+                if !ok {
+                    break;
+                }
+                page += 1;
+            }
+            let run_pages = page - run_start;
+            ranges.push(WIN32_MEMORY_RANGE_ENTRY {
+                VirtualAddress: (base + run_start * PAGE) as *mut c_void,
+                NumberOfBytes: run_pages * PAGE,
+            });
+            page_runs.push((run_start, page));
+        }
+        if ranges.is_empty() {
+            return;
+        }
+        // SAFETY: every entry points inside this live permanent `MapViewOfFile`
+        // window and only covers pages verified committed above.
+        let ok = unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) } != 0;
+        if ok {
+            for (r_start, r_end) in page_runs {
+                let mut p = r_start;
+                while p < r_end {
+                    let w = p / 64;
+                    let lo = p % 64;
+                    let hi = (r_end - w * 64).min(64);
+                    let mask = (!0u64 >> (64 - (hi - lo))) << lo;
+                    self.window_faulted[w].fetch_or(mask, Ordering::Release);
+                    p = w * 64 + hi;
+                }
+            }
+        }
+    }
 }
 
 impl Section {
@@ -944,6 +1045,7 @@ impl Section {
             pages: 128,
             window: std::sync::OnceLock::new(),
             committed: (0..2).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            window_faulted: (0..2).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         }
     }
 }
@@ -1764,6 +1866,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             pages,
             window: std::sync::OnceLock::new(),
             committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            window_faulted: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         });
         sec.ensure_window();
         sec

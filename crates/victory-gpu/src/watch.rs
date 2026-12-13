@@ -355,6 +355,26 @@ fn soft_blocks_settled(first: usize, last: usize) -> bool {
     true
 }
 
+/// Whether every soft-table page currently in `[first, last)` is settled
+/// (`QUIET` and not `WAITING`), regardless of whether non-soft pages in the
+/// span are `PUBLISHED`.
+pub(crate) fn soft_only_settled(first: usize, last: usize) -> bool {
+    if last <= first {
+        return true;
+    }
+    if last - first > STAMP_MOST || !light() {
+        return false;
+    }
+    for word in first / 64..last.div_ceil(64) {
+        let of = in_word(word * 64, first, last);
+        let (table, settled) = crate::soft::table_and_settled_word(word);
+        if of & table & !settled != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// [`nothing_new_quick`] for a range the table shows in part or whole, pages
 /// `[first, last)`: `Some(true)` if bits + coarse high-water marks prove
 /// nothing changed after `ranged`; `None` if all blocks are settled/published
@@ -4127,7 +4147,9 @@ fn collect_alias_blocks_stack(block: usize, out: &mut [usize; 3]) -> Option<usiz
 #[inline]
 fn open_one_aliased_held(g: &Guards, block: usize, aliases: &[usize]) {
     g.aliased.remove(block);
-    crate::soft::view_opened_blocks(aliases);
+    if aliases.len() > 1 || crate::soft::is_soft_page(block) {
+        crate::soft::view_opened_blocks(aliases);
+    }
     if open_one_view() {
         for &other in aliases {
             g.clean.remove(other);
@@ -4250,6 +4272,37 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
                 }
                 FAULT_STREAK.set((0, 0, 0));
                 return (0, waited);
+            }
+        }
+    }
+    if max_ahead > 1
+        && g.aliased.contains(block)
+        && !FAULT_VAD.has(block)
+        && crate::inplace::alias_known(block * BLOCK) == Some(crate::inplace::Alias::Alone)
+    {
+        let mut end = block + 1;
+        let limit = block.saturating_add(max_ahead.min(16));
+        while end < limit
+            && g.protected.contains(end)
+            && !FAULT_VAD.has(end)
+            && g.aliased.contains(end)
+            && crate::inplace::alias_known(end * BLOCK) == Some(crate::inplace::Alias::Alone)
+        {
+            end += 1;
+        }
+        if end > block + 1 {
+            let clipped_end = crate::inplace::split_block_range_by_views(block, end)
+                .into_iter()
+                .next()
+                .map_or(block + 1, |(_, hi)| hi);
+            if clipped_end > block + 1 {
+                let opened_list = open_fault_run_shared(&g, block, block, clipped_end);
+                if !opened_list.is_empty() {
+                    let last_opened = opened_list.iter().map(|&(b, _)| b).max().unwrap_or(block);
+                    FAULT_STREAK.set((last_opened, 1, 1));
+                    port6_count(P6_FAULTS, 1);
+                    return (opened_list.len(), waited);
+                }
             }
         }
     }
@@ -6801,8 +6854,13 @@ fn protect_aliases_batch_with_hint(
     // any `Claims` or setting `PROTECTED` bits.
     let mut cand: Vec<usize> = Vec::with_capacity(blocks.len());
     for (pos, &block) in blocks.iter().enumerate() {
+        if (g.protected.contains(block) && g.aliased.contains(block) && !BUSY.any(block, block + 1))
+            || crate::soft::any(block * BLOCK, (block + 1) * BLOCK)
+        {
+            results[pos] = (true, true);
+            continue;
+        }
         if !PROTECTED.has(block)
-            && !crate::soft::any(block * BLOCK, (block + 1) * BLOCK)
             && (g.absent.contains(block)
                 || g.foreign.contains(block)
                 || g.left_alone(block)
@@ -7415,7 +7473,13 @@ fn table_pages_unguarded_in(
         Two(usize, usize),
         Many,
     }
+    enum QuietFast {
+        Alone(usize),
+        One(usize, usize),
+        Two(usize, usize, usize),
+    }
     let mut candidates: Vec<(usize, CandidatePeer)> = Vec::new();
+    let mut quiet_fast: Vec<(usize, QuietFast)> = Vec::new();
     for word in first / 64..last.div_ceil(64) {
         let table = crate::soft::table_word(word) & in_word(word * 64, first, last);
         if table == 0 {
@@ -7437,9 +7501,7 @@ fn table_pages_unguarded_in(
             match crate::inplace::alias_of(page) {
                 crate::inplace::Alias::Alone => {
                     if by_bits {
-                        crate::soft::note_quiet(page / BLOCK, || {
-                            crate::inplace::alias_known(page) == Some(crate::inplace::Alias::Alone)
-                        });
+                        quiet_fast.push((page / BLOCK, QuietFast::Alone(page)));
                     }
                 }
                 crate::inplace::Alias::One(other) => {
@@ -7447,10 +7509,7 @@ fn table_pages_unguarded_in(
                         quiet += 1;
                         if by_bits {
                             noted += 1;
-                            crate::soft::note_quiet(page / BLOCK, || {
-                                crate::inplace::alias_known(page) == Some(crate::inplace::Alias::One(other))
-                                    && guarded_already(other)
-                            });
+                            quiet_fast.push((page / BLOCK, QuietFast::One(page, other)));
                         }
                     } else {
                         candidates.push((page, CandidatePeer::One(other)));
@@ -7461,11 +7520,7 @@ fn table_pages_unguarded_in(
                         quiet += 1;
                         if by_bits {
                             noted += 1;
-                            crate::soft::note_quiet(page / BLOCK, || {
-                                crate::inplace::alias_known(page) == Some(crate::inplace::Alias::Two(a, b))
-                                    && guarded_already(a)
-                                    && guarded_already(b)
-                            });
+                            quiet_fast.push((page / BLOCK, QuietFast::Two(page, a, b)));
                         }
                     } else {
                         candidates.push((page, CandidatePeer::Two(a, b)));
@@ -7477,10 +7532,26 @@ fn table_pages_unguarded_in(
             }
         }
     }
+    if !quiet_fast.is_empty() {
+        crate::soft::note_quiet_batch(&quiet_fast, |check| match *check {
+            QuietFast::Alone(page) => {
+                crate::inplace::alias_known(page) == Some(crate::inplace::Alias::Alone)
+            }
+            QuietFast::One(page, other) => {
+                crate::inplace::alias_known(page) == Some(crate::inplace::Alias::One(other))
+                    && guarded_already(other)
+            }
+            QuietFast::Two(page, a, b) => {
+                crate::inplace::alias_known(page) == Some(crate::inplace::Alias::Two(a, b))
+                    && guarded_already(a)
+                    && guarded_already(b)
+            }
+        });
+    }
     // Phase 2: resolve `CandidatePeer::One` and `CandidatePeer::Two` without taking
-    // `VIEWS.read()`, and process `CandidatePeer::Many` in 16-page chunks with
-    // per-chunk `(section, phys)` key caching so waiting `VIEWS.write()` writers
-    // never stall behind long `Alias::Many` scans.
+    // `VIEWS.read()`, and process `CandidatePeer::Many` in 8-page chunks with
+    // `VIEWS_GEN`-validated `(section, phys)` key caching so waiting `VIEWS.write()`
+    // writers never stall behind long `Alias::Many` scans.
     let mut many_pages: Vec<usize> = Vec::new();
     for (page, peer) in candidates {
         let at = others.len();
@@ -7508,10 +7579,15 @@ fn table_pages_unguarded_in(
         }
         let mut peer_pool: Vec<usize> = Vec::new();
         let mut seen: Vec<ChunkKey> = Vec::with_capacity(8);
+        let mut cached_gen = u64::MAX;
         for chunk in many_pages.chunks(8) {
-            peer_pool.clear();
-            seen.clear();
             let mut cursor = crate::inplace::ViewsCursor::open();
+            let cur_gen = cursor.views_gen();
+            if cur_gen != cached_gen {
+                peer_pool.clear();
+                seen.clear();
+                cached_gen = cur_gen;
+            }
             for &page in chunk {
                 let Some(key) = cursor.phys_key(page) else {
                     continue;
@@ -7556,19 +7632,28 @@ fn table_pages_unguarded_in(
                     quiet += 1;
                     continue;
                 }
-                let (p_start, p_len) = match cached {
-                    Some(c) => c,
-                    None => {
-                        let start = peer_pool.len();
-                        cursor.peers_for_key(key, &mut peer_pool);
-                        let c = (start, peer_pool.len() - start);
-                        seen[idx].peers_cached = Some(c);
-                        c
-                    }
-                };
-                let slice = &peer_pool[p_start..p_start + p_len];
                 let at = others.len();
-                others.extend(slice.iter().copied().filter(|&o| o != page));
+                if !scan.non_soft_overflow && crate::soft::soft_clear_unchanged(soft_epoch) {
+                    others.extend(
+                        scan.non_soft[..usize::from(scan.non_soft_len)]
+                            .iter()
+                            .copied()
+                            .filter(|&o| o != page),
+                    );
+                } else {
+                    let (p_start, p_len) = match cached {
+                        Some(c) => c,
+                        None => {
+                            let start = peer_pool.len();
+                            cursor.peers_for_key(key, &mut peer_pool);
+                            let c = (start, peer_pool.len() - start);
+                            seen[idx].peers_cached = Some(c);
+                            c
+                        }
+                    };
+                    let slice = &peer_pool[p_start..p_start + p_len];
+                    others.extend(slice.iter().copied().filter(|&o| o != page));
+                }
                 if others.len() > at {
                     pages.push((page, at, others.len() - at));
                 }
@@ -7810,7 +7895,15 @@ fn guard_soft_aliases_collected(
     if port_guard() {
         let g = guards_timed_shared();
         let mut pending_pages = collect_pending(&g, &mut newly_covered, &mut quiet);
-        if !pending_pages.is_empty() {
+        if !pending_pages.is_empty() && !vp_budget_has_room() {
+            let mut deferred_open: Vec<(usize, bool, bool)> = Vec::with_capacity(pending_pages.len());
+            for &idx in &pending_pages {
+                let (page, _, _) = pages[idx];
+                deferred_open.push((page, false, false));
+            }
+            stamp_soft_written(&deferred_open);
+            written.extend(deferred_open);
+        } else if !pending_pages.is_empty() {
             let primary_block = |idx: usize| -> usize {
                 let (_, first, count) = pages[idx];
                 if count == 0 { 0 } else { others[first] / BLOCK }
@@ -7986,39 +8079,56 @@ fn guard_soft_aliases_collected(
         }
     }
     if by_bits && !newly_covered.is_empty() {
+        enum CoveredFast {
+            One(usize, usize),
+            Two(usize, usize, usize),
+        }
         let mut noted = 0u64;
+        let mut quiet_covered: Vec<(usize, CoveredFast)> = Vec::new();
         let mut multi_alias: Vec<usize> = Vec::new();
         for (page, first, count) in newly_covered {
             let slice = &others[first..first + count];
-            if count == 1 {
-                let other = slice[0];
-                crate::soft::note_quiet(page / BLOCK, || {
-                    crate::inplace::alias_known(page) == Some(crate::inplace::Alias::One(other))
-                        && guarded_for_table(other)
-                });
+            if count == 1
+                && crate::inplace::alias_known(page) == Some(crate::inplace::Alias::One(slice[0]))
+            {
+                quiet_covered.push((page / BLOCK, CoveredFast::One(page, slice[0])));
                 noted += 1;
             } else if count == 2
                 && let Some(crate::inplace::Alias::Two(a, b)) = crate::inplace::alias_known(page)
                 && ((a == slice[0] && b == slice[1]) || (a == slice[1] && b == slice[0]))
             {
-                crate::soft::note_quiet(page / BLOCK, || {
-                    crate::inplace::alias_known(page) == Some(crate::inplace::Alias::Two(a, b))
-                        && guarded_for_table(a)
-                        && guarded_for_table(b)
-                });
+                quiet_covered.push((page / BLOCK, CoveredFast::Two(page, a, b)));
                 noted += 1;
             } else {
                 multi_alias.push(page);
             }
         }
+        if !quiet_covered.is_empty() {
+            crate::soft::note_quiet_batch(&quiet_covered, |check| match *check {
+                CoveredFast::One(page, other) => {
+                    crate::inplace::alias_known(page) == Some(crate::inplace::Alias::One(other))
+                        && guarded_for_table(other)
+                }
+                CoveredFast::Two(page, a, b) => {
+                    crate::inplace::alias_known(page) == Some(crate::inplace::Alias::Two(a, b))
+                        && guarded_for_table(a)
+                        && guarded_for_table(b)
+                }
+            });
+        }
         if !multi_alias.is_empty() {
             // Keep lock order identical to `table_pages_unguarded`: open `ViewsCursor` (census read)
             // before `note_quiet` (quiet page lock), only when `> 2` aliases require census lookup,
-            // and process in 8-page chunks with per-chunk `(section, phys)` key cache so `VIEWS.write()` never starves.
+            // and process in 8-page chunks with `VIEWS_GEN`-validated key cache so `VIEWS.write()` never starves.
             let mut seen: Vec<((usize, u64), crate::inplace::KeyPeerScan, u64)> = Vec::with_capacity(8);
+            let mut cached_gen = u64::MAX;
             for chunk in multi_alias.chunks(8) {
-                seen.clear();
                 let mut cursor = crate::inplace::ViewsCursor::open();
+                let cur_gen = cursor.views_gen();
+                if cur_gen != cached_gen {
+                    seen.clear();
+                    cached_gen = cur_gen;
+                }
                 for &page in chunk {
                     let Some(key) = cursor.phys_key(page) else {
                         continue;
@@ -8787,7 +8897,6 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     }
     #[cfg(test)]
     in_flight(Step::Opening);
-    let _vp_guard = VpActiveGuard::enter();
     let unguard_one = |block: usize| {
         let mut old = 0;
         // SAFETY: a block we made read-only.
@@ -10219,8 +10328,8 @@ pub fn title_memory_soft_remapped_batch(
         t_freeing_us = t.elapsed().as_micros() as u64;
         *t = std::time::Instant::now();
     }
-    let (old_alias_pages, peer_runs) = crate::inplace::replace_soft_views_batch(unmapped_runs, views);
-    note_our_write_batch(unmapped_runs, &old_alias_pages);
+    let (_, peer_runs) = crate::inplace::replace_soft_views_batch_with(unmapped_runs, views, false);
+    note_our_write_batch(unmapped_runs, &[]);
     crate::descriptor::host::remapped_batch(unmapped_runs);
     if let Some(t) = sub_t0.as_mut() {
         t_views_us = t.elapsed().as_micros() as u64;
@@ -10586,13 +10695,21 @@ pub(crate) fn install() {
             && r.NumberParameters >= 2
             && r.ExceptionInformation[0] <= WRITE
         {
-            let soft_began = crate::host::log_hitches_on().then(std::time::Instant::now);
-            if crate::soft::fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == WRITE, r.ExceptionAddress as usize) {
-                if let Some(began) = soft_began {
-                    VEH_FAULT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    VEH_FAULT_STATS[1].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            let skip_soft = r.ExceptionInformation[0] == WRITE && {
+                let block = r.ExceptionInformation[1] / BLOCK;
+                PROTECTED.any(block, block + 1)
+                    && !crate::soft::is_soft_page(block)
+                    && active_remaps() == 0
+            };
+            if !skip_soft {
+                let soft_began = crate::host::log_hitches_on().then(std::time::Instant::now);
+                if crate::soft::fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == WRITE, r.ExceptionAddress as usize) {
+                    if let Some(began) = soft_began {
+                        VEH_FAULT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        VEH_FAULT_STATS[1].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return EXCEPTION_CONTINUE_EXECUTION;
                 }
-                return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
         // A fault of our own copies (`crate::safecopy`): whatever it is, if

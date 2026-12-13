@@ -4678,4 +4678,29 @@ mod kernel_write_tests {
         }
         assert!(PROTECTED.has(b0));
     }
+
+    #[test]
+    fn soft_only_settled_ignores_unpublished_non_soft_blocks_in_same_word() {
+        let _one = crate::watch::one_test_at_a_time();
+        let b0 = 0x7_a000usize;
+        let soft_addr = b0 * BLOCK;
+        crate::soft::title_memory_soft_batch(&[], &[soft_addr]);
+        // Non-soft neighbor `b0 + 1` is NOT published clean, yet `soft_only_settled`
+        // should become true once `b0` itself is settled (`QUIET` and not `WAITING`).
+        let mut noted = false;
+        crate::soft::note_quiet(b0, || {
+            noted = true;
+            true
+        });
+        assert!(noted);
+        assert!(crate::watch::soft_only_settled(b0, b0 + 4));
+        assert!(!crate::watch::soft_blocks_settled(b0, b0 + 4));
+
+        // Making the soft page wait/lose quietness immediately flips `soft_only_settled` to false.
+        crate::soft::view_opened(soft_addr, BLOCK);
+        assert!(!crate::watch::soft_only_settled(b0, b0 + 4));
+
+        crate::soft::title_memory_soft_batch(&[soft_addr], &[]);
+        assert!(crate::watch::soft_only_settled(b0, b0 + 4));
+    }
 }

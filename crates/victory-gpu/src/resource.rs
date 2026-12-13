@@ -1163,6 +1163,10 @@ struct Resource {
     heap: HeapProperties,
     heap_flags: u32,
     backing: Backing,
+    /// Set once a view referencing this resource enters `descriptor::VIEWS` or
+    /// `descriptor::WAITING`; allows `Resource::drop` to skip `forget_resource`
+    /// when a transient/staging resource never created table entries.
+    has_views: std::sync::atomic::AtomicBool,
     /// Textures also live on the host GPU (decision 0007); buffers do not
     /// yet. With, for a depth texture the title also writes as unordered
     /// access, the colour texture shaders write instead ([`Twin`]).
@@ -5020,6 +5024,28 @@ pub(crate) fn host_resource<'a>(
     hosted_with(this, true, |(host, _)| unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+#[cfg(all(windows, test))]
+static TEST_LIVE_RESOURCES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Notes that `this` has a view registered in `descriptor::VIEWS` / `WAITING`
+/// so `Resource::drop` knows it must run [`crate::descriptor::forget_resource`].
+#[cfg(windows)]
+pub(crate) fn mark_has_views(this: This) {
+    if this.is_null() {
+        return;
+    }
+    #[cfg(test)]
+    if !TEST_LIVE_RESOURCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(this as usize))
+    {
+        return;
+    }
+    resource(this).has_views.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// Whether `this` is a valid title resource created by this runtime.
 #[cfg(windows)]
 pub(crate) fn is_resource(this: This) -> bool {
@@ -5268,10 +5294,14 @@ fn host_texture_as(
             None => {
                 // SAFETY: the description has the host layout (checked size, same
                 // fields); the out pointer is ours.
+                let mut heap_flags = crate::host::not_resident();
+                if fills(desc) && clear_value.is_none() {
+                    heap_flags |= crate::host::not_zeroed_flag(&host.device);
+                }
                 unsafe {
                     host.device.CreateCommittedResource(
                         &heap,
-                        crate::host::not_resident(),
+                        heap_flags,
                         (&raw const d).cast(),
                         D3D12_RESOURCE_STATES(
                             crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
@@ -5512,6 +5542,7 @@ fn hand_out_resource(
         heap,
         heap_flags,
         backing,
+        has_views: std::sync::atomic::AtomicBool::new(false),
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
@@ -5551,6 +5582,11 @@ fn hand_out_resource(
         if !lazy() {
             let _ = hosted(at as This, true);
         }
+    }
+    #[cfg(all(windows, test))]
+    {
+        let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+        TEST_LIVE_RESOURCES.lock().unwrap_or_else(|e| e.into_inner()).insert(at);
     }
     #[cfg(windows)]
     if desc.dimension == BUFFER {
@@ -5630,10 +5666,19 @@ impl Drop for Resource {
             }
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget_resource(
-            std::ptr::from_ref::<Resource>(self) as usize,
-            self.desc.dimension == BUFFER,
-        );
+        if self.has_views.load(std::sync::atomic::Ordering::Acquire) {
+            crate::descriptor::forget_resource(
+                std::ptr::from_ref::<Resource>(self) as usize,
+                self.desc.dimension == BUFFER,
+            );
+        }
+        #[cfg(test)]
+        {
+            TEST_LIVE_RESOURCES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(std::ptr::from_ref::<Resource>(self) as usize));
+        }
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,

@@ -1802,8 +1802,8 @@ static SAME_CHANGED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 /// changed. Without the switch one in eight is asked, for the count alone.
 fn holds_other(view: &View) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    let n = SAME_CHANGED[0].fetch_add(1, Relaxed);
-    if !same_checked() && (cfg!(not(feature = "diagnostics")) || !n.is_multiple_of(8)) {
+    SAME_CHANGED[0].fetch_add(1, Relaxed);
+    if !same_checked() {
         return false;
     }
     let View::Placed(false, resource, desc) = view else { return false };
@@ -4857,9 +4857,6 @@ impl HostHeap {
                         keep_retries += 1;
                         continue;
                     }
-                    None if self.keep_safely(index, (shown, &old), (key, &view), handle) => {
-                        return false;
-                    }
                     None => {}
                 }
             }
@@ -5020,17 +5017,6 @@ impl HostHeap {
         let entry = SafeKeep { shown, new, handle, copy, kept, at: now, until };
         safe_kept_shard((own, index)).lock().unwrap_or_else(|e| e.into_inner()).insert((own, index), entry);
         kept
-    }
-
-    fn keep_safely(&self, index: u32, (shown, old): (u64, &View), (new, view): (u64, &View), handle: u64) -> bool {
-        if let Some(keeps) = self.keep_safely_cached(index, shown, new) {
-            return keeps;
-        }
-        let shows = self
-            .kept
-            .get(index as usize)
-            .map_or(std::ptr::null_mut(), |p| p.load(std::sync::atomic::Ordering::Acquire));
-        self.keep_safely_compute(index, (shown, old), (new, view), handle, shows)
     }
 
     /// Whether slot `index`, made from the record `shown`, keeps it by
@@ -5242,17 +5228,6 @@ impl HostHeap {
         (kin, Some(kept))
     }
 
-    /// Whether slot `index`, currently showing `old` (`shown`), can safely keep
-    /// showing `old` while `view` (`new`) waits for its upload or prior lists.
-    fn can_keep_previous(&self, index: u32, (shown, old): (u64, &View), (new, view): (u64, &View), handle: u64) -> (Kin, bool) {
-        let (kin, kept) = self.can_keep_previous_fast(index, (shown, old), (new, view), handle);
-        let kept = match kept {
-            Some(k) => k,
-            None => self.keep_safely(index, (shown, old), (new, view), handle),
-        };
-        (kin, kept)
-    }
-
     /// What slot `index` shows until the texture the record at `handle` views
     /// is shown. False: it shows it, or there is none.
     fn show_later(&self, index: u32, handle: u64) -> bool {
@@ -5297,7 +5272,7 @@ impl HostHeap {
                         keep_retries += 1;
                         continue;
                     }
-                    None => self.keep_safely(index, (shown, old), (key, &view), handle),
+                    None => false,
                 }
             } else {
                 false
@@ -8394,7 +8369,7 @@ impl HostHeap {
                                 keep_retries += 1;
                                 continue;
                             }
-                            None => self.can_keep_previous(index, (shown, &old), (key, &view), handle).1,
+                            None => false,
                         };
                         rewritten(kin, kept);
                         if kept {
@@ -8439,7 +8414,7 @@ impl HostHeap {
                                 keep_retries += 1;
                                 continue;
                             }
-                            None => self.can_keep_previous(index, (shown, &old), (key, &view), handle).1,
+                            None => false,
                         }
                     } else {
                         false

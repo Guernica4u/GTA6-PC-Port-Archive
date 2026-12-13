@@ -15,7 +15,9 @@ use super::*;
 /// Whether the table shows `at`, and whether a fault mapped it.
 fn mapped_at(at: usize) -> Option<bool> {
     let page = at - at % PAGE;
-    table_shard(table_shard_index(page)).get(&page).map(|e| e.mapped)
+    table_shard(table_shard_index(page))
+        .get(&page)
+        .map(|e| e.mapped.load(Ordering::Acquire))
 }
 
 /// One at a time: they count on the table and the views of before.
@@ -779,6 +781,7 @@ fn a_panic_leaves_nobody_waiting() {
     assert_eq!(PANIC_AT.load(Ordering::SeqCst), 0);
     scatter(cpu, &[0]);
     settled();
+    assert_eq!(STAYS_COUNT.load(Ordering::Acquire), 0);
     assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
 }
 
@@ -799,6 +802,7 @@ fn a_view_that_cannot_be_unmapped_is_untouchable_and_tried_again() {
         assert!(write_physical(&[*page], 0, &(90 + k as u64).to_le_bytes()));
     }
     let refuse = |at: usize, n: u32| REFUSED.lock().unwrap().insert(at, n);
+    assert_eq!(STAYS_COUNT.load(Ordering::Acquire), 0);
     let protection = |at: usize| {
         // SAFETY: plain data the query fills in.
         unsafe {
@@ -821,6 +825,7 @@ fn a_view_that_cannot_be_unmapped_is_untouchable_and_tried_again() {
     refuse(cpu, u32::MAX);
     scatter(cpu, &[0]);
     assert!(within(|| protection(cpu) == PAGE_NOACCESS));
+    assert!(STAYS_COUNT.load(Ordering::Acquire) >= 1);
     assert!(!victory_gpu::title_memory_there(cpu, 8));
     let second = pages[1];
     let title = std::thread::spawn(move || {
@@ -848,6 +853,7 @@ fn a_view_that_cannot_be_unmapped_is_untouchable_and_tried_again() {
     assert_eq!(copies(&[(heap as u64, 0, PAGE as u64)]), Some(true));
     scatter(cpu, &[0]);
     settled();
+    assert_eq!(STAYS_COUNT.load(Ordering::Acquire), 0);
     assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
 }
 
@@ -1267,12 +1273,14 @@ fn coalesce_views_batch_merges_contiguous_section_runs_and_splits_gaps() {
         pages: 10,
         window: std::sync::OnceLock::new(),
         committed: Box::new([]),
+        window_faulted: Box::new([]),
     });
     let sec_b = std::sync::Arc::new(Section {
         handle: 0x222usize as _,
         pages: 10,
         window: std::sync::OnceLock::new(),
         committed: Box::new([]),
+        window_faulted: Box::new([]),
     });
     // Leak one ref of each dummy section so `Section::drop` never calls `CloseHandle` on fake OS handles.
     let _ = std::sync::Arc::into_raw(sec_a.clone());
@@ -1308,12 +1316,14 @@ fn told_mapped_batch_waits_only_for_matching_active_mapping_slice_and_wakes() {
         pages: 8,
         window: std::sync::OnceLock::new(),
         committed: Box::new([]),
+        window_faulted: Box::new([]),
     });
     let sec_other = std::sync::Arc::new(Section {
         handle: std::ptr::null_mut(),
         pages: 8,
         window: std::sync::OnceLock::new(),
         committed: Box::new([]),
+        window_faulted: Box::new([]),
     });
     let slice_busy = Slice { section: sec_busy.clone(), index: 2 };
     let slice_other = Slice { section: sec_other.clone(), index: 3 };

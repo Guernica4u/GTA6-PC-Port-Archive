@@ -1153,13 +1153,18 @@ impl Batch {
         let started = (cfg!(feature = "diagnostics") || track_time).then(std::time::Instant::now);
         let copy_sum_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let tex_sum_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        // Partition `work` into soft-table spans (`soft_work`) versus non-soft
-        // spans (`ready_work`) so every soft span in the batch is pre-guarded by
-        // `soft_sr` / `_soft_preguarded` before `victory-wide-*` touches it.
+        // Partition `work` into unsettled soft-table spans (`soft_work`) versus
+        // non-soft / already-settled spans (`ready_work`) so only unsettled soft
+        // spans wait on `guard_views_ranges_scoped_inline`.
         let mut ready_work = Vec::with_capacity(work.len());
         let mut soft_work = Vec::new();
         for item in work {
-            if crate::soft::any(item.1, item.2) {
+            if crate::soft::any(item.1, item.2)
+                && !crate::watch::soft_only_settled(
+                    item.1 / crate::watch::PAGE,
+                    item.2.div_ceil(crate::watch::PAGE),
+                )
+            {
                 soft_work.push(item);
             } else {
                 ready_work.push(item);
@@ -1169,7 +1174,12 @@ impl Batch {
         let mut soft_due = Vec::new();
         for s in due {
             let (at, len) = s.memory();
-            if crate::soft::any(at, at + len) {
+            if crate::soft::any(at, at + len)
+                && !crate::watch::soft_only_settled(
+                    at / crate::watch::PAGE,
+                    (at + len).div_ceil(crate::watch::PAGE),
+                )
+            {
                 soft_due.push(s);
             } else {
                 ready_due.push(s);

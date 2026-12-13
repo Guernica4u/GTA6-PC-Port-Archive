@@ -673,6 +673,56 @@ pub(crate) fn note_quiet(page: usize, still: impl FnOnce() -> bool) {
     }
 }
 
+/// Batched [`note_quiet`] acquiring each touched `QUIET_LOCKS[stripe]` once
+/// per non-empty stripe rather than locking and fencing on every page.
+pub(crate) fn note_quiet_batch<T>(items: &[(usize, T)], mut still: impl FnMut(&T) -> bool) {
+    if items.is_empty() {
+        return;
+    }
+    if items.len() <= 2 {
+        for (page, ctx) in items {
+            note_quiet(*page, || still(ctx));
+        }
+        return;
+    }
+    struct ActiveNoteGuard(usize);
+    impl Drop for ActiveNoteGuard {
+        fn drop(&mut self) {
+            QUIET_LOCKS[self.0].active_note.fetch_sub(1, Ordering::Release);
+        }
+    }
+    thread_local! {
+        static NOTE_BUCKETS: std::cell::RefCell<Box<[Vec<usize>; QUIET_STRIPES]>> =
+            std::cell::RefCell::new(Box::new(std::array::from_fn(|_| Vec::new())));
+    }
+    NOTE_BUCKETS.with_borrow_mut(|buckets| {
+        for b in buckets.iter_mut() {
+            b.clear();
+        }
+        for (idx, (page, _)) in items.iter().enumerate() {
+            buckets[page & (QUIET_STRIPES - 1)].push(idx);
+        }
+        for (stripe, bucket) in buckets.iter_mut().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            QUIET_LOCKS[stripe].active_note.fetch_add(1, Ordering::SeqCst);
+            let _active = ActiveNoteGuard(stripe);
+            let _lock = QUIET_LOCKS[stripe].lock.lock().unwrap_or_else(|e| e.into_inner());
+            for &idx in bucket.iter() {
+                let (page, ref ctx) = items[idx];
+                if SOFT.get(page) && still(ctx) {
+                    QUIET.set(page, true);
+                }
+            }
+            bucket.clear();
+            if bucket.capacity() > 512 {
+                bucket.shrink_to(512);
+            }
+        }
+    });
+}
+
 /// `page`'s (a page number) other addresses changed (the census,
 /// `crate::inplace`): not quiet any more, if the table shows it. (A page the
 /// table does not show has no use of the bit, and gets it cleared when it

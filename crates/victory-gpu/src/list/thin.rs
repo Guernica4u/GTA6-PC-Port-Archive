@@ -70,6 +70,7 @@ pub(crate) fn wanted() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    chunk_work: u16,
     closed: bool,
     submitted: bool,
 }
@@ -93,12 +94,14 @@ impl Front {
             }
         }
         self.words.clear();
+        self.chunk_work = 0;
     }
 
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
         self.recording = Some(Arc::new(Recording::new(kind)));
+        self.chunk_work = 0;
         self.closed = false;
         self.submitted = false;
         self.put(RESET, &[pipeline as u64]);
@@ -108,6 +111,9 @@ impl Front {
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if WORK_OPS.contains(&op) {
+            self.chunk_work = self.chunk_work.saturating_add(1);
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -120,6 +126,9 @@ impl Front {
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if WORK_OPS.contains(&op) {
+            self.chunk_work = self.chunk_work.saturating_add(1);
         }
         let at = self.words.len();
         self.words.push(0);
@@ -149,6 +158,7 @@ impl Front {
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
+        let chunk_work = std::mem::replace(&mut self.chunk_work, 0);
         CHUNKS.fetch_add(1, Relaxed);
         let seq = recording.handed.fetch_add(1, Relaxed);
         // Eager `victory-ahead` threads only run for `THIN_SPLIT_CHECK`;
@@ -169,6 +179,8 @@ impl Front {
                     Some(child) => child,
                     None => {
                         inner.chunks.push_back(words);
+                        inner.chunk_work.push_back(chunk_work);
+                        inner.queued_work = inner.queued_work.saturating_add(u64::from(chunk_work));
                         if closing {
                             recording.front_closed.store(true, Release);
                         }
@@ -1153,6 +1165,10 @@ static QUEUED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 #[derive(Default)]
 struct Inner {
     chunks: VecDeque<Vec<u64>>,
+    /// Per-chunk work-op counts matching `chunks` 1:1.
+    chunk_work: VecDeque<u16>,
+    /// Total queued work ops remaining in `chunks`.
+    queued_work: u64,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -1324,16 +1340,17 @@ impl Recording {
     /// `words.clone()` or `victory-ahead` threads on normal lists). Its host
     /// lists run after this one's ([`super::join_split`]). Once per part.
     #[cfg(windows)]
-    fn split(self: &Arc<Self>, seq: u64, left: u64, current_chunk: &[u64]) {
+    fn split(self: &Arc<Self>, seq: u64, left: u64, current_chunk: &[u64], min_keep_override: Option<u64>) {
         if self.abandoned.load(Acquire) {
             return;
         }
         let part = self.part.load(Relaxed);
         let (max_parts, min_keep) = match split_parts_override() {
-            Some(p) => (p, SPLIT_KEEP_MIN),
+            Some(p) => (p, min_keep_override.unwrap_or(SPLIT_KEEP_MIN)),
             None => {
                 let p = adaptive_split_parts(left);
-                (p, if p > 2 { SPLIT_KEEP_ADAPTIVE_MIN } else { SPLIT_KEEP_MIN })
+                let default_min = if p > 2 { SPLIT_KEEP_ADAPTIVE_MIN } else { SPLIT_KEEP_MIN };
+                (p, min_keep_override.unwrap_or(default_min))
             }
         };
         if part + 1 >= max_parts {
@@ -1350,39 +1367,50 @@ impl Recording {
         if from == 0 {
             return;
         }
-        let (kept, keep_front) = {
+        let (kept, keep_front, keep_front_work, keep_front_work_sum) = {
             let mut inner = held(&self.inner);
             if inner.child.is_some() || inner.waiting_for_back || from >= inner.chunks.len() {
                 return;
             }
             let tail = inner.chunks.split_off(from);
+            let tail_work = inner.chunk_work.split_off(from);
             let kept = std::mem::take(&mut inner.kept);
             let keep_front = std::mem::replace(&mut inner.chunks, tail);
-            (kept, keep_front)
+            let keep_front_work = std::mem::replace(&mut inner.chunk_work, tail_work);
+            let keep_front_sum: u64 = keep_front_work.iter().map(|&w| u64::from(w)).sum();
+            inner.queued_work = inner.queued_work.saturating_sub(keep_front_sum);
+            (kept, keep_front, keep_front_work, keep_front_sum)
         };
         struct RestoreChunks<'a> {
             inner: &'a Mutex<Inner>,
-            saved: Option<(Vec<Vec<u64>>, VecDeque<Vec<u64>>)>,
+            saved: Option<(Vec<Vec<u64>>, VecDeque<Vec<u64>>, VecDeque<u16>, u64)>,
         }
         impl<'a> RestoreChunks<'a> {
-            fn disarm(&mut self) -> (Vec<Vec<u64>>, VecDeque<Vec<u64>>) {
+            fn disarm(&mut self) -> (Vec<Vec<u64>>, VecDeque<Vec<u64>>, VecDeque<u16>, u64) {
                 self.saved.take().expect("chunks already taken")
             }
         }
         impl Drop for RestoreChunks<'_> {
             fn drop(&mut self) {
-                if let Some((kept, mut keep_front)) = self.saved.take() {
+                if let Some((kept, mut keep_front, mut keep_front_work, keep_front_sum)) = self.saved.take() {
                     let mut inner = held(self.inner);
                     let tail = std::mem::take(&mut inner.chunks);
+                    let tail_work = std::mem::take(&mut inner.chunk_work);
                     keep_front.extend(tail);
+                    keep_front_work.extend(tail_work);
                     inner.chunks = keep_front;
+                    inner.chunk_work = keep_front_work;
+                    inner.queued_work = inner.queued_work.saturating_add(keep_front_sum);
                     inner.kept = kept;
                 }
             }
         }
-        let mut restore = RestoreChunks { inner: &self.inner, saved: Some((kept, keep_front)) };
+        let mut restore = RestoreChunks {
+            inner: &self.inner,
+            saved: Some((kept, keep_front, keep_front_work, keep_front_work_sum)),
+        };
         let shadow = {
-            let (kept, keep_front) = restore.saved.as_ref().expect("saved above");
+            let (kept, keep_front, _, _) = restore.saved.as_ref().expect("saved above");
             let mut shadow = self
                 .start_shadow
                 .get()
@@ -1423,8 +1451,10 @@ impl Recording {
                 self.segments_left.store(0, Release);
                 return;
             }
-            let (kept, keep_front) = restore.disarm();
+            let (kept, keep_front, keep_front_work, keep_front_sum) = restore.disarm();
             later.chunks = std::mem::replace(&mut inner.chunks, keep_front);
+            later.chunk_work = std::mem::replace(&mut inner.chunk_work, keep_front_work);
+            later.queued_work = std::mem::replace(&mut inner.queued_work, keep_front_sum);
             inner.kept = kept;
             later.scheduled = true;
             let moved = later.chunks.len() as u64;
@@ -1520,7 +1550,7 @@ impl Recording {
         let mut ran_any = false;
         let mut prev_chunk: Option<Vec<u64>> = None;
         loop {
-            let (chunk, back, seq, left) = {
+            let (chunk, back, seq, left, queued_work_left) = {
                 let mut inner = held(&self.inner);
                 if let Some(prev) = prev_chunk.take() {
                     inner.kept.push(prev);
@@ -1593,10 +1623,13 @@ impl Recording {
                     }
                     return;
                 };
+                let chunk_work = inner.chunk_work.pop_front().unwrap_or(0);
+                inner.queued_work = inner.queued_work.saturating_sub(u64::from(chunk_work));
+                let queued_work_left = inner.queued_work;
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This, seq, left)
+                (chunk, inner.back as This, seq, left, queued_work_left)
             };
             ran_any = true;
             #[cfg(windows)]
@@ -1610,10 +1643,20 @@ impl Recording {
                 || root.as_ref().is_some_and(|r| r.submitted_at.load(Relaxed) != 0);
             #[cfg(windows)]
             if crate::live::THIN_SPLIT.get() && split_kind_eligible(self.kind) {
+                const WORK_SPLIT_MIN: u64 = 96;
+                const WORK_SPLIT_MIN_SUBMITTED: u64 = 48;
+                const WORK_SPLIT_KEEP_MIN: u64 = 2;
                 let sub_started = is_submitted || self.submitted_at.load(Relaxed) != 0;
                 let split_min = if sub_started { SPLIT_MIN_SUBMITTED } else { SPLIT_MIN };
-                if left >= split_min {
-                    self.split(seq, left, &chunk);
+                let work_min = if sub_started { WORK_SPLIT_MIN_SUBMITTED } else { WORK_SPLIT_MIN };
+                let by_work = left >= 2 && queued_work_left >= work_min;
+                if left >= split_min || by_work {
+                    self.split(
+                        seq,
+                        left,
+                        &chunk,
+                        (by_work && left < split_min).then_some(WORK_SPLIT_KEEP_MIN),
+                    );
                 }
             }
             let measure = timing_stats();
@@ -2636,7 +2679,8 @@ fn translate_with(
         }
         let is_work = WORK_OPS.contains(&op);
         work += u64::from(is_work);
-        let op_t0 = probe.then(std::time::Instant::now);
+        let op_t0 = (probe && (is_work || matches!(op, BARRIER | BARRIER_GROUPS | RESET | CLOSE | COPY_TEXTURE)))
+            .then(std::time::Instant::now);
         let work_t0 = (measure && is_work).then(std::time::Instant::now);
         if run_plain(op, list, w) {
             if let Some(t0) = work_t0 {
@@ -3185,5 +3229,37 @@ mod tests {
             assert!(current_submitted());
         }
         assert!(!current_submitted());
+    }
+
+    #[test]
+    fn front_chunk_work_and_inner_queued_work_track_and_split_cleanly() {
+        let mut f = Front::default();
+        let rec = Arc::new(Recording::new(0));
+        f.recording = Some(rec.clone());
+        for _ in 0..5 {
+            f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        }
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        assert_eq!(f.chunk_work, 5);
+        f.hand_over(false);
+        assert_eq!(f.chunk_work, 0);
+
+        for _ in 0..7 {
+            f.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        }
+        f.hand_over(true);
+
+        let mut inner = held(&rec.inner);
+        assert_eq!(inner.chunks.len(), 2);
+        assert_eq!(Vec::from(inner.chunk_work.clone()), vec![5u16, 7u16]);
+        assert_eq!(inner.queued_work, 12);
+
+        // Simulate splitting off index 1 onto a child while retaining chunk 0 on parent.
+        let tail_work = inner.chunk_work.split_off(1);
+        let tail_sum: u64 = tail_work.iter().map(|&w| u64::from(w)).sum();
+        inner.queued_work = inner.queued_work.saturating_sub(tail_sum);
+        assert_eq!(Vec::from(tail_work), vec![7u16]);
+        assert_eq!(inner.queued_work, 5);
+        f.submitted = true;
     }
 }

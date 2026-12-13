@@ -1733,6 +1733,44 @@ static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// Append-only count of published placed-view shapes in [`VIEWS`]: lets
 /// [`record_live`] check `PLACED` records with one atomic load (no TLS or lock).
 static SHAPE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const SHAPE_CHUNK: usize = 1024;
+const SHAPE_CHUNKS: usize = SHAPES.div_ceil(SHAPE_CHUNK);
+static SHAPES_SEEN: [std::sync::atomic::AtomicPtr<std::mem::MaybeUninit<Shape>>; SHAPE_CHUNKS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; SHAPE_CHUNKS];
+
+/// Publishes `shape` at global index `at` under `VIEWS.write()` before
+/// advancing [`SHAPE_COUNT`], allowing [`view_at`] and [`view_at_with`] to
+/// resolve `PLACED` shapes without taking `VIEWS.read()`.
+fn publish_shape(at: usize, shape: Shape) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let Some(slot) = SHAPES_SEEN.get(at / SHAPE_CHUNK) else {
+        return;
+    };
+    let mut chunk = slot.load(Acquire);
+    if chunk.is_null() {
+        let cells: Box<[std::mem::MaybeUninit<Shape>]> =
+            (0..SHAPE_CHUNK).map(|_| std::mem::MaybeUninit::uninit()).collect();
+        chunk = Box::leak(cells).as_mut_ptr();
+        slot.store(chunk, Release);
+    }
+    // SAFETY: chunk has `SHAPE_CHUNK` unaliased slots and `at % SHAPE_CHUNK < SHAPE_CHUNK`;
+    // only called under `VIEWS.write()` once per append-only shape index before `SHAPE_COUNT` rises.
+    unsafe { chunk.add(at % SHAPE_CHUNK).write(std::mem::MaybeUninit::new(shape)) };
+}
+
+fn published_shape(n: usize) -> Option<Shape> {
+    use std::sync::atomic::Ordering::Acquire;
+    if n >= SHAPE_COUNT.load(Acquire) {
+        return None;
+    }
+    let chunk = SHAPES_SEEN.get(n / SHAPE_CHUNK)?.load(Acquire);
+    if chunk.is_null() {
+        return None;
+    }
+    // SAFETY: `SHAPE_COUNT` was `Release`-stored after writing `n` into `chunk`,
+    // and published shapes are immutable and never freed.
+    Some(unsafe { (*chunk.add(n % SHAPE_CHUNK)).assume_init_read() })
+}
 
 thread_local! {
     static NAMED_WHOLE_LOCAL: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
@@ -1979,6 +2017,7 @@ impl Views {
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
         if self.publish_global {
+            publish_shape(at as usize, shape);
             SHAPE_COUNT.store(self.shapes.len(), std::sync::atomic::Ordering::Release);
         }
         Some(at)
@@ -2178,7 +2217,10 @@ fn words_for(view: &mut View) -> [u32; 2] {
                     // the thread-local append-only cache before touching VIEWS.
                     let idx = kept_shape_index(&shape).or_else(|| {
                         let known = views_read().shape_index.get(&shape).copied();
-                        let found = known.or_else(|| views_write().shape(shape))?;
+                        let found = known.or_else(|| {
+                            let _prio = crate::inplace::HighPriorityGuard::enter();
+                            views_write().shape(shape)
+                        })?;
                         keep_shape_index(shape, found);
                         Some(found)
                     });
@@ -2196,6 +2238,7 @@ fn words_for(view: &mut View) -> [u32; 2] {
     if let Some(words) = views_read().entry_of(view, now) {
         return words;
     }
+    let _prio = crate::inplace::HighPriorityGuard::enter();
     views_write().entry(view.clone(), now)
 }
 
@@ -2624,6 +2667,7 @@ pub(crate) enum WaitForAction {
 /// Caller invokes [`finish_wait_for`] once descriptor slot locks are released.
 #[cfg(windows)]
 pub(crate) fn note_wait_for(resource: usize, handle: u64, writes: bool) -> Option<WaitForAction> {
+    crate::resource::mark_has_views(resource as This);
     /// A texture with more slots waiting than this is in use for all we
     /// know (its views are being copied about): its host copy is made.
     const MOST: usize = 64;
@@ -2872,16 +2916,17 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         0 => {
             let key = u64::from(i) << 32 | u64::from(generation);
             let current = || generation_of(i) == Some(generation);
+            let evicting = view_evict_on();
             if let Some(view) = kept_view(key, current)
-                && !view.is_evictable()
+                && !(evicting && view.is_evictable())
             {
                 return Some(view);
             }
-            // An evictable view is never taken from the cache: a cached hit
-            // would not refresh its entry's `last_used`, so idle eviction
-            // could retire a view still being read. ([`lookup_entry`] touches.)
+            // An evictable view is never taken from the cache when idle eviction
+            // is enabled: a cached hit would not refresh `last_used`, so idle
+            // eviction could retire a view still being read. ([`lookup_entry`] touches.)
             let view = views_read().lookup_entry(i, generation, crate::frame::current())?;
-            if !view.is_evictable() {
+            if !(evicting && view.is_evictable()) {
                 keep_view(key, &view);
             }
             Some(view)
@@ -2892,7 +2937,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             let shape = match kept_shape(n) {
                 Some(shape) => shape,
                 None => {
-                    let shape = *views_read().shapes.get(n)?;
+                    let shape = published_shape(n)?;
                     keep_shape(n, shape);
                     shape
                 }
@@ -2949,6 +2994,7 @@ pub(crate) fn view_at_with<R>(i: u32, generation: u32, f: impl FnOnce(&View) -> 
     match generation >> KIND_SHIFT {
         0 => {
             let key = u64::from(i) << 32 | u64::from(generation);
+            let evicting = view_evict_on();
             let mut f = Some(f);
             let hit = KEPT
                 .try_with(|kept| {
@@ -2956,7 +3002,7 @@ pub(crate) fn view_at_with<R>(i: u32, generation: u32, f: impl FnOnce(&View) -> 
                     match &kept.0[kept_slot::<KEPT_VIEWS>(key)] {
                         Some((k, view))
                             if *k == key
-                                && !view.is_evictable()
+                                && !(evicting && view.is_evictable())
                                 && generation_of(i) == Some(generation) =>
                         {
                             f.take().map(|f| f(view))
@@ -2970,7 +3016,7 @@ pub(crate) fn view_at_with<R>(i: u32, generation: u32, f: impl FnOnce(&View) -> 
                 return hit;
             }
             let view = views_read().lookup_entry(i, generation, crate::frame::current())?;
-            if !view.is_evictable() {
+            if !(evicting && view.is_evictable()) {
                 keep_view(key, &view);
             }
             f.take().map(|f| f(&view))
@@ -2981,7 +3027,7 @@ pub(crate) fn view_at_with<R>(i: u32, generation: u32, f: impl FnOnce(&View) -> 
             let shape = match kept_shape(n) {
                 Some(shape) => shape,
                 None => {
-                    let shape = *views_read().shapes.get(n)?;
+                    let shape = published_shape(n)?;
                     keep_shape(n, shape);
                     shape
                 }
@@ -3143,6 +3189,7 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    crate::resource::mark_has_views(resource);
     record(handle, View::Shader(resource as usize, words(desc)));
 }
 
@@ -3154,6 +3201,8 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    crate::resource::mark_has_views(resource);
+    crate::resource::mark_has_views(counter);
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }
@@ -4099,5 +4148,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn published_shape_matches_views_shapes_and_resolves_placed_views() {
+        let mut resource = [0u32; 14];
+        resource[0] = 0x5150_0001;
+        let mut desc = [0u32; 16];
+        let address = 0x2_0000_0000u64;
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        let (shape, _) = shape_of(false, &resource, &desc);
+        let idx = {
+            let mut views = views_write();
+            views.shape(shape).expect("inline shape slot available")
+        };
+        let expected_shape = views_read().shapes[idx as usize];
+        assert_eq!(published_shape(idx as usize), Some(expected_shape));
+        let words = placed_words(idx, address);
+        let resolved = view_at(words[0], words[1]);
+        assert_eq!(resolved, Some(View::Placed(false, resource, desc)));
+        let visited = view_at_with(words[0], words[1], Clone::clone);
+        assert_eq!(visited, Some(View::Placed(false, resource, desc)));
     }
 }

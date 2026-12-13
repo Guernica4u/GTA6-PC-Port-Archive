@@ -100,7 +100,7 @@ pub(super) fn level() -> u8 {
 /// placeholder there is the page's own (no cut needed to map it).
 struct Entry {
     slice: Slice,
-    mapped: bool,
+    mapped: AtomicBool,
     own: AtomicBool,
     /// A thread maps it now, with no lock held ([`map_now`]): nobody changes
     /// the entry until it is done ([`free_of`]).
@@ -401,6 +401,8 @@ static LEAVING: Mutex<Leaving> = Mutex::new(Leaving { views: std::collections::H
 static LEFT: Condvar = Condvar::new();
 /// How many are in [`LEAVING`] (the way out of those that find none).
 static LEAVES: AtomicUsize = AtomicUsize::new(0);
+/// How many entries in [`LEAVING`] currently have `stays == true`.
+static STAYS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// A hasher that needs no keys made at run time (addresses of 64 KiB pages).
 #[derive(Clone, Copy, Default)]
@@ -487,7 +489,10 @@ fn leave_now_own(at: usize, mark_absent: bool) -> (Left3, bool) {
     if unmapped == Unmapped::Stays {
         if let Some(left) = l.views.get_mut(&at) {
             left.begun = false;
-            left.stays = true;
+            if !left.stays {
+                left.stays = true;
+                STAYS_COUNT.fetch_add(1, Ordering::Release);
+            }
         }
         let wake = LEFT_WAITERS.load(Ordering::Relaxed) > 0;
         drop(l);
@@ -501,7 +506,7 @@ fn leave_now_own(at: usize, mark_absent: bool) -> (Left3, bool) {
         // epochs are not bumped for an atomic `own` bit update.
         let table = table_shard(table_shard_index(at));
         if let Some(e) = table.get(&at)
-            && !e.mapped
+            && !e.mapped.load(Ordering::Acquire)
         {
             e.own.store(true, Ordering::Release);
         } else {
@@ -510,7 +515,9 @@ fn leave_now_own(at: usize, mark_absent: bool) -> (Left3, bool) {
     }
     // (The page is not there any more: its bit goes before its note.)
     victory_gpu::title_memory_leaving(at, false);
-    l.views.remove(&at);
+    if l.views.remove(&at).is_some_and(|old| old.stays) {
+        STAYS_COUNT.fetch_sub(1, Ordering::Release);
+    }
     LEAVES.fetch_sub(1, Ordering::Release);
     let wake = LEFT_WAITERS.load(Ordering::Relaxed) > 0;
     drop(l);
@@ -590,6 +597,7 @@ fn settle_ahead_items(items: impl IntoIterator<Item = (usize, Option<(usize, usi
     }
     asked.sort_unstable();
     asked.dedup();
+    let _wait_urgent = (asked.len() > 16).then(LeftWaitGuard::enter);
     if asked.len() > 16 {
         let mut queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
         let push_n = asked.len() / 2;
@@ -600,7 +608,6 @@ fn settle_ahead_items(items: impl IntoIterator<Item = (usize, Option<(usize, usi
         drop(queue);
         if wake {
             BESIDE.1.notify_one();
-            BESIDE.1.notify_one();
         }
     }
     for &at in &asked {
@@ -610,7 +617,11 @@ fn settle_ahead_items(items: impl IntoIterator<Item = (usize, Option<(usize, usi
     }
     let mut l = leaving();
     if asked.iter().any(|at| l.views.get(at).is_some_and(|left| left.begun)) {
-        let _wait = LeftWaitGuard::enter();
+        let _wait_tail = if _wait_urgent.is_none() {
+            Some(LeftWaitGuard::enter())
+        } else {
+            None
+        };
         while asked.iter().any(|at| l.views.get(at).is_some_and(|left| left.begun)) {
             l = LEFT.wait(l).unwrap_or_else(|e| e.into_inner());
         }
@@ -780,15 +791,15 @@ fn beside(unmap: &[usize], map: &[usize]) {
                             }
                             if !queue.unmap.is_empty() {
                                 let qlen = queue.unmap.len();
-                                BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
                                 let fg_waiting = LEFT_WAITERS.load(Ordering::Relaxed) > 0;
                                 let bg_busy = BG_UNMAP_IN_FLIGHT.load(Ordering::SeqCst) > 0;
-                                let fg_vp = !fg_waiting && victory_gpu::watch_vp_active() && (bg_busy || qlen < 512);
+                                let fg_vp = !fg_waiting && victory_gpu::watch_vp_active() && (bg_busy || qlen < 64);
                                 let fault_pause = !fg_waiting
                                     && FAULT_IN_FLIGHT.load(Ordering::SeqCst) > 0
-                                    && (bg_busy || qlen < 512);
+                                    && (bg_busy || qlen < 64);
                                 let cap_serial = cfg!(not(test)) && !fg_waiting && bg_busy && qlen < 32;
                                 if fg_vp || fault_pause || cap_serial {
+                                    BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
                                     queue.sleeping += 1;
                                     let (g, _) = BESIDE
                                         .1
@@ -799,7 +810,6 @@ fn beside(unmap: &[usize], map: &[usize]) {
                                     BESIDE_SLEEPING.fetch_sub(1, Ordering::Relaxed);
                                     continue;
                                 }
-                                BESIDE_SLEEPING.fetch_sub(1, Ordering::Relaxed);
                                 let at = queue.unmap.pop_front().unwrap();
                                 break (at, WorkKind::LazyUnmap, Some(BgUnmapGuard::enter()));
                             }
@@ -838,7 +848,7 @@ fn beside(unmap: &[usize], map: &[usize]) {
                             // (Touched meanwhile, or changed again: nothing.)
                             if table_shard(table_shard_index(at))
                                 .get(&at)
-                                .is_some_and(|e| !e.mapped && !e.busy.load(Ordering::Acquire))
+                                .is_some_and(|e| !e.mapped.load(Ordering::Acquire) && !e.busy.load(Ordering::Acquire))
                                 && map_now(at, false)
                             {
                                 count(17, 1);
@@ -1222,7 +1232,7 @@ fn apply_aside_under_physical(
                     {
                         let e = occ.get();
                         own |= e.own.load(Ordering::Acquire);
-                        if e.mapped {
+                        if e.mapped.load(Ordering::Acquire) {
                             soft_removed.push(at);
                             removed_pushed = true;
                             all_leaves.push((at, e.slice.clone()));
@@ -1233,7 +1243,7 @@ fn apply_aside_under_physical(
                         Some(slice) => {
                             let e = occ.get_mut();
                             let prev_slice = std::mem::replace(&mut e.slice, slice.clone());
-                            e.mapped = false;
+                            *e.mapped.get_mut() = false;
                             e.own.store(own, Ordering::Release);
                             e.mapping.store(false, Ordering::Release);
                             if !e.busy.swap(true, Ordering::AcqRel) {
@@ -1258,7 +1268,7 @@ fn apply_aside_under_physical(
                         Some(slice) => {
                             vac.insert(Entry {
                                 slice: slice.clone(),
-                                mapped: false,
+                                mapped: AtomicBool::new(false),
                                 own: AtomicBool::new(own),
                                 busy: AtomicBool::new(true),
                                 mapping: AtomicBool::new(false),
@@ -1505,7 +1515,12 @@ fn leaves_batch(items: &[(usize, &Slice)]) {
     {
         let mut l = leaving();
         for &(at, slice) in items {
-            l.views.insert(at, Left { begun: false, stays: false, since: now, shows: shows_page(slice) });
+            if l.views
+                .insert(at, Left { begun: false, stays: false, since: now, shows: shows_page(slice) })
+                .is_some_and(|old| old.stays)
+            {
+                STAYS_COUNT.fetch_sub(1, Ordering::Release);
+            }
         }
     }
     LEAVES.fetch_add(items.len(), Ordering::Release);
@@ -1589,7 +1604,7 @@ fn wait_while_entry_busy(shard: usize, page: usize, stop_if_mapped: bool) {
         let table = table_shard(shard);
         table
             .get(&page)
-            .is_some_and(|e| (!stop_if_mapped || !e.mapped) && e.busy.load(Ordering::SeqCst))
+            .is_some_and(|e| (!stop_if_mapped || !e.mapped.load(Ordering::Acquire)) && e.busy.load(Ordering::SeqCst))
     };
     if still_busy {
         let _ = BUSY_WAIT
@@ -2015,7 +2030,7 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
             let mut deferred_unmap = false;
             if let Some(e) = before {
                 own |= e.own.load(Ordering::Acquire);
-                if e.mapped {
+                if e.mapped.load(Ordering::Acquire) {
                     victory_gpu::title_memory_soft_clear_bit(at);
                     soft_removed.push(at);
                     to_unmap.push((at, e.slice.clone(), want.is_some()));
@@ -2029,7 +2044,7 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
                         at,
                         Entry {
                             slice: slice.clone(),
-                            mapped: false,
+                            mapped: AtomicBool::new(false),
                             own: AtomicBool::new(own),
                             busy: AtomicBool::new(true),
                             mapping: AtomicBool::new(false),
@@ -2174,8 +2189,16 @@ fn unmap_or_leave(at: usize, slice: &Slice) -> bool {
     if unmapped == Unmapped::Stays {
         victory_gpu::title_memory_leaving(at, true);
         let left = Left { begun: false, stays: true, since: std::time::Instant::now(), shows: shows_page(slice) };
-        if leaving().views.insert(at, left).is_none() {
-            LEAVES.fetch_add(1, Ordering::Release);
+        let mut l = leaving();
+        match l.views.insert(at, left) {
+            None => {
+                LEAVES.fetch_add(1, Ordering::Release);
+                STAYS_COUNT.fetch_add(1, Ordering::Release);
+            }
+            Some(old) if !old.stays => {
+                STAYS_COUNT.fetch_add(1, Ordering::Release);
+            }
+            Some(_) => {}
         }
     }
     unmapped == Unmapped::Own
@@ -2249,7 +2272,7 @@ pub(super) fn take(physical: &mut Physical, base: usize, len: usize) {
         CHANGING.set(false);
         drop(table);
         for (at, e) in shard_taken {
-            if e.mapped {
+            if e.mapped.load(Ordering::Acquire) {
                 e.own.store(unmap_or_leave(at, &e.slice), Ordering::Release);
                 count(6, 1);
             }
@@ -2322,7 +2345,7 @@ fn before_kernel(at: usize, len: usize, counted: usize) {
     let mut pages: Vec<usize> = Vec::new();
     for_table_shards_in(at - at % PAGE, at.saturating_add(len), |shard, lo, hi| {
         let table = table_shard(shard);
-        pages.extend(table.range(lo..hi).filter(|e| !e.1.mapped).map(|e| *e.0));
+        pages.extend(table.range(lo..hi).filter(|e| !e.1.mapped.load(Ordering::Acquire)).map(|e| *e.0));
         true
     });
     for page in pages {
@@ -2395,7 +2418,7 @@ fn behind_with(at: usize, len: usize, mapped_ok: bool) -> Option<Behind> {
         for page in (lo..hi).step_by(PAGE) {
             let Some(slice) = table
                 .get(&page)
-                .filter(|e| !e.busy.load(Ordering::Acquire) && (mapped_ok || !e.mapped))
+                .filter(|e| !e.busy.load(Ordering::Acquire) && (mapped_ok || !e.mapped.load(Ordering::Acquire)))
                 .map(|e| e.slice.clone())
             else {
                 return false;
@@ -2781,7 +2804,7 @@ fn map_now(page: usize, write: bool) -> bool {
         let Some(e) = table.get(&page) else {
             return false;
         };
-        if e.mapped {
+        if e.mapped.load(Ordering::Acquire) {
             return true;
         }
         if !e.busy.load(Ordering::Acquire) {
@@ -2805,7 +2828,7 @@ fn map_now(page: usize, write: bool) -> bool {
         wait_while_entry_busy(shard, page, true);
     };
     // A view before it that could not be unmapped: once more.
-    if LEAVES.load(Ordering::Acquire) != 0 && leaving().views.get(&page).is_some_and(|left| left.stays) {
+    if STAYS_COUNT.load(Ordering::Acquire) != 0 && leaving().views.get(&page).is_some_and(|left| left.stays) {
         let (_, reclaimed) = leave_now_own(page, true);
         own |= reclaimed;
     }
@@ -2904,17 +2927,16 @@ impl Drop for Mapping {
         CHANGING.set(false);
         let shard = table_shard_index(self.page);
         let cleared_busy = {
-            let _prio = victory_gpu::HighPriorityGuard::enter();
-            let mut table = table_shard_mut(shard);
-            if let Some(e) = table.get_mut(&self.page) {
+            let table = table_shard(shard);
+            if let Some(e) = table.get(&self.page) {
+                if self.done {
+                    e.mapped.store(true, Ordering::Release);
+                    e.own.store(true, Ordering::Release);
+                }
                 e.mapping.store(false, Ordering::Release);
                 let was_busy = e.busy.swap(false, Ordering::SeqCst);
                 if was_busy {
                     TABLES[shard].busy_count.fetch_sub(1, Ordering::AcqRel);
-                }
-                if self.done {
-                    e.mapped = true;
-                    e.own.store(true, Ordering::Release);
                 }
                 was_busy
             } else {
@@ -2973,7 +2995,12 @@ fn touched(page: usize, ns: u64, after: bool) {
     let mut next: Vec<usize> = Vec::new();
     for_table_shards_in(page + PAGE, page + (n + 1) * PAGE, |shard, lo, hi| {
         let table = table_shard(shard);
-        next.extend(table.range(lo..hi).filter(|(_, e)| !e.mapped && !e.busy.load(Ordering::Acquire)).map(|(&at, _)| at));
+        next.extend(
+            table
+                .range(lo..hi)
+                .filter(|(_, e)| !e.mapped.load(Ordering::Acquire) && !e.busy.load(Ordering::Acquire))
+                .map(|(&at, _)| at),
+        );
         true
     });
     beside(&[], &next);
@@ -3036,7 +3063,10 @@ fn fault(at: usize, write: bool, pc: usize) -> bool {
     let page = at - at % PAGE;
     // Mapped already (another thread was first, or a guard of the GPU side
     // made it read-only): not ours.
-    if table_shard(table_shard_index(page)).get(&page).is_none_or(|e| e.mapped) {
+    if table_shard(table_shard_index(page))
+        .get(&page)
+        .is_none_or(|e| e.mapped.load(Ordering::Acquire))
+    {
         return false;
     }
     let started = std::time::Instant::now();
@@ -3258,8 +3288,20 @@ fn page_still_maps(page: usize, section_handle: usize, index: usize) -> bool {
 /// remap race.
 enum RunOp {
     Zero { dst_off: usize, bytes: usize },
-    Copy { src: usize, dst_off: usize, bytes: usize },
+    Copy { src: usize, dst_off: usize, bytes: usize, sec_idx: usize },
     MapFallback { slice: Slice, within: usize, dst_off: usize, bytes: usize },
+}
+
+/// Pre-faults prototype PTEs of large `Section::window` copy runs via `PrefetchVirtualMemory`.
+#[inline]
+fn prefetch_ops_windows(ops: &[RunOp], sections: &[std::sync::Arc<super::Section>]) {
+    for op in ops {
+        if let RunOp::Copy { src, bytes, sec_idx, .. } = op
+            && *bytes >= 256 * 1024
+        {
+            sections[*sec_idx].prefetch_window_range(*src, *bytes);
+        }
+    }
 }
 
 /// Resolves deferred `RunOp::MapFallback` section windows outside shard read locks.
@@ -3269,7 +3311,7 @@ fn resolve_pending_windows(
     pending: &mut Vec<(usize, usize, u64, bool, usize)>,
 ) {
     for (op_idx, page, epoch, can_cache, shard) in pending.drain(..) {
-        let (resolved, dst_off, bytes) = {
+        let resolved = {
             let RunOp::MapFallback { ref slice, within, dst_off, bytes } = ops[op_idx] else {
                 continue;
             };
@@ -3277,16 +3319,23 @@ fn resolve_pending_windows(
                 if can_cache && TABLES[shard].epoch.load(Ordering::Acquire) == epoch {
                     soft_cache_put(soft_cache_index(page), page, epoch, slice, at);
                 }
-                if !sections.iter().any(|s| std::sync::Arc::ptr_eq(s, &slice.section)) {
+                let sec_idx = if let Some(pos) = sections
+                    .iter()
+                    .rposition(|s| std::sync::Arc::ptr_eq(s, &slice.section))
+                {
+                    pos
+                } else {
+                    let pos = sections.len();
                     sections.push(slice.section.clone());
-                }
-                (Some(at + within), dst_off, bytes)
+                    pos
+                };
+                Some((at + within, dst_off, bytes, sec_idx))
             } else {
-                (None, dst_off, bytes)
+                None
             }
         };
-        if let Some(src) = resolved {
-            ops[op_idx] = RunOp::Copy { src, dst_off, bytes };
+        if let Some((src, dst_off, bytes, sec_idx)) = resolved {
+            ops[op_idx] = RunOp::Copy { src, dst_off, bytes, sec_idx };
         }
     }
 }
@@ -3362,20 +3411,20 @@ fn read_write_run_with(
                     return;
                 }
                 let section_ptr = s.section.as_ptr();
-                let handle = if let Some(prev) = sections
+                let (handle, sec_idx) = if let Some(pos) = sections
                     .iter()
-                    .rev()
-                    .find(|prev| std::ptr::eq(std::sync::Arc::as_ptr(prev), section_ptr))
+                    .rposition(|prev| std::ptr::eq(std::sync::Arc::as_ptr(prev), section_ptr))
                 {
-                    prev.handle as usize
+                    (sections[pos].handle as usize, pos)
                 } else {
                     let Some(section) = s.section.upgrade() else {
                         tls_hit = false;
                         return;
                     };
                     let h = section.handle as usize;
+                    let pos = sections.len();
                     sections.push(section);
-                    h
+                    (h, pos)
                 };
                 if abort_coming {
                     let slice_key = (handle, s.index);
@@ -3393,12 +3442,12 @@ fn read_write_run_with(
                 let bytes = (page + PAGE).min(end) - cur_addr;
                 let src = s.window_at + within;
                 match ops.last_mut() {
-                    Some(RunOp::Copy { src: psrc, dst_off, bytes: prev })
-                        if *psrc + *prev == src && *dst_off + *prev == handled =>
+                    Some(RunOp::Copy { src: psrc, dst_off, bytes: prev, sec_idx: psec })
+                        if *psrc + *prev == src && *dst_off + *prev == handled && *psec == sec_idx =>
                     {
                         *prev += bytes;
                     }
-                    _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes }),
+                    _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes, sec_idx }),
                 }
                 handled += bytes;
             }
@@ -3410,8 +3459,9 @@ fn read_write_run_with(
             return victory_gpu::SOFT_BATCH_ABORTED;
         }
         if tls_hit && handled == len {
+            prefetch_ops_windows(ops, sections);
             for op in ops.drain(..) {
-                if let RunOp::Copy { src, dst_off, bytes } = op {
+                if let RunOp::Copy { src, dst_off, bytes, .. } = op {
                     // SAFETY: `sections` keeps each section's permanent window alive for the copy.
                     unsafe {
                         if write {
@@ -3509,14 +3559,15 @@ fn read_write_run_with(
                     {
                         sections.push(slice.section.clone());
                     }
+                    let sec_idx = sections.len() - 1;
                     let src = at + within;
                     match ops.last_mut() {
-                        Some(RunOp::Copy { src: psrc, dst_off, bytes: prev })
-                            if *psrc + *prev == src && *dst_off + *prev == handled =>
+                        Some(RunOp::Copy { src: psrc, dst_off, bytes: prev, sec_idx: psec })
+                            if *psrc + *prev == src && *dst_off + *prev == handled && *psec == sec_idx =>
                         {
                             *prev += bytes;
                         }
-                        _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes }),
+                        _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes, sec_idx }),
                     }
                 } else {
                     pending_windows.push((ops.len(), page, epoch, can_cache, shard));
@@ -3561,6 +3612,7 @@ fn read_write_run_with(
         }
 
         resolve_pending_windows(ops, sections, &mut pending_windows);
+        prefetch_ops_windows(ops, sections);
 
         let mut result = handled;
         for op in ops.drain(..) {
@@ -3569,7 +3621,7 @@ fn read_write_run_with(
                     // SAFETY: `dst_off + bytes <= len`; caller guarantees `host` is writable.
                     unsafe { host.add(dst_off).write_bytes(0, bytes) };
                 }
-                RunOp::Copy { src, dst_off, bytes } => {
+                RunOp::Copy { src, dst_off, bytes, .. } => {
                     // SAFETY: `sections` keeps each section's permanent window alive for the copy.
                     unsafe {
                         if write {
@@ -3769,20 +3821,20 @@ fn visit_read_run_with(
                     return;
                 }
                 let section_ptr = s.section.as_ptr();
-                let handle = if let Some(prev) = sections
+                let (handle, sec_idx) = if let Some(pos) = sections
                     .iter()
-                    .rev()
-                    .find(|prev| std::ptr::eq(std::sync::Arc::as_ptr(prev), section_ptr))
+                    .rposition(|prev| std::ptr::eq(std::sync::Arc::as_ptr(prev), section_ptr))
                 {
-                    prev.handle as usize
+                    (sections[pos].handle as usize, pos)
                 } else {
                     let Some(section) = s.section.upgrade() else {
                         tls_hit = false;
                         return;
                     };
                     let h = section.handle as usize;
+                    let pos = sections.len();
                     sections.push(section);
-                    h
+                    (h, pos)
                 };
                 let slice_key = (handle, s.index);
                 if abort_coming
@@ -3799,12 +3851,12 @@ fn visit_read_run_with(
                 let bytes = (page + PAGE).min(end) - cur_addr;
                 let src = s.window_at + within;
                 match ops.last_mut() {
-                    Some(RunOp::Copy { src: psrc, dst_off, bytes: prev })
-                        if *psrc + *prev == src && *dst_off + *prev == handled =>
+                    Some(RunOp::Copy { src: psrc, dst_off, bytes: prev, sec_idx: psec })
+                        if *psrc + *prev == src && *dst_off + *prev == handled && *psec == sec_idx =>
                     {
                         *prev += bytes;
                     }
-                    _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes }),
+                    _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes, sec_idx }),
                 }
                 handled += bytes;
             }
@@ -3816,8 +3868,9 @@ fn visit_read_run_with(
             return victory_gpu::SOFT_BATCH_ABORTED;
         }
         if tls_hit && handled == len {
+            prefetch_ops_windows(ops, sections);
             for op in ops.drain(..) {
-                if let RunOp::Copy { src, dst_off, bytes } = op {
+                if let RunOp::Copy { src, dst_off, bytes, .. } = op {
                     // SAFETY: `sections` keeps each section's permanent window alive for the slice lifetime.
                     let slice = unsafe { std::slice::from_raw_parts(src as *const u8, bytes) };
                     visit(dst_off, Some(slice), bytes);
@@ -3925,14 +3978,15 @@ fn visit_read_run_with(
                 {
                     sections.push(slice.section.clone());
                 }
+                let sec_idx = sections.len() - 1;
                 let src = at + within;
                 match ops.last_mut() {
-                    Some(RunOp::Copy { src: psrc, dst_off, bytes: prev })
-                        if *psrc + *prev == src && *dst_off + *prev == handled =>
+                    Some(RunOp::Copy { src: psrc, dst_off, bytes: prev, sec_idx: psec })
+                        if *psrc + *prev == src && *dst_off + *prev == handled && *psec == sec_idx =>
                     {
                         *prev += bytes;
                     }
-                    _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes }),
+                    _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes, sec_idx }),
                 }
             } else {
                 pending_windows.push((ops.len(), page, epoch, can_cache, shard));
@@ -3977,6 +4031,7 @@ fn visit_read_run_with(
     }
 
     resolve_pending_windows(ops, sections, &mut pending_windows);
+    prefetch_ops_windows(ops, sections);
 
     let mut result = handled;
     for op in ops.drain(..) {
@@ -3984,7 +4039,7 @@ fn visit_read_run_with(
             RunOp::Zero { dst_off, bytes } => {
                 visit(dst_off, None, bytes);
             }
-            RunOp::Copy { src, dst_off, bytes } => {
+            RunOp::Copy { src, dst_off, bytes, .. } => {
                 // SAFETY: `sections` keeps each section's permanent window alive for the slice lifetime.
                 let slice = unsafe { std::slice::from_raw_parts(src as *const u8, bytes) };
                 visit(dst_off, Some(slice), bytes);
@@ -4057,7 +4112,7 @@ pub(super) fn line(secs: f64) -> Option<String> {
     for shard in 0..TABLE_SHARDS {
         let table = table_shard(shard);
         pages += table.len();
-        mapped += table.values().filter(|e| e.mapped).count();
+        mapped += table.values().filter(|e| e.mapped.load(Ordering::Acquire)).count();
     }
     let per = |n: u64| n as f64 / secs;
     Some(format!(

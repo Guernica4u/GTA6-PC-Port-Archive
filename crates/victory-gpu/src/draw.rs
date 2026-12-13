@@ -555,10 +555,11 @@ pub(crate) struct State {
     /// `HostList::use_id()` and strides GPU VA already registered by
     /// `State::heap_buffers` (skips locking `list.deferred` on every draw).
     heap_buffers_done: std::cell::Cell<(u64, u64)>,
-    /// `(HostList::use_id(), args_shadow_ptr)` last pinned for direct
-    /// `execute_indirect`, skipping redundant `list.deferred()` locks on
-    /// repeated draws from the same argument buffer.
+    /// `(HostList::use_id(), args_shadow_ptr)` and `counter_shadow_ptr` last pinned
+    /// for direct `execute_indirect`, skipping redundant `list.deferred()` locks on
+    /// repeated draws from the same argument / counter buffer.
     last_direct_args: (u64, usize),
+    last_direct_counter: (u64, usize),
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -2699,6 +2700,7 @@ impl State {
         self.batch_list_id = 0;
         self.heap_buffers_done.set((0, 0));
         self.last_direct_args = (0, 0);
+        self.last_direct_counter = (0, 0);
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
@@ -8968,18 +8970,37 @@ impl State {
                     }
                 };
                 let direct_at = if can_direct {
-                    args.refresh(list, arguments, len);
-                    if let Some((s, at)) = counter {
-                        s.refresh(list, at, 4);
-                    }
                     let use_id = list.use_id();
                     let args_ptr = std::sync::Arc::as_ptr(args) as usize;
-                    if counter.is_some() || self.last_direct_args != (use_id, args_ptr) {
-                        let mut list_held = list.deferred();
-                        if let Some((s, _)) = counter {
-                            list_held.keep_once(1 << 62 | std::sync::Arc::as_ptr(s) as usize, &s.buffer);
+                    let args_same_kept =
+                        self.last_direct_args == (use_id, args_ptr) && args.is_kept_only_immutable();
+                    if !args_same_kept {
+                        args.refresh(list, arguments, len);
+                    }
+                    let counter_ptr = counter.map(|(s, _)| std::sync::Arc::as_ptr(s) as usize);
+                    let counter_same_kept = match (counter, counter_ptr) {
+                        (Some((s, _)), Some(ptr)) => {
+                            self.last_direct_counter == (use_id, ptr) && s.is_kept_only_immutable()
                         }
-                        if self.last_direct_args != (use_id, args_ptr) {
+                        _ => true,
+                    };
+                    if let Some((s, at)) = counter
+                        && !counter_same_kept
+                    {
+                        s.refresh(list, at, 4);
+                    }
+                    let need_args_keep = self.last_direct_args != (use_id, args_ptr);
+                    let need_ctr_keep =
+                        counter_ptr.is_some_and(|ptr| self.last_direct_counter != (use_id, ptr));
+                    if need_args_keep || need_ctr_keep {
+                        let mut list_held = list.deferred();
+                        if let (Some((s, _)), Some(ptr)) = (counter, counter_ptr)
+                            && need_ctr_keep
+                        {
+                            list_held.keep_once(1 << 62 | ptr, &s.buffer);
+                            self.last_direct_counter = (use_id, ptr);
+                        }
+                        if need_args_keep {
                             list_held.keep_once(1 << 62 | args_ptr, &args.buffer);
                             self.last_direct_args = (use_id, args_ptr);
                         }
