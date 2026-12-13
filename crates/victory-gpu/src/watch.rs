@@ -3011,7 +3011,7 @@ fn writes_of_views(start: usize, end: usize, guarded: bool, skip_soft: bool) -> 
         port6_count(P6_NOT_ASKED, 1);
     }
     let refused_watch = guarded && !protected && !viewed && is_refused_watch(first, last);
-    let refused = protected || viewed || refused_watch;
+    let refused = protected || viewed || refused_watch || skip_soft;
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {
@@ -6163,7 +6163,7 @@ fn guard_inner(start: usize, end: usize, skip_soft: bool) -> Option<Vec<usize>> 
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, last)
-            || (skip_soft && crate::soft::any(first * BLOCK, (first + 1) * BLOCK))
+            || skip_soft
             || {
                 // (Renderer port #6: shared, a look only.)
                 let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
@@ -6373,9 +6373,7 @@ fn guard_shared_held(
         if let Some((from, to)) = run
             && to != block
         {
-            if vp_budget_has_room() {
-                protect_claimed(&g, from, to, &mut hint);
-            }
+            flush_run(&g, from, to, &mut hint);
             run = None;
         }
         // Told as written by this, and read by the caller after.
@@ -6383,10 +6381,8 @@ fn guard_shared_held(
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
         if g.protected.contains(block) {
-            if let Some((from, to)) = run.take()
-                && vp_budget_has_room()
-            {
-                protect_claimed(&g, from, to, &mut hint);
+            if let Some((from, to)) = run.take() {
+                flush_run(&g, from, to, &mut hint);
             }
             if g.clean.contains(block) {
                 continue;
@@ -6402,22 +6398,69 @@ fn guard_shared_held(
             && !crate::soft::leaving(block * BLOCK, (block + 1) * BLOCK)
         {
             run = Some((run.map_or(block, |r| r.0), block + 1));
-        } else if let Some((from, to)) = run.take()
-            && vp_budget_has_room()
-        {
-            protect_claimed(&g, from, to, &mut hint);
+        } else if let Some((from, to)) = run.take() {
+            flush_run(&g, from, to, &mut hint);
         }
     }
-    if let Some((from, to)) = run
-        && vp_budget_has_room()
-    {
-        protect_claimed(&g, from, to, &mut hint);
+    if let Some((from, to)) = run {
+        flush_run(&g, from, to, &mut hint);
     }
     written.retain(|&b| !g.absent.contains(b));
     drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     written
+}
+
+fn flush_run(g: &Guards, from: usize, to: usize, hint: &mut UncommittedHint) {
+    if vp_budget_has_room() {
+        protect_claimed(g, from, to, hint);
+    } else {
+        probe_unshown_holes(g, from, to, hint);
+    }
+}
+
+/// Probes `!in_view` sub-ranges for uncommitted/placeholder holes when VP
+/// budget is exhausted, populating `g.absent` / `KNOWN_HOLES` without calling
+/// `VirtualProtect` or mutating `PROTECTED`.
+fn probe_unshown_holes(g: &Guards, from: usize, to: usize, hint: &mut UncommittedHint) {
+    let holes = known_holes();
+    let single_here;
+    let multi_here;
+    let sub_ranges: &[(usize, usize, bool)] = if to - from <= 1 {
+        single_here = [(from, to, crate::inplace::is_block_shown(from))];
+        &single_here
+    } else {
+        multi_here = crate::inplace::split_block_range_by_views_annotated(from, to);
+        &multi_here
+    };
+    let mut claims = Claims::none();
+    for &(sub_from, sub_to, in_view) in sub_ranges {
+        if in_view {
+            continue;
+        }
+        let mut run_start = None;
+        for block in sub_from..sub_to {
+            if !crate::soft::any(block * BLOCK, (block + 1) * BLOCK) && claims.try_one(block) {
+                if crate::soft::any(block * BLOCK, (block + 1) * BLOCK) || left_alone_now(block) {
+                    claims.release_last(block);
+                    if let Some(s) = run_start.take() {
+                        let mut lo = s;
+                        skip_uncommitted_here_opt(g, holes, &mut lo, block, hint, true, false);
+                    }
+                } else {
+                    run_start.get_or_insert(block);
+                }
+            } else if let Some(s) = run_start.take() {
+                let mut lo = s;
+                skip_uncommitted_here_opt(g, holes, &mut lo, block, hint, true, false);
+            }
+        }
+        if let Some(s) = run_start {
+            let mut lo = s;
+            skip_uncommitted_here_opt(g, holes, &mut lo, sub_to, hint, true, false);
+        }
+    }
 }
 
 /// [`protect`] of `[from, to)` with the lock shared: of the blocks whose
@@ -6843,10 +6886,18 @@ fn protect_aliases_batch_with_hint(
 
     // Phase 4: claim, mark `PROTECTED`, and VirtualProtect one view sub-run at
     // a time so no `Claims` or `PROTECTED` bits outlive each sub-run or wait across `VIEWS`.
+    const MAX_SUB_VP_BLOCKS: usize = 32;
     let _vp_guard = (!stack.is_empty()).then(VpActiveGuard::enter);
     let mut sub_vp: Vec<(usize, bool)> = Vec::new();
     let mut sub_stack: Vec<(usize, usize)> = Vec::new();
     while let Some((sub_lo, sub_hi, in_view)) = stack.pop() {
+        let sub_hi = if sub_hi - sub_lo > MAX_SUB_VP_BLOCKS {
+            let split = sub_lo + MAX_SUB_VP_BLOCKS;
+            stack.push((split, sub_hi, in_view));
+            split
+        } else {
+            sub_hi
+        };
         sub_vp.clear();
         for &pos in &cand[sub_lo..sub_hi] {
             let block = blocks[pos];
@@ -8225,6 +8276,18 @@ fn skip_uncommitted_here(
     hint: &mut UncommittedHint,
     force_probe: bool,
 ) -> usize {
+    skip_uncommitted_here_opt(g, holes, lo, hi, hint, force_probe, true)
+}
+
+fn skip_uncommitted_here_opt(
+    g: &Guards,
+    holes: bool,
+    lo: &mut usize,
+    hi: usize,
+    hint: &mut UncommittedHint,
+    force_probe: bool,
+    clear_protected: bool,
+) -> usize {
     let mark_absent = |block: usize, ph: bool| {
         #[cfg(test)]
         in_flight(Step::Absent);
@@ -8232,7 +8295,9 @@ fn skip_uncommitted_here(
         if holes && ph {
             g.insert_held(block);
         }
-        PROTECTED.clear(block);
+        if clear_protected {
+            PROTECTED.clear(block);
+        }
     };
     let before = *lo;
     while *lo < hi {
@@ -10022,7 +10087,12 @@ pub fn title_memory_soft_remapped_batch(
         t_pre_us = t.elapsed().as_micros() as u64;
         *t = std::time::Instant::now();
     }
-    let mut block_runs: Vec<(usize, usize)> = Vec::with_capacity(unmapped_runs.len());
+    let need_note_changing = CHANGING.with(|changing| matches!(changing.get(), Some((_, false))));
+    let mut block_runs: Vec<(usize, usize)> = if need_note_changing {
+        Vec::with_capacity(unmapped_runs.len())
+    } else {
+        Vec::new()
+    };
     for &(at, len) in unmapped_runs {
         if len == 0 {
             continue;
@@ -10032,12 +10102,16 @@ pub fn title_memory_soft_remapped_batch(
         crate::hwrt::title_memory_freed(at, len);
         let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
         forget_views(first, last);
-        match block_runs.last_mut() {
-            Some(prev) if first <= prev.1 => prev.1 = prev.1.max(last),
-            _ => block_runs.push((first, last)),
+        if need_note_changing {
+            match block_runs.last_mut() {
+                Some(prev) if first <= prev.1 => prev.1 = prev.1.max(last),
+                _ => block_runs.push((first, last)),
+            }
         }
     }
-    note_changing_ranges_batch(&block_runs);
+    if need_note_changing {
+        note_changing_ranges_batch(&block_runs);
+    }
     if let Some(t) = sub_t0.as_mut() {
         t_freeing_us = t.elapsed().as_micros() as u64;
         *t = std::time::Instant::now();

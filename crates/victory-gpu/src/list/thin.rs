@@ -1723,25 +1723,30 @@ impl Recording {
                             arg2 = late_us,
                             "STALL_CALL"
                         );
-                        if work <= 16 && busy_us >= 5_000 {
-                            let reset_us = self.reset_us.load(Relaxed);
-                            let close_us = self.close_us.load(Relaxed);
-                            let ops_us = busy_us.saturating_sub(reset_us + close_us);
-                            tracing::warn!(
-                                frame = crate::frame::current(),
-                                tid,
-                                kind = self.kind,
-                                work,
-                                calls = self.calls.load(Relaxed),
-                                busy_us,
-                                reset_us,
-                                close_us,
-                                ops_us,
-                                waited_us = self.waited.load(Relaxed),
-                                max_op = self.max_op.load(Relaxed),
-                                max_op_us = self.max_op_us.load(Relaxed),
-                                "THIN_CONVOY_SUB"
-                            );
+                        if busy_us >= 3_000 {
+                            static CONVOY_LOGS: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(0);
+                            let idx = CONVOY_LOGS.fetch_add(1, Relaxed);
+                            if idx < 32 || (idx & 31) == 0 {
+                                let reset_us = self.reset_us.load(Relaxed);
+                                let close_us = self.close_us.load(Relaxed);
+                                let ops_us = busy_us.saturating_sub(reset_us + close_us);
+                                tracing::warn!(
+                                    frame = crate::frame::current(),
+                                    tid,
+                                    kind = self.kind,
+                                    work,
+                                    calls = self.calls.load(Relaxed),
+                                    busy_us,
+                                    reset_us,
+                                    close_us,
+                                    ops_us,
+                                    waited_us = self.waited.load(Relaxed),
+                                    max_op = self.max_op.load(Relaxed),
+                                    max_op_us = self.max_op_us.load(Relaxed),
+                                    "THIN_CONVOY_SUB"
+                                );
+                            }
                         }
                     }
                 }

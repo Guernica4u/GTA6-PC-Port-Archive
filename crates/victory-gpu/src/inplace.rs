@@ -750,7 +750,7 @@ pub fn title_memory_section_gone(section: usize) {
 /// so they are never preempted mid-write-lock by the 18 `HIGHEST` (`+2`) threads pinned
 /// exclusively on CCD0, preventing priority-inversion preemptions mid-lock or
 /// mid-`RtlReleaseSRWLockExclusive`.
-pub(crate) struct HighPriorityGuard {
+pub struct HighPriorityGuard {
     #[cfg(windows)]
     prev: Option<i32>,
 }
@@ -761,8 +761,10 @@ thread_local! {
 }
 
 impl HighPriorityGuard {
+    /// Boosts the current thread to `THREAD_PRIORITY_HIGHEST` while this guard
+    /// lives, nesting safely on the same thread.
     #[inline]
-    pub(crate) fn enter() -> Self {
+    pub fn enter() -> Self {
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::Threading::{

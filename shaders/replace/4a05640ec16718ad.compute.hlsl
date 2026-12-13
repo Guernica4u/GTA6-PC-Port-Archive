@@ -35,6 +35,99 @@ static inline float3 quat_rot(float4 q, float3 v) {
     return v + 2.0f * cross(q.xyz, u);
 }
 
+static inline uint udiv_u24_u8(uint n, uint d) {
+    float inv_d = WaveReadLaneFirst(1.0f / float(d));
+    uint q = uint(float(n) * inv_d);
+    uint prod = q * d;
+    if (prod > n) {
+        q -= 1u;
+    } else if (n - prod >= d) {
+        q += 1u;
+    }
+    return q;
+}
+
+static inline float3 mat3_mul_t(float3 r0, float3 r1, float3 r2, float3 v) {
+    return mad(v.z, r2, mad(v.y, r1, v.x * r0));
+}
+
+static inline float3 unpack_target(uint2 raw_lo_hi, uint word_sel, float3 bbox_min, float3 bbox_size) {
+    uint3 u = (word_sel == 0u)
+        ? uint3(raw_lo_hi.x & 0xFFFFu, raw_lo_hi.x >> 16u, raw_lo_hi.y & 0xFFFFu)
+        : uint3(raw_lo_hi.x >> 16u, raw_lo_hi.y & 0xFFFFu, raw_lo_hi.y >> 16u);
+    return mad(float3(u) * asfloat(0x37800080u), bbox_size, bbox_min);
+}
+
+static inline void collide_type4_swept_cylinder(
+    float3 p,
+    float3 prev_p,
+    float R,
+    float H,
+    inout float pen,
+    inout float3 n_local
+) {
+    if ((p.y > H && prev_p.y > H) || (p.y < -H && prev_p.y < -H)) {
+        return;
+    }
+    float R2 = R * R;
+    float prev_r2 = prev_p.x * prev_p.x + prev_p.z * prev_p.z;
+    if (abs(prev_p.y) < abs(H) && prev_r2 < R2) {
+        float prev_r = sqrt(prev_r2);
+        float3 hit_pt;
+        if (H - abs(prev_p.y) < R - prev_r) {
+            hit_pt = float3(prev_p.x, fsign(prev_p.y) * H, prev_p.z);
+        } else {
+            float inv_pr = rcp(max(asfloat(0x358637BDu), prev_r));
+            hit_pt = float3((prev_p.x * inv_pr) * R, prev_p.y, (prev_p.z * inv_pr) * R);
+        }
+        float3 diff = hit_pt - p;
+        pen = sqrt(dot(diff, diff));
+        n_local = diff * rcp(max(asfloat(0x358637BDu), pen));
+    } else {
+        float over_h = abs(prev_p.y) - H;
+        float dx_seg = p.x - prev_p.x;
+        float dz_seg = p.z - prev_p.z;
+        bool cap_hit = false;
+        if (over_h > 0.0f) {
+            float inv_abs_dy = rcp(abs(p.y - prev_p.y));
+            float cap_x = mad(over_h * dx_seg, inv_abs_dy, prev_p.x);
+            float cap_z = mad(over_h * dz_seg, inv_abs_dy, prev_p.z);
+            if (cap_x * cap_x + cap_z * cap_z < R2) {
+                float3 diff = float3(cap_x, fsign(prev_p.y) * H, cap_z) - p;
+                pen = sqrt(dot(diff, diff));
+                n_local = diff * rcp(max(asfloat(0x358637BDu), pen));
+                cap_hit = true;
+            }
+        }
+        if (!cap_hit) {
+            float xz_len = sqrt(dx_seg * dx_seg + dz_seg * dz_seg);
+            float inv_xz = rcp(max(asfloat(0x358637BDu), xz_len));
+            float dir_x = dx_seg * inv_xz;
+            float dir_z = dz_seg * inv_xz;
+            float proj = prev_p.z * dir_z + prev_p.x * dir_x;
+            float cx = mad(-proj, dir_x, prev_p.x);
+            float cz = mad(-proj, dir_z, prev_p.z);
+            float c2 = cz * cz + cx * cx;
+            if (c2 < R2) {
+                float half_chord = sqrt(R2 - c2);
+                float hx = mad(-half_chord, dir_x, cx);
+                float hz = mad(-half_chord, dir_z, cz);
+                float t_hit = (abs(dx_seg) > asfloat(0x358637BDu))
+                    ? ((p.x - hx) * rcp(dx_seg))
+                    : ((dz_seg != 0.0f) ? ((p.z - hz) * rcp(dz_seg)) : 0.0f);
+                if (t_hit > 0.0f && t_hit < 1.0f) {
+                    float hy = mad(t_hit, prev_p.y - p.y, p.y);
+                    if (abs(hy) <= H) {
+                        float3 diff = float3(hx, hy, hz) - p;
+                        pen = sqrt(dot(diff, diff));
+                        n_local = diff * rcp(max(asfloat(0x358637BDu), pen));
+                    }
+                }
+            }
+        }
+    }
+}
+
 static inline void quat_to_mat3(float4 q, out float3 r0, out float3 r1, out float3 r2) {
     float3 q2 = q.xyz + q.xyz;
     float  xx = q.x * q2.x;
@@ -82,21 +175,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float4 row_z   = WaveReadLaneFirst(asfloat(buf_inst.Load4(inst_off + 32u)));
     uint4  w48_60  = WaveReadLaneFirst(buf_inst.Load4(inst_off + 48u));  // +48..56 water plane/gravity, +60 dt/time
     uint   vps     = WaveReadLaneFirst(max(buf_inst.Load(inst_off + 84u) & 255u, 1u));
-    uint3  bbox_w  = WaveReadLaneFirst(buf_inst.Load3(inst_off + 96u));  // +96..104 target unpack bbox
-    uint3  w160_68 = WaveReadLaneFirst(buf_inst.Load3(inst_off + 160u)); // +160 coll pad/fric, +164 vel/damp, +168 air_params
-    uint   w196    = WaveReadLaneFirst(buf_inst.Load(inst_off + 196u));  // +196 water damp/fric
-    uint3  w240_48 = WaveReadLaneFirst(buf_inst.Load3(inst_off + 240u)); // +240 cur_base, +244 prev_base, +248 coll_base
-    uint   w276    = WaveReadLaneFirst(buf_inst.Load(inst_off + 276u));  // +276 stick/bounce/fade
+    uint   cur_vert_base = WaveReadLaneFirst(buf_inst.Load(inst_off + 240u));
     uint   tgt_off = WaveReadLaneFirst(buf_inst.Load(inst_off + 320u));  // +320 target buffer byte base
 
-    uint cur_vert_base       = w240_48.x;
-    uint prev_vert_base      = w240_48.y;
-    uint colliders_byte_base = w240_48.z;
-    uint air_params          = w160_68.z;
-    uint collider_mask       = WaveReadLaneFirst(buf_asset.Load(116u));
-
-    // [PC 0x0154..0x0288] Native 32-bit div/mod replacing 64-bit emulated division #1
-    uint strand_id      = tid / vps;
+    // [PC 0x0154..0x0288] Reciprocal 32-bit div/mod replacing integer div/mod #1
+    uint strand_id      = udiv_u24_u8(tid, vps);
     uint vert_in_strand = tid - strand_id * vps;
 
     float3 pos_local;
@@ -126,66 +209,47 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         | (is_underwater ? 0x40000000u : 0u);
 
     // -------------------------------------------------------------------------
-    // [PC 0x08f4..0x09dc] Unpack skinned target position from t73
+    // [PC 0x0158..0x0d20] Root target unpack vs non-root dynamics & target constraint
+    // (For root vertices, vert_in_strand == 0, wind/drag/buoyancy/integration and
+    //  their SGPR/VGPR loads are skipped completely.)
     // -------------------------------------------------------------------------
-    float3 cur_target;
-    {
-        float3 bbox_min  = float3(f16tof32(bbox_w.x),        f16tof32(bbox_w.y),        f16tof32(bbox_w.z));
-        float3 bbox_size = float3(f16tof32(bbox_w.x >> 16u), f16tof32(bbox_w.y >> 16u), f16tof32(bbox_w.z >> 16u));
+    float3 pos;
+    if (vert_in_strand == 0u) {
+        uint3  bbox_w    = WaveReadLaneFirst(buf_inst.Load3(inst_off + 96u));
+        float3 bbox_min  = WaveReadLaneFirst(float3(f16tof32(bbox_w.x),        f16tof32(bbox_w.y),        f16tof32(bbox_w.z)));
+        float3 bbox_size = WaveReadLaneFirst(float3(f16tof32(bbox_w.x >> 16u), f16tof32(bbox_w.y >> 16u), f16tof32(bbox_w.z >> 16u)));
+        pos = unpack_target(buf_target.Load2(tgt_off + (tid << 4u) + 4u), 1u, bbox_min, bbox_size);
+    } else {
+        uint4  w64_76         = WaveReadLaneFirst(buf_inst.Load4(inst_off + 64u)); // +64..72 wind, +76 flags/drag
+        uint2  w164_68        = WaveReadLaneFirst(buf_inst.Load2(inst_off + 164u)); // +164 vel/damp, +168 air_params
+        uint   w196           = WaveReadLaneFirst(buf_inst.Load(inst_off + 196u));  // +196 water damp
+        uint   prev_vert_base = WaveReadLaneFirst(buf_inst.Load(inst_off + 244u));
+        uint   water_params   = WaveReadLaneFirst(buf_asset.Load(108u));
+        uint   stiff_a_off    = WaveReadLaneFirst(buf_asset.Load(68u));
+        uint   stiff_b_off    = WaveReadLaneFirst(buf_asset.Load(52u));
+        uint   w112           = WaveReadLaneFirst(buf_asset.Load(112u));
+        uint   strand_tbl_off = WaveReadLaneFirst(buf_asset.Load(0u));
+        uint   use_tpack      = WaveReadLaneFirst(buf_asset.Load(60u));
+        uint2  sc_air         = WaveReadLaneFirst(buf_inst.Load2(inst_off + 172u));
+        bool   any_underwater = WaveActiveAnyTrue(is_underwater);
+        uint2  sc_water       = any_underwater ? WaveReadLaneFirst(buf_inst.Load2(inst_off + 184u)) : sc_air;
 
-        uint2 tgt_yz = buf_target.Load2(tgt_off + (tid << 4u) + 4u);
-        cur_target = mad(
-            float3(
-                float(tgt_yz.x >> 16u),
-                float(tgt_yz.y & 0xFFFFu),
-                float(tgt_yz.y >> 16u)
-            ) * asfloat(0x37800080u),
-            bbox_size,
-            bbox_min
-        );
-    }
+        uint   air_params   = w164_68.y;
+        float  dt           = WaveReadLaneFirst(max(asfloat(0x3B360B61u), (override_dt_u12 != 0u) ? (float(override_dt_u12) * asfloat(0x39800801u)) : f16tof32(w48_60.w)));
+        float  half_dt      = WaveReadLaneFirst(0.5f * dt);
+        float  inv_dt       = WaveReadLaneFirst(rcp(dt));
+        float  frame_time_f = WaveReadLaneFirst(float(w48_60.w >> 16u));
 
-    float3 pos = cur_target;
+        float  vel_lim       = WaveReadLaneFirst(abs(f16tof32(w164_68.x)));
+        float  air_damping   = WaveReadLaneFirst(f16tof32(w164_68.x >> 16u));
+        float  water_damping = WaveReadLaneFirst(f16tof32(w196));
 
-    // -------------------------------------------------------------------------
-    // [PC 0x0158..0x08f0, 0x09e0..0x0d20] Non-root dynamics & target constraint
-    // (For root vertices, vert_in_strand == 0, pos stays cur_target and none of
-    //  wind/drag/buoyancy/integration is read downstream.)
-    // -------------------------------------------------------------------------
-    uint4 w64_76         = WaveReadLaneFirst(buf_inst.Load4(inst_off + 64u)); // +64..72 wind, +76 flags/drag
-    uint  water_params   = WaveReadLaneFirst(buf_asset.Load(108u));
-    uint  stiff_a_off    = WaveReadLaneFirst(buf_asset.Load(68u));
-    uint  stiff_b_off    = WaveReadLaneFirst(buf_asset.Load(52u));
-    uint  w112           = WaveReadLaneFirst(buf_asset.Load(112u));
-    uint  strand_tbl_off = WaveReadLaneFirst(buf_asset.Load(0u));
-    uint  use_tpack      = WaveReadLaneFirst(buf_asset.Load(60u));
-    uint2 sc_air         = WaveReadLaneFirst(buf_inst.Load2(inst_off + 172u));
-    bool  any_underwater = WaveActiveAnyTrue(is_underwater);
-    uint2 sc_water       = any_underwater ? WaveReadLaneFirst(buf_inst.Load2(inst_off + 184u)) : sc_air;
+        float  nl_u8    = WaveReadLaneFirst(float((w112 >> 16u) & 255u));
+        float  nl_exp   = WaveReadLaneFirst(asfloat(0x3C40C0C2u) * nl_u8);
+        float  lo_c     = max(0.0f, mad(nl_u8, asfloat(0xBB1A33CFu), asfloat(0x3F4CCCCDu)));
+        float  hi_c     = min(2.0f, mad(nl_u8, asfloat(0x3B1A33CFu), asfloat(0x3F99999Au)));
+        float  dt_blend = WaveReadLaneFirst(mad(15.0f * (hi_c - lo_c), dt, lo_c));
 
-    float dt           = WaveReadLaneFirst(max(asfloat(0x3B360B61u), (override_dt_u12 != 0u) ? (float(override_dt_u12) * asfloat(0x39800801u)) : f16tof32(w48_60.w)));
-    float half_dt      = WaveReadLaneFirst(0.5f * dt);
-    float inv_dt       = WaveReadLaneFirst(rcp(dt));
-    float frame_time_f = WaveReadLaneFirst(float(w48_60.w >> 16u));
-
-    float vel_lim       = WaveReadLaneFirst(abs(f16tof32(w160_68.y)));
-    float air_damping   = WaveReadLaneFirst(f16tof32(w160_68.y >> 16u));
-    float water_damping = WaveReadLaneFirst(f16tof32(w196));
-
-    float nl_u8    = WaveReadLaneFirst(float((w112 >> 16u) & 255u));
-    float nl_exp   = WaveReadLaneFirst(asfloat(0x3C40C0C2u) * nl_u8);
-    float lo_c     = max(0.0f, mad(nl_u8, asfloat(0xBB1A33CFu), asfloat(0x3F4CCCCDu)));
-    float hi_c     = min(2.0f, mad(nl_u8, asfloat(0x3B1A33CFu), asfloat(0x3F99999Au)));
-    float dt_blend = WaveReadLaneFirst(mad(15.0f * (hi_c - lo_c), dt, lo_c));
-
-    float stick_u8        = WaveReadLaneFirst(float((w276 >> 16u) & 255u));
-    uint  num_colliders   = air_params >> 24u;
-    float bounce_factor   = WaveReadLaneFirst(stick_u8 * asfloat(0x3B808081u));
-    float fade_scale      = WaveReadLaneFirst(saturate(mad(stick_u8, asfloat(0xBB808081u), asfloat(0x3EFAE148u))));
-    float air_fric_base   = WaveReadLaneFirst(float((w160_68.x >> 8u) & 255u) * asfloat(0x3D70F0F2u));
-    float water_fric_base = WaveReadLaneFirst(float(w196 >> 24u) * asfloat(0x3B808081u));
-
-    if (vert_in_strand != 0u) {
         float3 parent_pos_local = asfloat(buf_verts.Load3((cur_vert_base + tid - 1u) * 36u + 12u));
         uint   prev_off         = (prev_vert_base + tid) * 36u;
         uint3  prev_24_32       = buf_verts.Load3(prev_off + 24u);
@@ -226,9 +290,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         float3 seg_vec = (world_pos - trans) - rot_parent;
 
         // [PC 0x03d0..0x0518, 0x0520..0x06cc] Wind phase & turbulence flutter (skipped when turb_scale == 0)
-        uint  env_params   = is_underwater ? water_params : air_params;
-        float turb_u8      = float((env_params >> 16u) & 255u);
-        float turb_scale   = float((env_params >> 8u) & 255u) * asfloat(0x3C40C0C2u);
+        uint  env_params    = is_underwater ? water_params : air_params;
+        float turb_u8       = float((env_params >> 16u) & 255u);
+        float turb_scale    = float((env_params >> 8u) & 255u) * asfloat(0x3C40C0C2u);
         float3 wind_dir_raw = rel_dir;
 
         if (turb_scale != 0.0f) {
@@ -264,21 +328,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             float gust_factor;
             if (dot_rn > 0.0f) {
                 float a0 = mad(asfloat(0x3C2C0831u), phase_f, mad(sf, asfloat(0x3CCCCCCDu), 0.25f));
+                float w1_acc = 0.5f * sin(a0); // PC 0x05ec: v_sin_f32 div:2
                 float a1 = mad(asfloat(0x3D0F5C29u), phase_f, mad(sf, asfloat(0x3CCCCCCDu), 2.75f));
-                float a2 = mad(asfloat(0x3B03126Fu), phase_f, sf05 + 3.0f);
-                float a3 = mad(asfloat(0x3DA9FBE7u), phase_f, sf05 + 8.0f);
+                w1_acc = mad(asfloat(0x3E99999Au), sin(a1), w1_acc);
                 float a4 = mad(asfloat(0x3BF5C28Fu), phase_f, mad(asfloat(0x3CCCCCCDu), sf, 5.0f));
+                float w1 = mad(mad(asfloat(0x3E4CCCCDu), sin(a4), w1_acc), 0.5f, 0.5f);
+
+                float a2 = mad(asfloat(0x3B03126Fu), phase_f, sf05 + 3.0f);
+                float w2_acc = sin(a2);
+                float a3 = mad(asfloat(0x3DA9FBE7u), phase_f, sf05 + 8.0f);
+                w2_acc = asfloat(0x3E99999Au) * (sin(a3) + w2_acc);
                 float a5 = mad(asfloat(0x3D50E560u), phase_f, sf05 + 5.0f);
-
-                float s0 = 0.5f * sin(a0); // PC 0x05ec: v_sin_f32 div:2
-                float s1 = sin(a1);
-                float s2 = sin(a2);
-                float s3 = sin(a3);
-                float s4 = sin(a4);
-                float s5 = sin(a5);
-
-                float w1 = mad(mad(asfloat(0x3E4CCCCDu), s4, mad(asfloat(0x3E99999Au), s1, s0)), 0.5f, 0.5f);
-                float w2 = mad(mad(asfloat(0x3E99999Au), s3 + s2, asfloat(0x3ECCCCCDu) * s5),    0.5f, 0.5f);
+                float w2 = mad(mad(asfloat(0x3ECCCCCDu), sin(a5), w2_acc), 0.5f, 0.5f);
 
                 float p_val   = w1 * gust_base;
                 float pw      = p_val * w2;
@@ -363,8 +424,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         float inv_mass = mad(f16tof32(sc_pack.x), v_stiff_a, f16tof32(sc_pack.x >> 16u));
         float inv_im   = rcp(max(asfloat(0x358637BDu), inv_mass));
 
-        float3 to_target      = cur_target - pred_pos;
-        float  dist_to_target = sqrt(dot(to_target, to_target));
+        float3 to_target;
+        {
+            uint3  bbox_w    = WaveReadLaneFirst(buf_inst.Load3(inst_off + 96u));
+            float3 bbox_min  = WaveReadLaneFirst(float3(f16tof32(bbox_w.x),        f16tof32(bbox_w.y),        f16tof32(bbox_w.z)));
+            float3 bbox_size = WaveReadLaneFirst(float3(f16tof32(bbox_w.x >> 16u), f16tof32(bbox_w.y >> 16u), f16tof32(bbox_w.z >> 16u)));
+            float3 cur_target = unpack_target(buf_target.Load2(tgt_off + (tid << 4u) + 4u), 1u, bbox_min, bbox_size);
+            to_target = cur_target - pred_pos;
+        }
+        float dist_to_target = sqrt(dot(to_target, to_target));
 
         float v_stiff_b   = max(0.0f, f16tof32(buf_asset.Load(stiff_b_off + (tid << 2u))));
         float compliance  = mad(f16tof32(sc_pack.y), v_stiff_b, f16tof32(sc_pack.y >> 16u));
@@ -392,26 +460,40 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     // -------------------------------------------------------------------------
     // [PC 0x0d24..0x2224] Per-vertex collision loop over active colliders (t20)
+    // (Late-loaded collision uniforms avoid live overlap with dynamics.)
     // -------------------------------------------------------------------------
     float  accum_stiff_fade = 0.0f;
     float  accum_contact_w  = 0.0f;
     float3 accum_normal     = float3(0.0f, 0.0f, 0.0f);
     float  max_coll_w       = 0.0f;
 
+    uint  w276          = WaveReadLaneFirst(buf_inst.Load(inst_off + 276u));
+    float stick_u8      = WaveReadLaneFirst(float((w276 >> 16u) & 255u));
+    uint  collider_mask = WaveReadLaneFirst(buf_asset.Load(116u));
+    uint  num_colliders = WaveReadLaneFirst(buf_inst.Load(inst_off + 168u) >> 24u);
+
     if (collider_mask != 0u && num_colliders != 0u) {
         ByteAddressBuffer buf_colliders = ResourceDescriptorHeap[rv_table_raw_slot(table_base, 704u)];
+
+        uint colliders_byte_base = WaveReadLaneFirst(buf_inst.Load(inst_off + 248u));
+        uint coll_pad_w          = WaveReadLaneFirst(buf_inst.Load(inst_off + 160u));
+        uint water_fric_word     = WaveReadLaneFirst(buf_inst.Load(inst_off + 196u));
+
+        float bounce_factor   = WaveReadLaneFirst(stick_u8 * asfloat(0x3B808081u));
+        float fade_scale      = WaveReadLaneFirst(saturate(mad(stick_u8, asfloat(0xBB808081u), asfloat(0x3EFAE148u))));
+        float air_fric_base   = WaveReadLaneFirst(float((coll_pad_w >> 8u) & 255u) * asfloat(0x3D70F0F2u));
+        float water_fric_base = WaveReadLaneFirst(float(water_fric_word >> 24u) * asfloat(0x3B808081u));
 
         uint asset_flags_80 = WaveReadLaneFirst(buf_asset.Load(80u));
         bool flag_bit8      = ((asset_flags_80 >> 8u) & 1u) != 0u;
         bool flag_bit9      = ((asset_flags_80 >> 9u) & 1u) != 0u;
 
-        // [PC 0x0dc8..0x0e80] Native 32-bit mod replacing 64-bit emulated division #2
+        // [PC 0x0dc8..0x0e80] Reciprocal 32-bit mod replacing integer div/mod #2
         uint coll_vps       = WaveReadLaneFirst(max(buf_asset.Load(92u) & 255u, 1u));
-        uint coll_vis       = (coll_vps == vps) ? vert_in_strand : (tid % coll_vps);
+        uint coll_vis       = (coll_vps == vps) ? vert_in_strand : (tid - udiv_u24_u8(tid, coll_vps) * coll_vps);
         cur_keep           |= (coll_vis != 0u) ? 0x20000000u : 0u;
 
-        uint  coll_pad_w     = w160_68.x;
-        uint  pad_start_vert = coll_pad_w >> 24u;
+        uint  pad_start_vert = WaveReadLaneFirst(coll_pad_w >> 24u);
         float pad_val        = WaveReadLaneFirst(float((coll_pad_w >> 16u) & 255u) * asfloat(0x39CD9A68u));
         cur_keep            |= (coll_vis >= pad_start_vert) ? 0x08000000u : 0u;
 
@@ -453,26 +535,27 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             float c_fric       = WaveReadLaneFirst(float((c_flags >> 8u)  & 255u) * asfloat(0x3B808081u));
 
             if (can_test) {
-                float pad_radius = ((cur_keep & 0x08000000u) != 0u) ? pad_val : 0.0f;
-
             // [PC 0x10a4..0x1110] Transform current vertex into collider local space
             float3 p_diff = pos - c_pos;
-            float3 p      = mad(p_diff.z, q_r2, mad(p_diff.y, q_r1, p_diff.x * q_r0));
+            float3 p      = mat3_mul_t(q_r0, q_r1, q_r2, p_diff);
 
             float3 n_local = float3(0.0f, 0.0f, 0.0f);
             float  pen     = -FLT_MAX_VAL;
             float  raw_w   = 0.0f;
 
             // Wave-uniform primitive dispatch
-            if (c_type == 2u) {
+            [branch]
+            switch (c_type) {
+            case 2u: {
                 // -------------------------------------------------------------
                 // [PC 0x1118..0x11b8] Type 2: Tapered capsule push-out
                 // w0 = r_bot, w1 = r_top, w2 = half_len
                 // -------------------------------------------------------------
-                float r_bot    = asfloat(c_hdr.x);
-                float r_top    = asfloat(c_hdr.y);
-                float half_len = asfloat(c_hdr.z);
-                float rad_top  = r_top + pad_radius;
+                float pad_radius = ((cur_keep & 0x08000000u) != 0u) ? pad_val : 0.0f;
+                float r_bot      = WaveReadLaneFirst(asfloat(c_hdr.x));
+                float r_top      = WaveReadLaneFirst(asfloat(c_hdr.y));
+                float half_len   = WaveReadLaneFirst(asfloat(c_hdr.z));
+                float rad_top    = r_top + pad_radius;
 
                 float dy;
                 float rad;
@@ -483,7 +566,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                     float rad_bot = r_bot + pad_radius;
                     dy = p.y + half_len;
                     if (p.y >= -half_len) {
-                        float t = (half_len > 0.0f) ? (dy * rcp(half_len + half_len)) : 0.0f;
+                        float t = (half_len > 0.0f) ? (dy * WaveReadLaneFirst(rcp(half_len + half_len))) : 0.0f;
                         rad = mad(1.0f - t, rad_bot, t * rad_top);
                         dy  = 0.0f;
                     } else {
@@ -500,104 +583,44 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                     raw_w   = saturate(mad(pen, c_inv_margin, 1.0f));
                     n_local = float3(p.x, dy, p.z) * inv_dist;
                 }
-            } else if (c_type == 4u) {
+                break;
+            }
+            case 4u: {
                 // -------------------------------------------------------------
                 // [PC 0x11c0..0x1678] Type 4: Swept finite cylinder
                 // w0 = radius, w1 = half_height
                 // -------------------------------------------------------------
-                float  R          = asfloat(c_hdr.x) + pad_radius;
-                float  H          = asfloat(c_hdr.y) + pad_radius;
+                float  pad_radius = ((cur_keep & 0x08000000u) != 0u) ? pad_val : 0.0f;
+                float  R          = WaveReadLaneFirst(asfloat(c_hdr.x)) + pad_radius;
+                float  H          = WaveReadLaneFirst(asfloat(c_hdr.y)) + pad_radius;
                 float4 q_prev     = WaveReadLaneFirst(asfloat(buf_colliders.Load4(c_off + 48u)));
                 float3 c_prev_pos = WaveReadLaneFirst(asfloat(buf_colliders.Load3(c_off + 64u)));
-                float3 prev_p     = quat_rot_inv(q_prev, world_pos - c_prev_pos);
+                float3 qp_r0, qp_r1, qp_r2;
+                quat_to_mat3(q_prev, qp_r0, qp_r1, qp_r2);
+                qp_r0 = WaveReadLaneFirst(qp_r0);
+                qp_r1 = WaveReadLaneFirst(qp_r1);
+                qp_r2 = WaveReadLaneFirst(qp_r2);
+                float3 prev_p     = mat3_mul_t(qp_r0, qp_r1, qp_r2, world_pos - c_prev_pos);
 
-                if (!((p.y > H && prev_p.y > H) || (p.y < -H && prev_p.y < -H))) {
-                    bool   has_hit      = false;
-                    bool   need_raycast = true;
-                    float3 hit_pt       = float3(0.0f, 0.0f, 0.0f);
-
-                    // [PC 0x12c4..0x13a0] Check if prev_p started inside the cylinder
-                    if (abs(prev_p.y) < abs(H)) {
-                        float prev_r = sqrt(prev_p.x * prev_p.x + prev_p.z * prev_p.z);
-                        if (prev_r < abs(R)) {
-                            float d_cap  = H - abs(prev_p.y);
-                            float d_side = R - prev_r;
-                            if (d_cap < d_side) {
-                                hit_pt = float3(prev_p.x, fsign(prev_p.y) * H, prev_p.z);
-                            } else {
-                                float inv_pr = rcp(max(asfloat(0x358637BDu), prev_r));
-                                hit_pt = float3((prev_p.x * inv_pr) * R, prev_p.y, (prev_p.z * inv_pr) * R);
-                            }
-                            has_hit      = true;
-                            need_raycast = false;
-                        }
-                    }
-
-                    // [PC 0x13a8..0x1610] Swept raycast prev_p -> p against caps & side wall
-                    if (need_raycast) {
-                        float dy_seg = p.y - prev_p.y;
-                        float over_h = abs(prev_p.y) - H;
-                        float dx_seg = p.x - prev_p.x;
-                        float dz_seg = p.z - prev_p.z;
-                        float R2     = R * R;
-
-                        bool test_wall = true;
-                        if (over_h > 0.0f) {
-                            // abs(dy_seg) >= over_h > 0 is guaranteed by the Y-slab reject above
-                            float inv_abs_dy = rcp(abs(dy_seg));
-                            float cap_x = mad(abs(over_h) * dx_seg, inv_abs_dy, prev_p.x);
-                            float cap_z = mad(abs(over_h) * dz_seg, inv_abs_dy, prev_p.z);
-                            if (cap_x * cap_x + cap_z * cap_z < R2) {
-                                hit_pt    = float3(cap_x, fsign(prev_p.y) * H, cap_z);
-                                has_hit   = true;
-                                test_wall = false;
-                            }
-                        }
-
-                        // Unified cylinder wall test (deduplicates identical PC 0x1430..0x1514 & 0x1528..0x160c)
-                        if (test_wall) {
-                            float xz_len = sqrt(dx_seg * dx_seg + dz_seg * dz_seg);
-                            float inv_xz = rcp(max(asfloat(0x358637BDu), xz_len));
-                            float dir_x  = dx_seg * inv_xz;
-                            float dir_z  = dz_seg * inv_xz;
-                            float proj   = prev_p.z * dir_z + prev_p.x * dir_x;
-                            float cx     = mad(-proj, dir_x, prev_p.x);
-                            float cz     = mad(-proj, dir_z, prev_p.z);
-                            float c2     = cz * cz + cx * cx;
-                            if (c2 < R2) {
-                                float half_chord = sqrt(R2 - c2);
-                                float hx = mad(-half_chord, dir_x, cx);
-                                float hz = mad(-half_chord, dir_z, cz);
-                                float t_hit = (abs(dx_seg) > asfloat(0x358637BDu))
-                                    ? ((p.x - hx) * rcp(dx_seg))
-                                    : ((dz_seg != 0.0f) ? ((p.z - hz) * rcp(dz_seg)) : 0.0f);
-                                if (t_hit > 0.0f && t_hit < 1.0f) {
-                                    float hy = mad(t_hit, prev_p.y - p.y, p.y);
-                                    hit_pt  = float3(hx, hy, hz);
-                                    has_hit = (abs(hy) <= H);
-                                }
-                            }
-                        }
-                    }
-
-                    // [PC 0x1614..0x1674] Penetration & normal from hit_pt
-                    if (has_hit) {
-                        float3 diff    = hit_pt - p;
-                        pen            = sqrt(dot(diff, diff));
-                        float inv_pen  = rcp(max(asfloat(0x358637BDu), pen));
-                        n_local        = diff * inv_pen;
-                    }
-                }
+                collide_type4_swept_cylinder(p, prev_p, R, H, pen, n_local);
                 raw_w = 0.0f;
-            } else if (c_type == 6u) {
+                break;
+            }
+            case 6u: {
                 // -------------------------------------------------------------
                 // [PC 0x1680..0x1a84] Type 6: Swept OBB
                 // w0, w1, w2 = half_extents (x, y, z)
                 // -------------------------------------------------------------
-                float3 half_ext   = float3(asfloat(c_hdr.x), asfloat(c_hdr.y), asfloat(c_hdr.z)) + pad_radius;
+                float  pad_radius = ((cur_keep & 0x08000000u) != 0u) ? pad_val : 0.0f;
+                float3 half_ext   = WaveReadLaneFirst(float3(asfloat(c_hdr.x), asfloat(c_hdr.y), asfloat(c_hdr.z))) + pad_radius;
                 float4 q_prev     = WaveReadLaneFirst(asfloat(buf_colliders.Load4(c_off + 48u)));
                 float3 c_prev_pos = WaveReadLaneFirst(asfloat(buf_colliders.Load3(c_off + 64u)));
-                float3 prev_p     = quat_rot_inv(q_prev, world_pos - c_prev_pos);
+                float3 qp_r0, qp_r1, qp_r2;
+                quat_to_mat3(q_prev, qp_r0, qp_r1, qp_r2);
+                qp_r0 = WaveReadLaneFirst(qp_r0);
+                qp_r1 = WaveReadLaneFirst(qp_r1);
+                qp_r2 = WaveReadLaneFirst(qp_r2);
+                float3 prev_p     = mat3_mul_t(qp_r0, qp_r1, qp_r2, world_pos - c_prev_pos);
                 float3 clipped_prev = prev_p;
 
                 // [PC 0x1710..0x1964] Inside-OBB face projection vs ray slab clipping
@@ -655,14 +678,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                         (axis == 2) ? s_sel : 0.0f
                     );
                 }
-            } else if (c_type == 16u) {
+                break;
+            }
+            case 16u: {
                 // -------------------------------------------------------------
                 // [PC 0x1a88..0x1bac] Type 16: Half-ellipsoid interior containment
                 // w0 = rx, w1 = ry, w2 = rz
                 // -------------------------------------------------------------
-                float rx = asfloat(c_hdr.x) - pad_radius;
-                float ry = asfloat(c_hdr.y) - pad_radius;
-                float rz = asfloat(c_hdr.z) - pad_radius;
+                float pad_radius = ((cur_keep & 0x08000000u) != 0u) ? pad_val : 0.0f;
+                float ry_sgpr    = WaveReadLaneFirst(asfloat(c_hdr.y));
+                float ry         = ry_sgpr - pad_radius;
 
                 float w_bnd = saturate(mad(p.x, c_inv_margin, 1.0f));
                 if (c_fade_top > 0.0f) {
@@ -675,6 +700,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 }
 
                 if (w_bnd > 0.0f) {
+                    float rx         = WaveReadLaneFirst(asfloat(c_hdr.x)) - pad_radius;
+                    float rz         = WaveReadLaneFirst(asfloat(c_hdr.z)) - pad_radius;
                     float px_pos     = max(0.0f, p.x);
                     float ex         = (px_pos == 0.0f) ? 0.0f : (px_pos * rcp(rx));
                     float ey         = (p.y    == 0.0f) ? 0.0f : (p.y    * rcp(ry));
@@ -689,26 +716,28 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                         n_local = float3(-px_pos, -p.y, -p.z) * inv_len;
                     }
                 }
-            } else if (c_type == 17u) {
+                break;
+            }
+            case 17u: {
                 // -------------------------------------------------------------
                 // [PC 0x1bb0..0x1cf8] Type 17: Half-capsule interior containment
                 // NOTE: w0 = r_top (+half_len), w1 = r_bot (-half_len), w2 = half_len
                 // -------------------------------------------------------------
-                float r_top    = asfloat(c_hdr.x) - pad_radius;
-                float half_len = asfloat(c_hdr.z);
+                float pad_radius = ((cur_keep & 0x08000000u) != 0u) ? pad_val : 0.0f;
+                float half_len   = WaveReadLaneFirst(asfloat(c_hdr.z));
                 float w_bnd    = saturate(mad(p.x, c_inv_margin, 1.0f));
 
                 float dy;
                 float rad;
                 if (p.y > half_len) {
                     dy  = p.y - half_len;
-                    rad = r_top;
+                    rad = WaveReadLaneFirst(asfloat(c_hdr.x)) - pad_radius;
                     if (c_fade_top > 0.0f) {
-                        float f_top = saturate(mad(mad(r_top, 1.0f - c_fade_top, -dy), c_inv_margin, 1.0f));
+                        float f_top = saturate(mad(mad(rad, 1.0f - c_fade_top, -dy), c_inv_margin, 1.0f));
                         w_bnd = min(w_bnd, f_top);
                     }
                 } else {
-                    float r_bot = asfloat(c_hdr.y) - pad_radius;
+                    float r_bot = WaveReadLaneFirst(asfloat(c_hdr.y)) - pad_radius;
                     dy = p.y + half_len;
                     if (p.y < -half_len) {
                         rad = r_bot;
@@ -717,7 +746,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                             w_bnd = min(w_bnd, f_bot);
                         }
                     } else {
-                        float t = (half_len > 0.0f) ? (dy * rcp(half_len + half_len)) : 0.0f;
+                        float r_top = WaveReadLaneFirst(asfloat(c_hdr.x)) - pad_radius;
+                        float t = (half_len > 0.0f) ? (dy * WaveReadLaneFirst(rcp(half_len + half_len))) : 0.0f;
                         rad = mad(1.0f - t, r_bot, t * r_top);
                         dy  = 0.0f;
                     }
@@ -736,21 +766,26 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                         }
                     }
                 }
-            } else if (c_type == 20u) {
+                break;
+            }
+            case 20u: {
                 // -------------------------------------------------------------
                 // [PC 0x0f88..0x0fb0, 0x1d20..0x1eb0] Type 20: Blended YZ capsule containment
                 // Packed f16: w0=(r_top, r_bot), w1=(scale_r, offset_k), w2=(half_x, half_y)
                 // -------------------------------------------------------------
-                float r_top_raw = f16tof32(c_hdr.x)        - pad_radius;
-                float r_bot_raw = f16tof32(c_hdr.x >> 16u) - pad_radius;
-                float scale_r   = f16tof32(c_hdr.y);
-                float offset_k  = f16tof32(c_hdr.y >> 16u);
-                float hx        = f16tof32(c_hdr.z)        - pad_radius;
-                float hy        = f16tof32(c_hdr.z >> 16u) - pad_radius;
+                float pad_radius = ((cur_keep & 0x08000000u) != 0u) ? pad_val : 0.0f;
+                float r_top_f16  = WaveReadLaneFirst(f16tof32(c_hdr.x));
+                float r_bot_f16 = WaveReadLaneFirst(f16tof32(c_hdr.x >> 16u));
+                float scale_r   = WaveReadLaneFirst(f16tof32(c_hdr.y));
+                float offset_k  = WaveReadLaneFirst(f16tof32(c_hdr.y >> 16u));
+                float hx_f16    = WaveReadLaneFirst(f16tof32(c_hdr.z));
+                float hy_f16    = WaveReadLaneFirst(f16tof32(c_hdr.z >> 16u));
 
-                bool  bot_gt_top = (r_bot_raw > r_top_raw);
+                bool  bot_gt_top = (r_bot_f16 > r_top_f16);
+                float hy         = hy_f16 - pad_radius;
+                float r_top_raw  = r_top_f16 - pad_radius;
                 float y_hi       = hy + (bot_gt_top ? (offset_k * r_top_raw) : 0.0f);
-                float w_bnd      = saturate(mad(hx - abs(p.x), c_inv_margin, 1.0f));
+                float w_bnd      = saturate(mad((hx_f16 - pad_radius) - abs(p.x), c_inv_margin, 1.0f));
 
                 float dy;
                 float rad;
@@ -762,7 +797,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                         w_bnd = min(w_bnd, f_top);
                     }
                 } else {
-                    float y_lo = (bot_gt_top ? 0.0f : (offset_k * (-r_bot_raw))) - hy;
+                    float r_bot_raw = r_bot_f16 - pad_radius;
+                    float y_lo      = (bot_gt_top ? 0.0f : (offset_k * (-r_bot_raw))) - hy;
                     if (p.y < y_lo) {
                         dy  = hy + p.y;
                         rad = r_bot_raw;
@@ -792,10 +828,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                         }
                     }
                 }
-            } else {
+                break;
+            }
+            default: {
                 // [PC 0x1d00..0x1d1c] Default fallback for unrecognized types (e.g. 21):
                 // raw_w = 1.0f allows containment_hit=1 if c_type > 14, then w is zeroed at PC 0x1f54.
                 raw_w = 1.0f;
+                break;
+            }
             }
 
             // -----------------------------------------------------------------
@@ -827,18 +867,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 // [PC 0x1f90..0x2218] Kinematic target snap vs push-out & friction
                 // -------------------------------------------------------------
                 if (c_is_kinematic_snap && w > 0.0f) {
-                    uint2 prev_tp = buf_target.Load2(tgt_off + (tid << 4u));
-                    float3 bbox_min_k  = float3(f16tof32(bbox_w.x),        f16tof32(bbox_w.y),        f16tof32(bbox_w.z));
-                    float3 bbox_size_k = float3(f16tof32(bbox_w.x >> 16u), f16tof32(bbox_w.y >> 16u), f16tof32(bbox_w.z >> 16u));
-                    float3 prev_target = mad(
-                        float3(
-                            float(prev_tp.x & 0xFFFFu),
-                            float(prev_tp.x >> 16u),
-                            float(prev_tp.y & 0xFFFFu)
-                        ) * asfloat(0x37800080u),
-                        bbox_size_k,
-                        bbox_min_k
-                    );
+                    uint3  bbox_w_k    = WaveReadLaneFirst(buf_inst.Load3(inst_off + 96u));
+                    float3 bbox_min_k  = WaveReadLaneFirst(float3(f16tof32(bbox_w_k.x),        f16tof32(bbox_w_k.y),        f16tof32(bbox_w_k.z)));
+                    float3 bbox_size_k = WaveReadLaneFirst(float3(f16tof32(bbox_w_k.x >> 16u), f16tof32(bbox_w_k.y >> 16u), f16tof32(bbox_w_k.z >> 16u)));
+                    float3 prev_target = unpack_target(buf_target.Load2(tgt_off + (tid << 4u)), 0u, bbox_min_k, bbox_size_k);
                     pos = mad(w, prev_target - pos, pos);
                 } else {
                     pos = mad(pen_pos, n_world, pos);
@@ -849,11 +881,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                     }
 
                     if (w > asfloat(0x358637BDu)) {
-                        // Relative displacement wrt collider rigid-body motion
+                        // Relative displacement wrt collider rigid-body motion via wave-uniform Q_cur * Q_prev^T
                         float4 q_prev_w   = WaveReadLaneFirst(asfloat(buf_colliders.Load4(c_off + 48u)));
                         float3 c_prev_w   = WaveReadLaneFirst(asfloat(buf_colliders.Load3(c_off + 64u)));
-                        float3 prev_local = quat_rot_inv(q_prev_w, world_pos - c_prev_w);
-                        float3 prev_rot = float3(dot(q_r0, prev_local), dot(q_r1, prev_local), dot(q_r2, prev_local));
+                        float3 qp_r0, qp_r1, qp_r2;
+                        quat_to_mat3(q_prev_w, qp_r0, qp_r1, qp_r2);
+                        qp_r0 = WaveReadLaneFirst(qp_r0);
+                        qp_r1 = WaveReadLaneFirst(qp_r1);
+                        qp_r2 = WaveReadLaneFirst(qp_r2);
+                        float3 rd_r0 = WaveReadLaneFirst(float3(dot(q_r0, qp_r0), dot(q_r0, qp_r1), dot(q_r0, qp_r2)));
+                        float3 rd_r1 = WaveReadLaneFirst(float3(dot(q_r1, qp_r0), dot(q_r1, qp_r1), dot(q_r1, qp_r2)));
+                        float3 rd_r2 = WaveReadLaneFirst(float3(dot(q_r2, qp_r0), dot(q_r2, qp_r1), dot(q_r2, qp_r2)));
+                        float3 wp = world_pos - c_prev_w;
+                        float3 prev_rot = float3(dot(rd_r0, wp), dot(rd_r1, wp), dot(rd_r2, wp));
                         float3 rel_disp = (pos - c_pos) - prev_rot;
 
                         float  disp_n    = dot(rel_disp, n_world);

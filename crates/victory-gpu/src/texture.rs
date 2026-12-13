@@ -2526,6 +2526,9 @@ impl Staging {
                 // and one of before would say nothing changed. Only textures
                 // whose memory was written come here.
                 let (hash, digests) = digest_and_levels(&self.layout, self.first, read);
+                if last.hash == Some(hash) {
+                    return;
+                }
                 last.hash = Some(hash);
                 self.detile_with_digests(read, digests);
             });
@@ -2590,7 +2593,7 @@ impl Staging {
         // finds mapped stays mapped (see `crate::watch::title_memory_reading_of`;
         // without it a page went between the asking and the read in runs 71 and 74).
         let use_copy = through_copy() || crate::soft::any(start, start + size);
-        let _mapped = if use_copy {
+        let mut mapped_span = if use_copy {
             None
         } else if no_wait() {
             // Not waited for: while the runtime remaps title memory the
@@ -2618,6 +2621,7 @@ impl Staging {
             let mut raced = false;
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                drop(mapped_span.take());
                 if raced_coming(last) {
                     last.partial = None;
                     raced = true;
@@ -2660,6 +2664,7 @@ impl Staging {
         }
         // (Pages the runtime shows through its table, `crate::soft`, are not
         // mapped: read through it, never in place, which would map them.)
+        let mut precheck_changed = false;
         if !through_copy()
             && let Some(prev_hash) = last.hash
             && crate::soft::all(start, start + size)
@@ -2683,6 +2688,7 @@ impl Staging {
                 if hash == prev_hash {
                     return size;
                 }
+                precheck_changed = true;
             }
         }
         if use_copy || crate::soft::any(start, start + size) {
@@ -2702,10 +2708,12 @@ impl Staging {
                 if !soft_copied {
                     crate::host::copy_mapped(tiled.as_mut_ptr(), self.memory, size, false);
                 }
+                drop(mapped_span.take());
                 if raced_coming(last) {
                     return 0;
                 }
-                let (hash, digests) = digest_maybe_levels(&self.layout, self.first, tiled, last.hash.is_none());
+                let (hash, digests) =
+                    digest_maybe_levels(&self.layout, self.first, tiled, last.hash.is_none() || precheck_changed);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
@@ -2837,8 +2845,10 @@ impl Staging {
             }
             if got != 0 {
                 let (hash, digests) = digest_and_levels(&self.layout, self.first, read);
-                last.hash = Some(hash);
-                self.detile_with_digests(read, digests);
+                if last.hash != Some(hash) {
+                    last.hash = Some(hash);
+                    self.detile_with_digests(read, digests);
+                }
                 self.read_at.store(0, Relaxed);
             }
             got
@@ -2948,6 +2958,7 @@ impl Staging {
             depth_pitch: usize,
             len: usize,
             zero_only: bool,
+            row_band: Option<(u32, u32)>,
         }
 
         #[derive(Clone, Copy)]
@@ -2958,8 +2969,8 @@ impl Staging {
             tiled_len: usize,
         }
         // SAFETY: `DetilePtrs` borrows read-only `layout` and `tiled` plus disjoint
-        // per-subresource `[offset, offset + len)` destination ranges in `self.data`,
-        // and all worker closures complete before `detile_levels` returns.
+        // per-subresource or per-row-band `[offset, offset + len)` destination ranges
+        // in `self.data`, and all worker closures complete before `detile_levels` returns.
         unsafe impl Send for DetilePtrs {}
         // SAFETY: as above; no mutable aliasing between distinct `DetileItem`s.
         unsafe impl Sync for DetilePtrs {}
@@ -2982,27 +2993,44 @@ impl Staging {
                     let mut scratch = cell.borrow_mut();
                     let full_overwrite = layout.mips.get(item.mip as usize).is_some_and(|m| {
                         let row_bytes = (m.width as usize).saturating_mul(layout.desc.element_bytes as usize);
-                        let slice_bytes = (m.height as usize).saturating_mul(item.pitch);
-                        item.pitch == row_bytes
-                            && item.depth_pitch == slice_bytes
-                            && item.len == (m.depth as usize).saturating_mul(item.depth_pitch)
+                        match item.row_band {
+                            Some((y0, y1)) => {
+                                item.pitch == row_bytes && item.len == (y1 - y0) as usize * item.pitch
+                            }
+                            None => {
+                                let slice_bytes = (m.height as usize).saturating_mul(item.pitch);
+                                item.pitch == row_bytes
+                                    && item.depth_pitch == slice_bytes
+                                    && item.len == (m.depth as usize).saturating_mul(item.depth_pitch)
+                            }
+                        }
                     });
                     if scratch.len() < item.len {
                         scratch.resize(item.len, 0);
                     } else if !full_overwrite {
                         scratch[..item.len].fill(0);
                     }
-                    let res = layout.detile(
-                        tiled,
-                        item.mip,
-                        item.slice,
-                        &mut scratch[..item.len],
-                        item.pitch,
-                        item.depth_pitch,
-                    );
+                    let res = match item.row_band {
+                        Some((y0, y1)) => layout.detile_rows(
+                            tiled,
+                            item.mip,
+                            item.slice,
+                            y0..y1,
+                            &mut scratch[..item.len],
+                            item.pitch,
+                        ),
+                        None => layout.detile(
+                            tiled,
+                            item.mip,
+                            item.slice,
+                            &mut scratch[..item.len],
+                            item.pitch,
+                            item.depth_pitch,
+                        ),
+                    };
                     if res.is_ok() {
                         // SAFETY: `scratch[..item.len]` is initialized and `dst` holds `item.len`
-                        // bytes of WC upload memory disjoint across subresources.
+                        // bytes of WC upload memory disjoint across items.
                         unsafe {
                             std::ptr::copy_nonoverlapping(scratch.as_ptr(), dst, item.len);
                         }
@@ -3018,9 +3046,15 @@ impl Staging {
                     return false;
                 }
             } else {
-                // SAFETY: disjoint subresource slice of the mapped staging buffer.
+                // SAFETY: disjoint subresource or row-band slice of the mapped staging buffer.
                 let linear = unsafe { std::slice::from_raw_parts_mut(dst, item.len) };
-                if let Err(e) = layout.detile(tiled, item.mip, item.slice, linear, item.pitch, item.depth_pitch) {
+                let res = match item.row_band {
+                    Some((y0, y1)) => {
+                        layout.detile_rows(tiled, item.mip, item.slice, y0..y1, linear, item.pitch)
+                    }
+                    None => layout.detile(tiled, item.mip, item.slice, linear, item.pitch, item.depth_pitch),
+                };
+                if let Err(e) = res {
                     tracing::warn!(?e, mip = item.mip, slice = item.slice, "texture not detiled");
                     return false;
                 }
@@ -3028,6 +3062,7 @@ impl Staging {
             true
         }
 
+        let wide = crate::shadow::wide_threads_count();
         let mut offsets: Vec<u64> = self.footprints.iter().map(|fp| fp.Offset).collect();
         offsets.sort_unstable();
         offsets.dedup();
@@ -3050,15 +3085,50 @@ impl Staging {
             if !zero_only {
                 total_detile_bytes = total_detile_bytes.saturating_add(len);
             }
-            items.push(DetileItem {
-                mip,
-                slice,
-                offset: footprint.Offset as usize,
-                pitch,
-                depth_pitch: pitch * rows as usize,
-                len,
-                zero_only,
-            });
+            let base_off = footprint.Offset as usize;
+            let split_rows = !zero_only
+                && f.Depth == 1
+                && self.layout.mips.get(mip as usize).is_some_and(|m| m.depth == 1 && m.height == rows)
+                && len >= (512 << 10)
+                && rows >= 8
+                && wide > 1;
+            if split_rows {
+                let bands = (len / (256 << 10)).clamp(2, 8).min(wide).min(rows as usize);
+                for b in 0..bands {
+                    let y0 = (b * rows as usize / bands) as u32;
+                    let y1 = ((b + 1) * rows as usize / bands) as u32;
+                    if y0 == y1 {
+                        continue;
+                    }
+                    let band_off = base_off + y0 as usize * pitch;
+                    let band_end = if b + 1 == bands {
+                        base_off + len
+                    } else {
+                        (base_off + y1 as usize * pitch).min(base_off + len)
+                    };
+                    items.push(DetileItem {
+                        mip,
+                        slice,
+                        offset: band_off,
+                        pitch,
+                        depth_pitch: pitch * rows as usize,
+                        len: band_end.saturating_sub(band_off),
+                        zero_only: false,
+                        row_band: Some((y0, y1)),
+                    });
+                }
+            } else {
+                items.push(DetileItem {
+                    mip,
+                    slice,
+                    offset: base_off,
+                    pitch,
+                    depth_pitch: pitch * rows as usize,
+                    len,
+                    zero_only,
+                    row_band: None,
+                });
+            }
         }
         if items.is_empty() {
             return;
@@ -3069,7 +3139,6 @@ impl Staging {
             tiled: tiled.as_ptr(),
             tiled_len: tiled.len(),
         };
-        let wide = crate::shadow::wide_threads_count();
         let idle = crate::shadow::wide_idle_workers();
         let min_helpers = if total_detile_bytes >= if idle > 0 { 1 << 20 } else { 2 << 20 } { wide.min(4) } else { 0 };
         let helpers = if items.len() >= 2 && total_detile_bytes >= (256 << 10) && wide > 1 {

@@ -896,7 +896,7 @@ impl PresentWorker {
         PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
-    fn wait_idle_timeout(&self, max_wait: std::time::Duration) -> bool {
+    fn wait_idle_timeout(&self, max_wait: std::time::Duration, wait_completion: bool) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.busy {
             return true;
@@ -908,21 +908,40 @@ impl PresentWorker {
         let normal_deadline = began + max_wait;
         let wakeup_deadline = began + max_wait.max(std::time::Duration::from_millis(2));
         while st.busy {
+            if !wait_completion && st.in_present {
+                st.bypassed_gen = st.present_gen;
+                PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                return false;
+            }
             // While `Present(N)` is still queued before `victory-present` picks it up,
             // wait up to `wakeup_deadline` (2 ms safety cap) so Frame N+1 does not cut ahead
             // of Frame N in DXGI queue order. Once in flight, bypass at `normal_deadline`.
+            let now = std::time::Instant::now();
             let deadline = if st.in_present { normal_deadline } else { wakeup_deadline };
-            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            let Some(rem) = deadline.checked_duration_since(now) else {
                 st.bypassed_gen = st.present_gen;
                 PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 return false;
             };
-            let (guard, res) = self.idle.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
-            st = guard;
-            if res.timed_out() && st.busy && std::time::Instant::now() >= if st.in_present { normal_deadline } else { wakeup_deadline } {
-                st.bypassed_gen = st.present_gen;
-                PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                return false;
+            if rem < std::time::Duration::from_millis(1) {
+                // Windows `Condvar::wait_timeout` (`SleepConditionVariableSRW`) rounds any
+                // sub-ms timeout up to >= 1 ms; spin+yield briefly instead.
+                drop(st);
+                for _ in 0..32 {
+                    std::hint::spin_loop();
+                }
+                std::thread::yield_now();
+                st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            } else {
+                let wait_dur = rem.saturating_sub(std::time::Duration::from_micros(500));
+                if wait_dur < std::time::Duration::from_millis(1) {
+                    drop(st);
+                    std::thread::yield_now();
+                    st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                } else {
+                    let (guard, _) = self.idle.wait_timeout(st, wait_dur).unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                }
             }
         }
         PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -960,7 +979,7 @@ fn present_worker() -> Option<&'static PresentWorker> {
             };
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-            crate::cores::keep_on_other_cores("victory-present");
+            crate::cores::keep_on_fast_cores("victory-present");
             loop {
                 let job = {
                     let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1002,9 +1021,9 @@ fn present_worker_wait_idle() {
     }
 }
 
-fn present_worker_wait_idle_timeout(max_wait: std::time::Duration) {
+fn present_worker_wait_idle_timeout(max_wait: std::time::Duration, wait_completion: bool) {
     if let Some(Some(w)) = PRESENT_WORKER.get() {
-        let _ = w.wait_idle_timeout(max_wait);
+        let _ = w.wait_idle_timeout(max_wait, wait_completion);
     }
 }
 
@@ -1170,7 +1189,8 @@ fn worker() {
             crate::diag_state::set_send(crate::diag_state::SendState::WaitPresent);
             let budget = present_wait_budget();
             if !budget.is_zero() {
-                present_worker_wait_idle_timeout(budget);
+                let wait_completion = super::present_stage::last_present_ok();
+                present_worker_wait_idle_timeout(budget, wait_completion);
             }
         }
         // Coalesce an already-queued trailing `present_copy` / `DeferredCopy`
@@ -2398,10 +2418,10 @@ mod tests {
         }));
         entered.wait();
 
-        assert!(!w.wait_idle_timeout(Duration::from_millis(2)));
+        assert!(!w.wait_idle_timeout(Duration::from_millis(2), true));
         // Same `present_gen` latches bypassed: second timeout returns immediately without sleeping 50ms.
         let t0 = Instant::now();
-        assert!(!w.wait_idle_timeout(Duration::from_millis(50)));
+        assert!(!w.wait_idle_timeout(Duration::from_millis(50), true));
         assert!(t0.elapsed() < Duration::from_millis(15));
 
         *release.0.lock().unwrap() = true;
@@ -2414,7 +2434,7 @@ mod tests {
         w.start_fn(Box::new(move || {
             done_job.store(true, Ordering::Release);
         }));
-        assert!(w.wait_idle_timeout(Duration::from_millis(500)));
+        assert!(w.wait_idle_timeout(Duration::from_millis(500), true));
         assert!(done.load(Ordering::Acquire));
 
         stop.store(true, Ordering::Release);
@@ -2441,7 +2461,7 @@ mod tests {
         // Waiting with `max_wait = 50 us` while `!in_present` must NOT bypass at 50 us;
         // it must wait up to `wakeup_deadline` (~2 ms safety cap) before timing out.
         let t0 = Instant::now();
-        assert!(!w.wait_idle_timeout(Duration::from_micros(50)));
+        assert!(!w.wait_idle_timeout(Duration::from_micros(50), true));
         assert!(t0.elapsed() >= Duration::from_millis(1));
         assert!(!ran.load(Ordering::Acquire));
 
@@ -2469,7 +2489,64 @@ mod tests {
             st.pending.take().unwrap()
         };
         w.run_one(job2);
-        assert!(w.wait_idle_timeout(Duration::from_millis(500)));
+        assert!(w.wait_idle_timeout(Duration::from_millis(500), true));
         assert!(next_ran.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn present_worker_occluded_mode_returns_immediately_once_in_present() {
+        use super::{Condvar, Mutex, Ordering, PresentWorker};
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let w = Arc::new(PresentWorker::new());
+        let w_bg = w.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let bg = std::thread::spawn(move || {
+            loop {
+                let job = {
+                    let mut st = w_bg.state.lock().unwrap();
+                    while st.pending.is_none() {
+                        if stop_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                        st = w_bg.has_work.wait(st).unwrap();
+                    }
+                    st.in_present = true;
+                    let job = st.pending.take().unwrap();
+                    drop(st);
+                    w_bg.idle.notify_all();
+                    job
+                };
+                w_bg.run_one(job);
+            }
+        });
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_job = entered.clone();
+        let release_job = release.clone();
+        w.start_fn(Box::new(move || {
+            entered_job.wait();
+            let mut g = release_job.0.lock().unwrap();
+            while !*g {
+                g = release_job.1.wait(g).unwrap();
+            }
+        }));
+        entered.wait();
+
+        let t0 = Instant::now();
+        assert!(!w.wait_idle_timeout(Duration::from_millis(50), false));
+        assert!(t0.elapsed() < Duration::from_millis(10));
+
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        w.wait_idle();
+
+        stop.store(true, Ordering::Release);
+        w.has_work.notify_all();
+        let _ = bg.join();
     }
 }

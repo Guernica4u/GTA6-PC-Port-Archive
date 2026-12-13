@@ -4024,6 +4024,8 @@ impl HostHeap {
         if whole == 0 || self.free.load(Relaxed) < CHUNK * 4 {
             return None;
         }
+        #[cfg(windows)]
+        let _prio = crate::inplace::HighPriorityGuard::enter();
         let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         let (cursors, taken) = &mut *guard;
         if cursors[lane] == u32::MAX {
@@ -4046,6 +4048,8 @@ impl HostHeap {
         if out.fetch_sub(n, AcqRel) != n {
             return;
         }
+        #[cfg(windows)]
+        let _prio = crate::inplace::HighPriorityGuard::enter();
         let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         if (c as usize) < (self.dynamic / CHUNK) as usize {
             let given = guard.1.clear_chunk(c as usize);
@@ -4093,6 +4097,8 @@ impl HostHeap {
             crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
             return Some(first);
         }
+        #[cfg(windows)]
+        let _prio = crate::inplace::HighPriorityGuard::enter();
         let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         let (cursors, taken) = &mut *guard;
         // A lane starts its own part of the slots (the first at 0).
@@ -6101,6 +6107,8 @@ impl HostHeap {
         if (at as usize) >= end {
             return;
         }
+        #[cfg(windows)]
+        let _prio = crate::inplace::HighPriorityGuard::enter();
         let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         let given = guard.1.clear_range(at as usize, end);
         if given > 0 {

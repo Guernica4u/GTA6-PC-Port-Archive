@@ -339,14 +339,14 @@ fn writes_through_the_pool_are_changes_of_the_table_pages_that_show_its_pages() 
     // texture picked by index asks nothing after its upload); then,
     // guarded, it is stamped and told, and leaves the set.
     let asked = crate::watch::writes(heap, heap + PAGE, true).unwrap();
-    assert!(PENDING.lock().unwrap().contains_key(&page));
+    assert!(pending_shard(page).lock().unwrap().contains_key(&page));
     drop(kernel);
     look_again();
     assert!(
         stamp_of(page).is_some_and(|w| w > asked.0),
         "told once guarded"
     );
-    assert!(!PENDING.lock().unwrap().contains_key(&page));
+    assert!(!pending_shard(page).lock().unwrap().contains_key(&page));
     assert!(crate::watch::guard_soft_aliases(heap, heap + PAGE).is_empty());
 
     crate::watch::title_memory_unmapping(heap, 2 * PAGE);
@@ -1322,7 +1322,7 @@ fn writes_through_a_view_another_asking_guarded_again_are_still_taken() {
             newer(&after, calm.0),
             "a write through the pool, guarded again by another asking, is a change of the heap's page (by the frame: {by_frame})"
         );
-        assert!(!PENDING.lock().unwrap().contains_key(&page), "settled");
+        assert!(!pending_shard(page).lock().unwrap().contains_key(&page), "settled");
         let quiet = crate::watch::writes(heap, heap + PAGE, true).unwrap();
         assert!(!newer(&quiet, after.0), "and nothing new after that");
     }
@@ -1465,7 +1465,7 @@ fn every_change_of_a_table_page_reaches_the_copies_and_the_texture_pass() {
     // play-20261128-000452.)
     let kernel = crate::watch::kernel_writing(pool, 8);
     drop(kernel);
-    PENDING.lock().unwrap().remove(&page);
+    pending_shard(page).lock().unwrap().remove(&page);
     guard_for_upload(heap, heap + PAGE);
     TOLD.lock().unwrap().retain(|&p| p != page);
     // SAFETY: as above.
@@ -1805,7 +1805,7 @@ fn resting_pending_page_stays_pending_without_reguard_and_notifies_textures() {
         crate::inplace::alias_of(heap),
         crate::inplace::Alias::One(other) if other == pool
     ));
-    assert!(PENDING.lock().unwrap().contains_key(&page));
+    assert!(pending_shard(page).lock().unwrap().contains_key(&page));
 
     TOLD.lock().unwrap().retain(|&p| p != page);
     let before = crate::watch::next_asking();
@@ -1820,12 +1820,12 @@ fn resting_pending_page_stays_pending_without_reguard_and_notifies_textures() {
     );
     if crate::watch::alias_is_resting(heap) {
         assert!(
-            PENDING.lock().unwrap().contains_key(&page),
+            pending_shard(page).lock().unwrap().contains_key(&page),
             "resting PENDING page stays in PENDING while alias rests"
         );
     }
 
-    PENDING.lock().unwrap().remove(&page);
+    pending_shard(page).lock().unwrap().remove(&page);
     WAITING.set(page, false);
     crate::watch::title_memory_unmapping(heap, PAGE);
     title_memory_soft(heap, PAGE, false);
@@ -1854,7 +1854,7 @@ fn look_again_overflow_pages_stay_pending_without_stamping() {
 
     let overflow_page = pages[super::MAX_LOOK_AGAIN_GUARD];
     assert!(
-        PENDING.lock().unwrap().contains_key(&overflow_page),
+        pending_shard(overflow_page).lock().unwrap().contains_key(&overflow_page),
         "overflow page above MAX_LOOK_AGAIN_GUARD must stay pending"
     );
     assert!(
@@ -1862,12 +1862,11 @@ fn look_again_overflow_pages_stay_pending_without_stamping() {
         "overflow page must not be stamped as if resting"
     );
 
-    let mut pending = PENDING.lock().unwrap();
     for &p in &pages {
+        let mut pending = pending_shard(p).lock().unwrap();
         pending.remove(&p);
         WAITING.set(p, false);
     }
-    drop(pending);
     unstamp(base, COUNT * PAGE);
     title_memory_soft(base, COUNT * PAGE, false);
 }

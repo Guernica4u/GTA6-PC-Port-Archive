@@ -288,15 +288,16 @@ pub fn bench_sample_end() -> Vec<f64> {
 pub use memory::ready_ahead as title_memory_ready_ahead;
 #[cfg(windows)]
 pub use inplace::{
-    title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_soft_views_batch,
-    title_memory_view, title_memory_views_batch,
+    HighPriorityGuard, title_memory_freeing, title_memory_section, title_memory_section_gone,
+    title_memory_soft_views_batch, title_memory_view, title_memory_views_batch,
 };
 #[cfg(windows)]
 pub use soft::{
     Coming, SOFT_BATCH_ABORTED, SoftHooks, soft_abort_on_coming, soft_counts, soft_pages_level,
     soft_told, title_memory_asking, title_memory_coming,
     title_memory_coming_raced, title_memory_leaving, title_memory_soft, title_memory_soft_batch,
-    title_memory_soft_batch_for_remap, title_memory_soft_clear_bit, title_memory_soft_clear_bits_batch,
+    title_memory_soft_batch_for_remap, title_memory_soft_batch_for_remap_cleared,
+    title_memory_soft_clear_bit, title_memory_soft_clear_bits_batch,
     title_memory_soft_mapped, title_memory_soft_mapped_access, title_memory_soft_shown,
     title_memory_soft_shown_batch, title_memory_soft_shown_batch_stamped, title_memory_there,
     title_memory_unchanged, use_soft_pages, use_soft_pages_batch, use_soft_pages_visit,

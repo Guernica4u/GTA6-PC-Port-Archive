@@ -483,6 +483,8 @@ fn for_stamps_in(
     true
 }
 
+const PENDING_SHARDS: usize = 32;
+
 /// Table pages (page numbers) another view of which was opened, or could not
 /// be made read-only: looked at again once a frame ([`each_frame`]), whether
 /// anyone asks about them or not. A texture shaders pick by index is filled
@@ -493,8 +495,33 @@ fn for_stamps_in(
 /// it was opened again since it was looked at ([`settle`]). Taken inside the
 /// guards' lock (a fault opening a view tells of it here), never the other
 /// way round.
-static PENDING: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static PENDING: [std::sync::Mutex<std::collections::BTreeMap<usize, u64>>; PENDING_SHARDS] =
+    [const { std::sync::Mutex::new(std::collections::BTreeMap::new()) }; PENDING_SHARDS];
+
+#[inline]
+fn pending_shard_index(page: usize) -> usize {
+    ((page >> 4) ^ (page >> 9)) & (PENDING_SHARDS - 1)
+}
+
+#[inline]
+fn pending_shard(page: usize) -> &'static std::sync::Mutex<std::collections::BTreeMap<usize, u64>> {
+    &PENDING[pending_shard_index(page)]
+}
+
+#[inline]
+fn pending_shard_mask_for_range(first: usize, last: usize) -> u32 {
+    let mut b = first >> 4;
+    let last_b = (last - 1) >> 4;
+    if last_b - b >= PENDING_SHARDS - 1 {
+        return u32::MAX;
+    }
+    let mut mask = 0u32;
+    while b <= last_b {
+        mask |= 1u32 << ((b ^ (b >> 5)) & (PENDING_SHARDS - 1));
+        b += 1;
+    }
+    mask
+}
 
 /// Numbers the notices put into [`PENDING`].
 static NOTICES: AtomicU64 = AtomicU64::new(0);
@@ -914,10 +941,31 @@ fn pending(pages: &[usize]) {
     if pages.is_empty() {
         return;
     }
-    let mut set = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    for &page in pages {
+    if let &[page] = pages {
+        let mut set = pending_shard(page).lock().unwrap_or_else(|e| e.into_inner());
         set.insert(page, NOTICES.fetch_add(1, Ordering::Relaxed) + 1);
         WAITING.set(page, true);
+        return;
+    }
+    let mut by_shard: Vec<(usize, usize)> = pages
+        .iter()
+        .map(|&page| (pending_shard_index(page), page))
+        .collect();
+    by_shard.sort_unstable();
+    let mut i = 0;
+    while i < by_shard.len() {
+        let shard = by_shard[i].0;
+        let mut end = i + 1;
+        while end < by_shard.len() && by_shard[end].0 == shard {
+            end += 1;
+        }
+        let base_notice = NOTICES.fetch_add((end - i) as u64, Ordering::Relaxed);
+        let mut set = PENDING[shard].lock().unwrap_or_else(|e| e.into_inner());
+        for (offset, &(_, page)) in by_shard[i..end].iter().enumerate() {
+            set.insert(page, base_notice + offset as u64 + 1);
+            WAITING.set(page, true);
+        }
+        i = end;
     }
 }
 
@@ -933,18 +981,37 @@ fn waiting(first: usize, last: usize) -> Vec<(usize, u64)> {
     if last - first <= BITS_MOST && bits_first() && !WAITING.any_in(first, last) {
         return Vec::new();
     }
-    PENDING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range(first..last)
-        .map(|(&page, &n)| (page, n))
-        .collect()
+    if last - first == 1 {
+        let set = pending_shard(first).lock().unwrap_or_else(|e| e.into_inner());
+        return set.get(&first).map(|&n| vec![(first, n)]).unwrap_or_default();
+    }
+    let mut mask = pending_shard_mask_for_range(first, last);
+    let mut out = Vec::new();
+    let mut contributing_shards = 0usize;
+    while mask != 0 {
+        let shard = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let before = out.len();
+        let set = PENDING[shard].lock().unwrap_or_else(|e| e.into_inner());
+        if !set.is_empty() {
+            out.extend(set.range(first..last).map(|(&page, &n)| (page, n)));
+        }
+        drop(set);
+        if out.len() > before {
+            contributing_shards += 1;
+        }
+    }
+    if contributing_shards > 1 {
+        out.sort_unstable_by_key(|&(page, _)| page);
+    }
+    out
 }
 
-/// Batched [`waiting`] acquiring `PENDING` once across non-empty page ranges.
+/// Batched [`waiting`] acquiring touched [`PENDING`] shards once across non-empty page ranges.
 fn waiting_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, u64)> {
     let mut need_lock: Vec<(usize, usize)> = Vec::new();
     let check_bits = bits_first();
+    let mut mask = 0u32;
     for &(first, last) in ranges {
         if first >= last {
             continue;
@@ -952,15 +1019,33 @@ fn waiting_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, u64)> {
         if last - first <= BITS_MOST && check_bits && !WAITING.any_in(first, last) {
             continue;
         }
+        if mask != u32::MAX {
+            mask |= pending_shard_mask_for_range(first, last);
+        }
         need_lock.push((first, last));
     }
     if need_lock.is_empty() {
         return Vec::new();
     }
-    let set = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
-    for (first, last) in need_lock {
-        out.extend(set.range(first..last).map(|(&page, &n)| (page, n)));
+    let mut contributing_shards = 0usize;
+    while mask != 0 {
+        let shard = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let before = out.len();
+        let set = PENDING[shard].lock().unwrap_or_else(|e| e.into_inner());
+        if !set.is_empty() {
+            for &(first, last) in &need_lock {
+                out.extend(set.range(first..last).map(|(&page, &n)| (page, n)));
+            }
+        }
+        drop(set);
+        if out.len() > before {
+            contributing_shards += 1;
+        }
+    }
+    if (contributing_shards > 1 || need_lock.len() > 1) && out.len() > 1 {
+        out.sort_unstable_by_key(|&(page, _)| page);
     }
     out
 }
@@ -972,12 +1057,42 @@ fn settle(waiting: &[(usize, u64)], keep: impl Fn(usize) -> bool) {
     if waiting.is_empty() {
         return;
     }
-    let mut set = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    for &(page, n) in waiting {
-        if !keep(page) && set.get(&page) == Some(&n) {
+    if let &[(page, n)] = waiting {
+        if keep(page) {
+            return;
+        }
+        let mut set = pending_shard(page).lock().unwrap_or_else(|e| e.into_inner());
+        if set.get(&page) == Some(&n) {
             set.remove(&page);
             WAITING.set(page, false);
         }
+        return;
+    }
+    let mut to_settle: Vec<(usize, usize, u64)> = Vec::new();
+    for &(page, n) in waiting {
+        if !keep(page) {
+            to_settle.push((pending_shard_index(page), page, n));
+        }
+    }
+    if to_settle.is_empty() {
+        return;
+    }
+    to_settle.sort_unstable_by_key(|&(shard, page, _)| (shard, page));
+    let mut i = 0;
+    while i < to_settle.len() {
+        let shard = to_settle[i].0;
+        let mut end = i + 1;
+        while end < to_settle.len() && to_settle[end].0 == shard {
+            end += 1;
+        }
+        let mut set = PENDING[shard].lock().unwrap_or_else(|e| e.into_inner());
+        for &(_, page, n) in &to_settle[i..end] {
+            if set.get(&page) == Some(&n) {
+                set.remove(&page);
+                WAITING.set(page, false);
+            }
+        }
+        i = end;
     }
 }
 
@@ -1099,22 +1214,33 @@ pub fn title_memory_soft_clear_bits_batch(addrs: &[usize]) {
 /// exact `(at, false)` then `(at, true)` semantics while taking each GPU-side
 /// lock (`STAMPS`, `STAMP_FRAMES`, `FINALS`, descriptor remap) once per batch.
 pub fn title_memory_soft_batch(removed: &[usize], added: &[usize]) {
-    title_memory_soft_batch_impl(removed, added, false);
+    title_memory_soft_batch_impl(removed, added, false, false);
 }
 
 /// Variant of [`title_memory_soft_batch`] for callers that immediately follow
 /// with [`crate::watch::title_memory_soft_remapped_batch`] under `Remapping`,
 /// omitting the duplicate `shown_with_batch` and `note_other_pages_batch` work.
 pub fn title_memory_soft_batch_for_remap(removed: &[usize], added: &[usize]) {
-    title_memory_soft_batch_impl(removed, added, true);
+    title_memory_soft_batch_impl(removed, added, true, false);
 }
 
-fn title_memory_soft_batch_impl(removed: &[usize], added: &[usize], remapped_follows: bool) {
+/// Variant of [`title_memory_soft_batch_for_remap`] for callers that already
+/// cleared `SOFT` bits for `removed` via [`title_memory_soft_clear_bits_batch`].
+pub fn title_memory_soft_batch_for_remap_cleared(removed: &[usize], added: &[usize]) {
+    title_memory_soft_batch_impl(removed, added, true, true);
+}
+
+fn title_memory_soft_batch_impl(
+    removed: &[usize],
+    added: &[usize],
+    remapped_follows: bool,
+    bits_already_cleared: bool,
+) {
     if !removed.is_empty() {
         let mut rem_pages: Vec<usize> = removed.iter().map(|&at| at / PAGE).collect();
         rem_pages.sort_unstable();
         rem_pages.dedup();
-        {
+        if !bits_already_cleared {
             let mut clear = SoftClearScope::begin();
             if SOFT.set_sorted_iter_no_fence(rem_pages.iter().copied(), false) {
                 std::sync::atomic::fence(Ordering::SeqCst);

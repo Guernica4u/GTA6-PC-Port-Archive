@@ -853,6 +853,34 @@ impl Section {
         }
         Some(base + index * PAGE)
     }
+
+    fn ensure_window(&self) {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
+        if !*ON || self.pages == 0 {
+            return;
+        }
+        let _ = self.window.get_or_init(|| {
+            // SAFETY: the whole of a section we own.
+            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
+        });
+    }
+
+    fn window_committed_fast(&self, index: usize) -> Option<usize> {
+        use std::sync::atomic::Ordering;
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
+        if !*ON || index >= self.pages {
+            return None;
+        }
+        let base = *self.window.get()?;
+        if base == 0 {
+            return None;
+        }
+        let committed = (self.committed[index / 64].load(Ordering::Acquire) >> (index % 64)) & 1 != 0;
+        committed.then_some(base + index * PAGE)
+    }
 }
 
 impl Section {
@@ -1302,6 +1330,7 @@ fn shown_slice_at(slice: &Slice) -> Vec<(usize, usize)> {
     let section = Arc::as_ptr(&slice.section) as usize;
     let shard = shown_shard(section, slice.index);
     let mut out = {
+        let _prio = victory_gpu::HighPriorityGuard::enter();
         let shown = SHOWN[shard].0.read().unwrap_or_else(|e| e.into_inner());
         shown.at(slice)
     };
@@ -1734,12 +1763,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // For the GPU side's in-place census: only a committed section can be
         // opened as a host heap.
         victory_gpu::title_memory_section(handle as usize, (pages * PAGE) as u64, on_wine());
-        Arc::new(Section {
+        let sec = Arc::new(Section {
             handle,
             pages,
             window: std::sync::OnceLock::new(),
             committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-        })
+        });
+        sec.ensure_window();
+        sec
     });
     let sections: Vec<Arc<Section>> = sections.collect();
     let mut table = page_table_mut();
@@ -2013,6 +2044,7 @@ fn shown_of(slices: &[Option<Slice>], offset: usize, len: usize) -> Vec<(usize, 
             let hi = (offset + len).min(PAGE);
             let shard = shown_shard(Arc::as_ptr(&slice.section) as usize, slice.index);
             {
+                let _prio = victory_gpu::HighPriorityGuard::enter();
                 let shown = SHOWN[shard].0.read().unwrap_or_else(|e| e.into_inner());
                 shown.collect_at(slice, offset, hi, &mut pieces);
             }
@@ -2038,9 +2070,12 @@ fn shown_of(slices: &[Option<Slice>], offset: usize, len: usize) -> Vec<(usize, 
         while stop < by_shard.len() && by_shard[stop].0 == shard {
             stop += 1;
         }
-        let shown = SHOWN[shard].0.read().unwrap_or_else(|e| e.into_inner());
-        for &(_, lo, hi, slice) in &by_shard[i..stop] {
-            shown.collect_at(slice, lo, hi, &mut pieces);
+        {
+            let _prio = victory_gpu::HighPriorityGuard::enter();
+            let shown = SHOWN[shard].0.read().unwrap_or_else(|e| e.into_inner());
+            for &(_, lo, hi, slice) in &by_shard[i..stop] {
+                shown.collect_at(slice, lo, hi, &mut pieces);
+            }
         }
         i = stop;
     }

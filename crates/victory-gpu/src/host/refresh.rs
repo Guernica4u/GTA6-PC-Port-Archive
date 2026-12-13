@@ -1787,9 +1787,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
             crate::copystat::add(crate::copystat::C::Fallbacks, 1);
             let sparse = std::time::Instant::now();
             if n >= 64 << 10 {
-                read_sparse(at as *const u8, to, n);
+                read_sparse(at as *const u8, to, n, true);
             } else {
-                read_pieces(at as *const u8, to, n);
+                read_pieces(at as *const u8, to, n, true);
             }
             let sparse_elapsed = sparse.elapsed();
             SPARSE_STATS[0].fetch_add(sparse_elapsed.as_nanos() as u64, Ordering::Relaxed);
@@ -1831,9 +1831,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
     let sparse = std::time::Instant::now();
     if !title_dst && len >= 64 << 10 {
-        read_sparse(src, dst, len);
+        read_sparse(src, dst, len, true);
     } else {
-        read_pieces(src, dst, len);
+        read_pieces(src, dst, len, true);
     }
     let sparse_elapsed = sparse.elapsed();
     SPARSE_STATS[0].fetch_add(sparse_elapsed.as_nanos() as u64, Ordering::Relaxed);
@@ -1845,7 +1845,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
-pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
+pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize, initial_failed: bool) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
@@ -1858,75 +1858,87 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         // Fast O(log V) VAD lookup (~1 us) avoids `VirtualQuery`'s full PTE walk
         // (1-2 ms per call in the title's 24 GiB graphics pools) for placeholders,
         // wholly-uncommitted or wholly-committed private VADs, and mapped views.
-        if let Some(region) = crate::watch::query_region_addr(at_usize) {
-            let n = region
-                .allocation_base
-                .saturating_add(region.region_size)
-                .saturating_sub(at_usize)
-                .min(remaining);
-            if n > 0 {
-                let is_placeholder = region.region_type & crate::watch::REGION_PLACEHOLDER != 0;
-                let is_private = region.region_type & crate::watch::REGION_PRIVATE != 0;
-                let is_mapped = !is_placeholder && region.region_type & crate::watch::REGION_MAPPED_PAGEFILE != 0;
-                if is_placeholder || (is_private && region.commit_size == 0) {
-                    if crate::soft::any(at_usize, at_usize + n) {
-                        for_pieces(at_usize, n, 64 << 10, |piece, k| {
-                            let into = to.wrapping_add(piece - at_usize);
-                            if crate::soft::any(piece, piece + k) {
-                                if !read(piece as *const u8, into, k) {
-                                    read_pieces(piece as *const u8, into, k);
+        match crate::watch::query_region_addr(at_usize) {
+            None => {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::Unmapped, remaining as u64);
+                // SAFETY: writable host destination.
+                unsafe { to.write_bytes(0, remaining) };
+                return;
+            }
+            Some(region) => {
+                let n = region
+                    .allocation_base
+                    .saturating_add(region.region_size)
+                    .saturating_sub(at_usize)
+                    .min(remaining);
+                if n > 0 {
+                    let is_placeholder = region.region_type & crate::watch::REGION_PLACEHOLDER != 0;
+                    let is_private = region.region_type & crate::watch::REGION_PRIVATE != 0;
+                    let is_mapped = !is_placeholder && region.region_type & crate::watch::REGION_MAPPED_PAGEFILE != 0;
+                    if is_placeholder || (is_private && region.commit_size == 0) {
+                        if crate::soft::any(at_usize, at_usize + n) {
+                            for_pieces(at_usize, n, 64 << 10, |piece, k| {
+                                let into = to.wrapping_add(piece - at_usize);
+                                if crate::soft::any(piece, piece + k) {
+                                    if !read(piece as *const u8, into, k) {
+                                        read_pieces(piece as *const u8, into, k, true);
+                                    }
+                                } else {
+                                    // SAFETY: writable host destination.
+                                    unsafe { into.write_bytes(0, k) };
                                 }
-                            } else {
-                                // SAFETY: writable host destination.
-                                unsafe { into.write_bytes(0, k) };
-                            }
-                        });
-                    } else {
-                        #[cfg(feature = "diagnostics")]
-                        crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-                        // SAFETY: writable host destination.
-                        unsafe { to.write_bytes(0, n) };
-                    }
-                    offset += n;
-                    continue;
-                }
-                if (is_mapped || (is_private && region.commit_size >= region.region_size))
-                    && region.allocation_protect != PAGE_NOACCESS
-                {
-                    if read(at, to, n) {
+                            });
+                        } else {
+                            #[cfg(feature = "diagnostics")]
+                            crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+                            // SAFETY: writable host destination.
+                            unsafe { to.write_bytes(0, n) };
+                        }
                         offset += n;
                         continue;
                     }
-                    let piece_limit = if is_mapped { 4 << 20 } else { 512 << 10 };
-                    if n <= piece_limit {
-                        read_pieces(at, to, n);
+                    if (is_mapped || (is_private && region.commit_size >= region.region_size))
+                        && region.allocation_protect != PAGE_NOACCESS
+                    {
+                        let mut already_failed = offset == 0 && n == len && initial_failed;
+                        if !already_failed && read(at, to, n) {
+                            offset += n;
+                            continue;
+                        }
+                        already_failed = true;
+                        let piece_limit = if is_mapped { 4 << 20 } else { 512 << 10 };
+                        if n <= piece_limit {
+                            read_pieces(at, to, n, already_failed && n <= (64 << 10));
+                            offset += n;
+                            continue;
+                        }
+                    }
+                    if is_private
+                        && region.commit_size > 0
+                        && region.commit_size.saturating_mul(2) >= region.region_size
+                        && region.allocation_protect != PAGE_NOACCESS
+                        && !(offset == 0 && n == len && initial_failed)
+                        && read(at, to, n)
+                    {
                         offset += n;
                         continue;
                     }
-                }
-                if is_private
-                    && region.commit_size > 0
-                    && region.commit_size.saturating_mul(2) >= region.region_size
-                    && region.allocation_protect != PAGE_NOACCESS
-                    && read(at, to, n)
-                {
-                    offset += n;
-                    continue;
-                }
-                if is_private
-                    && region.commit_size > 0
-                    && region.allocation_protect != PAGE_NOACCESS
-                    && n <= (512 << 10)
-                    && crate::safecopy::on()
-                {
-                    read_pieces(at, to, n);
-                    offset += n;
-                    continue;
+                    if is_private
+                        && region.commit_size > 0
+                        && region.allocation_protect != PAGE_NOACCESS
+                        && n <= (512 << 10)
+                        && crate::safecopy::on()
+                    {
+                        read_pieces(at, to, n, offset == 0 && n == len && initial_failed);
+                        offset += n;
+                        continue;
+                    }
                 }
             }
         }
         if remaining <= (512 << 10) && crate::safecopy::on() {
-            read_pieces(at, to, remaining);
+            read_pieces(at, to, remaining, offset == 0 && initial_failed);
             break;
         }
         // SAFETY: the query inspects an address and fills a local structure.
@@ -1935,7 +1947,7 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining);
+            read_pieces(at, to, remaining, offset == 0 && initial_failed);
             break;
         }
         if (info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS)
@@ -1951,7 +1963,7 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
                 let into = to.wrapping_add(piece - at as usize);
                 if crate::soft::any(piece, piece + k) {
                     if !read(piece as *const u8, into, k) {
-                        read_pieces(piece as *const u8, into, k);
+                        read_pieces(piece as *const u8, into, k, true);
                     }
                 } else {
                     // SAFETY: as below, a writable host destination.
@@ -1965,13 +1977,13 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             unsafe { to.write_bytes(0, n) };
         } else if !read(at, to, n) {
             // A mapping may change between query and read.
-            read_pieces(at, to, n);
+            read_pieces(at, to, n, true);
         }
         offset += n;
     }
 }
 
-pub(super) fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
+pub(super) fn read_pieces(src: *const u8, dst: *mut u8, len: usize, initial_failed: bool) {
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
@@ -1986,7 +1998,9 @@ pub(super) fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
             zero(to, n);
             return;
         }
-        if !read(at as *const u8, to, n) {
+        let piece_failed = (initial_failed && len <= (64 << 10)) || !read(at as *const u8, to, n);
+        if piece_failed {
+            let mut zeroed = 0usize;
             if !crate::soft::any(at, at + n) {
                 let whole_hole = match crate::watch::query_region_addr(at) {
                     None => true,
@@ -1995,7 +2009,10 @@ pub(super) fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
                         let is_placeholder = region.region_type & crate::watch::REGION_PLACEHOLDER != 0;
                         let is_uncommitted_private =
                             region.region_type & crate::watch::REGION_PRIVATE != 0 && region.commit_size == 0;
-                        reg_end >= at.saturating_add(n) && (is_placeholder || is_uncommitted_private)
+                        let is_uncommitted_mapped =
+                            region.region_type & crate::watch::REGION_MAPPED_PAGEFILE != 0 && region.commit_size == 0;
+                        reg_end >= at.saturating_add(n)
+                            && (is_placeholder || is_uncommitted_private || is_uncommitted_mapped)
                     }
                 };
                 if whole_hole {
@@ -2004,15 +2021,37 @@ pub(super) fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
                     zero(to, n);
                     return;
                 }
-            }
-            for_pieces(at, n, 4 << 10, |at, n| {
-                let to = dst.wrapping_add(at - src as usize);
-                if !read(at as *const u8, to, n) {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-                    zero(to, n);
+                use windows_sys::Win32::System::Memory::{
+                    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+                };
+                let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: bounded query on one failed <=64 KiB piece; fills `mbi`.
+                let queried = unsafe { VirtualQuery(at as *const _, &mut mbi, size_of_val(&mbi)) };
+                if queried == size_of_val(&mbi)
+                    && (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)
+                {
+                    let z = (mbi.BaseAddress as usize)
+                        .saturating_add(mbi.RegionSize)
+                        .saturating_sub(at)
+                        .min(n);
+                    if z > 0 {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::Unmapped, z as u64);
+                        zero(to, z);
+                        zeroed = z;
+                    }
                 }
-            });
+            }
+            if zeroed < n {
+                for_pieces(at + zeroed, n - zeroed, 4 << 10, |at, n| {
+                    let to = dst.wrapping_add(at - src as usize);
+                    if !read(at as *const u8, to, n) {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+                        zero(to, n);
+                    }
+                });
+            }
         }
     });
 }
@@ -2454,7 +2493,7 @@ mod read_sparse_tests {
         unsafe { std::ptr::write_bytes(mid, 0x5A, PAGE) };
 
         let mut dst = vec![0xFFu8; 3 * PAGE];
-        read_sparse(base.cast_const(), dst.as_mut_ptr(), dst.len());
+        read_sparse(base.cast_const(), dst.as_mut_ptr(), dst.len(), false);
 
         assert!(dst[..PAGE].iter().all(|&b| b == 0), "leading hole must zero-fill");
         assert!(dst[PAGE..2 * PAGE].iter().all(|&b| b == 0x5A), "committed page must copy");
