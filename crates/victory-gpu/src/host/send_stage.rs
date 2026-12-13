@@ -884,6 +884,7 @@ impl PresentWorker {
         st.pending = Some(job);
         st.busy = true;
         st.in_present = false;
+        self.idle_event.reset();
         drop(st);
         self.has_work.notify_one();
     }
@@ -918,7 +919,8 @@ impl PresentWorker {
             // (even when occluded) so `IDXGISwapChain3::Present` can acquire `host.queue` ahead
             // of Frame N+1's `ExecuteCommandLists`.
             let now = std::time::Instant::now();
-            let deadline = if st.in_present { normal_deadline } else { wakeup_deadline };
+            let in_call = st.in_present || super::present_stage::in_present_call();
+            let deadline = if in_call { normal_deadline } else { wakeup_deadline };
             let Some(rem) = deadline.checked_duration_since(now) else {
                 st.bypassed_gen = st.present_gen;
                 PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -971,7 +973,6 @@ fn present_worker() -> Option<&'static PresentWorker> {
                     let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if let Some(job) = st.pending.take() {
-                            st.in_present = true;
                             break job;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -979,8 +980,6 @@ fn present_worker() -> Option<&'static PresentWorker> {
                         st = w.has_work.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                w.idle.notify_all();
-                w.idle_event.signal();
                 #[cfg(feature = "diagnostics")]
                 crate::diag_state::set_present(crate::diag_state::WorkerBusyState::Active);
                 w.run_one(job);
@@ -2551,5 +2550,35 @@ mod tests {
         stop.store(true, Ordering::Release);
         w.has_work.notify_all();
         let _ = bg.join();
+    }
+
+    #[test]
+    fn start_fn_resets_stale_idle_event_from_previous_completion() {
+        use super::PresentWorker;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let w = PresentWorker::new();
+        // Complete a first job with no timeout waiter, leaving `idle_event` signaled.
+        w.start_fn(Box::new(|| {}));
+        let first_job = w.state.lock().unwrap().pending.take().unwrap();
+        w.run_one(first_job);
+
+        // Enqueue a second job that has not entered `Present`; `start_fn` must
+        // clear the stale `idle_event` so `wait_idle_timeout(50us)` enforces
+        // `wakeup_deadline` instead of waking immediately on the leftover signal.
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_job = ran.clone();
+        w.start_fn(Box::new(move || {
+            ran_job.store(true, Ordering::Release);
+        }));
+        let t0 = Instant::now();
+        assert!(!w.wait_idle_timeout(Duration::from_micros(50)));
+        assert!(t0.elapsed() >= Duration::from_millis(1));
+        assert!(!ran.load(Ordering::Acquire));
+
+        let second_job = w.state.lock().unwrap().pending.take().unwrap();
+        w.run_one(second_job);
     }
 }

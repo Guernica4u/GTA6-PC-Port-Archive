@@ -2413,3 +2413,42 @@ fn made_try_lock_is_none_while_locked_and_succeeds_after_unlock() {
     let acquired = std::thread::scope(|s| s.spawn(|| made.try_lock(7).is_some()).join().unwrap());
     assert!(acquired, "try_lock must succeed once the lock is dropped");
 }
+
+#[test]
+fn spans_find_covering_span_past_short_nested_and_clamped_spans() {
+    let mut spans = Spans::default();
+    let at = 0x7_0000_0000u64;
+    assert!(spans.note(1, at, at + 0x10_0000, true).is_empty());
+    assert!(spans.note(2, at + 0x1_0000, at + 0x1_2000, true).is_empty());
+    assert!(spans.note(3, at + 0x1_8000, at + 0x20_0000, true).is_empty());
+    spans.shows(3, 4, at + 0x1_a000);
+    assert_eq!(spans.slots_in(at + 0x2_0000, at + 0x2_1000), [1]);
+    assert_eq!(spans.slots_holding(at + 0x2_0000, at + 0x2_1000), [1]);
+}
+
+#[test]
+fn page_write_during_inflight_first_upload_invalidates_stale_write_token() {
+    let Some(heap) = HostHeap::new(false, 8) else {
+        return; // no host GPU
+    };
+    let at = 0x7fec_0000_0000u64;
+    let mut desc = [0u32; 16];
+    (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+    let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+    assert!(heap.note_buffer(1, Some(&view), false).is_empty());
+    let (queued, write_old) = heap.texture_slots_due(u64::MAX, 8).0[0];
+    assert_eq!(queued, 1);
+
+    let written = [(at, at + 0x1000)];
+    assert_eq!(heap.slots_written_under(&written, 50, true), [1, 0, 0]);
+
+    // Stale completion using pre-write token must be rejected so the slot stays due.
+    heap.texture_slot_done(1, write_old, None);
+    let due = heap.texture_slots_due(u64::MAX, 8).0;
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0, 1);
+    assert_ne!(due[0].1, write_old);
+
+    heap.texture_slot_done(1, due[0].1, None);
+    assert!(heap.texture_slots_due(u64::MAX, 8).0.is_empty());
+}

@@ -289,21 +289,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         float3 pos_im2  = p0_pos;
         float3 rest_im2 = rest0;
         float3 rest_im1 = decode_rest(buf_target.Load2(rest_base + (v1 << 4u)), bbox_min, bbox_ext);
+        bool   dt_le_1  = WaveReadLaneFirst(dt <= 1.0f);
+        float  half_bend_dt_scale = WaveReadLaneFirst(0.5f * bend_dt_scale);
 
         [loop]
-        for (uint i = 2u; i <= last_v; ++i) {
+        for (uint i = 2u; i < last_v; ++i) {
+            float3 prev_i    = asfloat(buf_verts.Load3(p_i_off + 12u));
             uint2 e28_flg_i  = buf_verts.Load2(p_i_off + 28u);
             uint2 rest_i_raw = buf_target.Load2(rest_base + (v_cur << 4u));
             uint  m_word     = buf_asset.Load(meta_68_p4 + (v_cur << 3u));
             uint  c_word     = buf_asset.Load(bend_stiff_off + (v_cur << 2u));
 
-            bool   has_next     = (i < last_v);
-            float3 pos_next     = pos_i;
-            float  seg_len_next = seg_len_i;
-            if (has_next) {
-                pos_next     = asfloat(buf_verts.Load3(p_i_off + 36u));
-                seg_len_next = load_seg_len_cached(buf_asset, seg_len_off, v_cur + 1u, rest_scale, seg_dw_idx, seg_dw_word);
-            }
+            float3 pos_next     = asfloat(buf_verts.Load3(p_i_off + 36u));
+            float  seg_len_next = load_seg_len_cached(buf_asset, seg_len_off, v_cur + 1u, rest_scale, seg_dw_idx, seg_dw_word);
 
             // FTL stretch + pullback
             float  next_len_accum = max(asfloat(0x358637BDu), len_accum - seg_len_i);
@@ -356,9 +354,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 mad(scale2, uz, r.z - seg_vec_i.z)
             );
 
-            // Load prev_i after pos_im2/rest_im2/seg_vec_i are dead, hidden behind XPBD math
-            float3 prev_i = asfloat(buf_verts.Load3(p_i_off + 12u));
-
             // XPBD bend compliance & reaction force
             float m_h        = f16tof32(m_word >> 16u);
             float c_h        = max(0.0f, f16tof32(c_word >> 16u));
@@ -366,12 +361,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             float bm_bias    = flag_bit30 ? bm_bias_1  : bm_bias_0;
             float bc_scale   = flag_bit30 ? bc_scale_1 : bc_scale_0;
             float bc_bias    = flag_bit30 ? bc_bias_1  : bc_bias_0;
-            float inv_m_sum  = rcp(max(asfloat(0x358637BDu), mad(bm_scale, m_h, bm_bias)));
+            float mass_val   = max(asfloat(0x358637BDu), mad(bm_scale, m_h, bm_bias));
             float extra_term = mad(float((e28_flg_i.x >> 24u) & 0x7Fu), asfloat(0x3EC99326u), bc_bias);
             float comp       = max(min_bend_comp, mad(bc_scale, c_h, extra_term));
-            float half_w     = 0.5f * inv_m_sum;
-            float denom      = max(asfloat(0x358637BDu), mad(inv_dt_sq, comp, inv_m_sum));
-            float k_bend     = bend_dt_scale * (half_w * rcp(denom));
+            float k_bend;
+            if (dt_le_1) {
+                k_bend = half_bend_dt_scale * rcp(mad(mass_val * inv_dt_sq, comp, 1.0f));
+            } else {
+                float inv_m_sum = rcp(mass_val);
+                float half_w    = 0.5f * inv_m_sum;
+                float denom     = max(asfloat(0x358637BDu), mad(inv_dt_sq, comp, inv_m_sum));
+                k_bend          = bend_dt_scale * (half_w * rcp(denom));
+            }
 
             float3 bend_delta    = k_bend * bend_err;
             float3 pos_i_solved  = mad(k_bend, bend_err, pos_i_ftl);
@@ -384,7 +385,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             uint out_vel_xy_im1, out_vel_z_im1;
             add_packed_vel(vel_xy_im1, vel_z_hi28_im1, dv_im1, out_vel_xy_im1, out_vel_z_im1);
 
-            float3 vel_i_f = has_next ? (disp * inv_dt) : mad(disp, inv_dt, -damp_dv);
+            float3 vel_i_f = disp * inv_dt;
             uint   next_vel_xy, next_vel_z_hi28;
             pack_vel(vel_i_f, e28_flg_i.x, next_vel_xy, next_vel_z_hi28);
 
@@ -409,28 +410,107 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             p_i_off       += 36u;
         }
 
-        // Epilogue: store tip vertex last_v
-        uint p_last_off = p_i_off - 36u;
-        bool ok_last    = is_finite3(pos_im1);
-        buf_verts.Store3(p_last_off, asuint(ok_last ? pos_im1 : rest_im1));
-        buf_verts.Store2(p_last_off + 24u, ok_last ? uint2(vel_xy_im1, vel_z_hi28_im1) : uint2(0u, 0u));
-        if (!ok_last) {
-            buf_verts.Store3(p_last_off + 12u, asuint(rest_im1));
+        // Peeled tip vertex i == last_v (d_next == 0 => pull_w/stretch unused; stores i-1 and i).
+        {
+            float3 prev_tip   = asfloat(buf_verts.Load3(p_i_off + 12u));
+            uint2  e28_flg_t  = buf_verts.Load2(p_i_off + 28u);
+            uint2  rest_t_raw = buf_target.Load2(rest_base + (v_cur << 4u));
+            uint   m_word     = buf_asset.Load(meta_68_p4 + (v_cur << 3u));
+            uint   c_word     = buf_asset.Load(bend_stiff_off + (v_cur << 2u));
+
+            float3 d_prev    = pos_i - pos_im1;
+            bool   flag_b30  = ((e28_flg_t.y >> 30u) & 1u) != 0u;
+            float  vel_damp  = flag_b30 ? vel_damp_1 : vel_damp_0;
+            float  scale     = rsqrt(max(asfloat(0x34000000u), dot_self_yxz(d_prev))) * seg_len_i;
+            float3 pos_i_ftl = mad(scale, d_prev, pos_im1);
+            float3 seg_vec_i = scale * d_prev;
+            float3 damp_dv   = (pos_i_ftl - pos_i) * vel_damp;
+
+            float3 a  = pos_im2 - pos_im1;
+            float3 b  = rest_im2 - rest_im1;
+            float  cx = mad(b.y, a.z, -(b.z * a.y));
+            float  cy = mad(b.z, a.x, -(b.x * a.z));
+            float  cz = mad(b.x, a.y, -(b.y * a.x));
+            float  d  = mad(b.z, a.z, mad(b.x, a.x, b.y * a.y));
+
+            float c_xy_sq  = mad(cx, cx, cy * cy);
+            float cz_sq    = cz * cz;
+            float ab_len   = sqrt(max(0.0f, c_xy_sq + mad(d, d, cz_sq)));
+            float w_un     = ab_len + d;
+            float inv_q_sq = rcp(max(asfloat(0x2B8CBCCCu), c_xy_sq + mad(w_un, w_un, cz_sq)));
+
+            float3 rest_t = decode_rest(rest_t_raw, bbox_min, bbox_ext);
+            float3 r  = rest_t - rest_im1;
+            float  tx = mad(w_un, r.x, mad(cy, r.z, -(cz * r.y)));
+            float  ty = mad(w_un, r.y, mad(cz, r.x, -(cx * r.z)));
+            float  tz = mad(w_un, r.z, mad(cx, r.y, -(cy * r.x)));
+            float  ux = mad(tz, cy, -(ty * cz));
+            float  uy = mad(tx, cz, -(tz * cx));
+            float  uz = mad(ty, cx, -(tx * cy));
+            float  scale2 = 2.0f * inv_q_sq;
+            float3 bend_err = float3(
+                mad(scale2, ux, r.x - seg_vec_i.x),
+                mad(scale2, uy, r.y - seg_vec_i.y),
+                mad(scale2, uz, r.z - seg_vec_i.z)
+            );
+
+            float m_h        = f16tof32(m_word >> 16u);
+            float c_h        = max(0.0f, f16tof32(c_word >> 16u));
+            float bm_scale   = flag_b30 ? bm_scale_1 : bm_scale_0;
+            float bm_bias    = flag_b30 ? bm_bias_1  : bm_bias_0;
+            float bc_scale   = flag_b30 ? bc_scale_1 : bc_scale_0;
+            float bc_bias    = flag_b30 ? bc_bias_1  : bc_bias_0;
+            float mass_val   = max(asfloat(0x358637BDu), mad(bm_scale, m_h, bm_bias));
+            float extra_term = mad(float((e28_flg_t.x >> 24u) & 0x7Fu), asfloat(0x3EC99326u), bc_bias);
+            float comp       = max(min_bend_comp, mad(bc_scale, c_h, extra_term));
+            float k_bend;
+            if (dt_le_1) {
+                k_bend = half_bend_dt_scale * rcp(mad(mass_val * inv_dt_sq, comp, 1.0f));
+            } else {
+                float inv_m_sum = rcp(mass_val);
+                float half_w    = 0.5f * inv_m_sum;
+                float denom     = max(asfloat(0x358637BDu), mad(inv_dt_sq, comp, inv_m_sum));
+                k_bend          = bend_dt_scale * (half_w * rcp(denom));
+            }
+
+            float3 bend_delta    = k_bend * bend_err;
+            float3 pos_t_solved  = mad(k_bend, bend_err, pos_i_ftl);
+            float3 pos_im1_final = mad(-k_bend, bend_err, pos_im1);
+
+            float3 disp   = transform_disp(pos_t_solved, prev_tip, row_x, row_y, row_z);
+            float3 dv_im1 = mad(-bend_delta, inv_dt, -damp_dv);
+
+            uint out_vel_xy_im1, out_vel_z_im1;
+            add_packed_vel(vel_xy_im1, vel_z_hi28_im1, dv_im1, out_vel_xy_im1, out_vel_z_im1);
+
+            float3 vel_t_f = mad(disp, inv_dt, -damp_dv);
+            uint   tip_vel_xy, tip_vel_z_hi28;
+            pack_vel(vel_t_f, e28_flg_t.x, tip_vel_xy, tip_vel_z_hi28);
+
+            uint p_im1_off = p_i_off - 36u;
+            bool ok_im1    = is_finite3(pos_im1_final);
+            buf_verts.Store3(p_im1_off, asuint(ok_im1 ? pos_im1_final : rest_im1));
+            buf_verts.Store2(p_im1_off + 24u, ok_im1 ? uint2(out_vel_xy_im1, out_vel_z_im1) : uint2(0u, 0u));
+            if (!ok_im1) {
+                buf_verts.Store3(p_im1_off + 12u, asuint(rest_im1));
+            }
+
+            bool ok_last = is_finite3(pos_t_solved);
+            buf_verts.Store3(p_i_off, asuint(ok_last ? pos_t_solved : rest_t));
+            buf_verts.Store2(p_i_off + 24u, ok_last ? uint2(tip_vel_xy, tip_vel_z_hi28) : uint2(0u, 0u));
+            if (!ok_last) {
+                buf_verts.Store3(p_i_off + 12u, asuint(rest_t));
+            }
         }
     } else {
         // Bend disabled: skip bend math, bend loads, and buf_target loads on finite vertices.
         [loop]
-        for (uint i = 2u; i <= last_v; ++i) {
+        for (uint i = 2u; i < last_v; ++i) {
             float3 prev_i    = asfloat(buf_verts.Load3(p_i_off + 12u));
             uint2  e28_flg_i = buf_verts.Load2(p_i_off + 28u);
 
-            bool   has_next     = (i < last_v);
-            float3 pos_next     = pos_i;
-            float  seg_len_next = seg_len_i;
-            if (has_next) {
-                pos_next     = asfloat(buf_verts.Load3(p_i_off + 36u));
-                seg_len_next = load_seg_len_cached(buf_asset, seg_len_off, v_cur + 1u, rest_scale, seg_dw_idx, seg_dw_word);
-            }
+            float3 pos_next     = asfloat(buf_verts.Load3(p_i_off + 36u));
+            float  seg_len_next = load_seg_len_cached(buf_asset, seg_len_off, v_cur + 1u, rest_scale, seg_dw_idx, seg_dw_word);
 
             float  next_len_accum = max(asfloat(0x358637BDu), len_accum - seg_len_i);
             float  pull_w_half    = saturate(mad(-seg_len_i, rcp(len_accum), 1.0f));
@@ -455,7 +535,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             uint out_vel_xy_im1, out_vel_z_im1;
             add_packed_vel(vel_xy_im1, vel_z_hi28_im1, -damp_dv, out_vel_xy_im1, out_vel_z_im1);
 
-            float3 vel_i_f = has_next ? (disp * inv_dt) : mad(disp, inv_dt, -damp_dv);
+            float3 vel_i_f = disp * inv_dt;
             uint   next_vel_xy, next_vel_z_hi28;
             pack_vel(vel_i_f, e28_flg_i.x, next_vel_xy, next_vel_z_hi28);
 
@@ -480,16 +560,45 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             p_i_off       += 36u;
         }
 
-        // Epilogue: store tip vertex last_v
-        uint p_last_off = p_i_off - 36u;
-        if (is_finite3(pos_im1)) {
-            buf_verts.Store3(p_last_off, asuint(pos_im1));
-            buf_verts.Store2(p_last_off + 24u, uint2(vel_xy_im1, vel_z_hi28_im1));
-        } else {
-            float3 rest_last = decode_rest(buf_target.Load2(rest_base + ((v_cur - 1u) << 4u)), bbox_min, bbox_ext);
-            buf_verts.Store3(p_last_off, asuint(rest_last));
-            buf_verts.Store3(p_last_off + 12u, asuint(rest_last));
-            buf_verts.Store2(p_last_off + 24u, uint2(0u, 0u));
+        // Peeled tip vertex i == last_v (d_next == 0; stores last_v - 1 and last_v).
+        {
+            float3 prev_tip  = asfloat(buf_verts.Load3(p_i_off + 12u));
+            uint2  e28_flg_t = buf_verts.Load2(p_i_off + 28u);
+            float3 d_prev    = pos_i - pos_im1;
+            bool   flag_b30  = ((e28_flg_t.y >> 30u) & 1u) != 0u;
+            float  vel_damp  = flag_b30 ? vel_damp_1 : vel_damp_0;
+            float  scale     = rsqrt(max(asfloat(0x34000000u), dot_self_yxz(d_prev))) * seg_len_i;
+            float3 pos_t_sol = mad(scale, d_prev, pos_im1);
+            float3 damp_dv   = (pos_t_sol - pos_i) * vel_damp;
+            float3 disp      = transform_disp(pos_t_sol, prev_tip, row_x, row_y, row_z);
+
+            uint out_vel_xy_im1, out_vel_z_im1;
+            add_packed_vel(vel_xy_im1, vel_z_hi28_im1, -damp_dv, out_vel_xy_im1, out_vel_z_im1);
+
+            float3 vel_t_f = mad(disp, inv_dt, -damp_dv);
+            uint   tip_vel_xy, tip_vel_z_hi28;
+            pack_vel(vel_t_f, e28_flg_t.x, tip_vel_xy, tip_vel_z_hi28);
+
+            uint p_im1_off = p_i_off - 36u;
+            if (is_finite3(pos_im1)) {
+                buf_verts.Store3(p_im1_off, asuint(pos_im1));
+                buf_verts.Store2(p_im1_off + 24u, uint2(out_vel_xy_im1, out_vel_z_im1));
+            } else {
+                float3 rest_im1 = decode_rest(buf_target.Load2(rest_base + ((v_cur - 1u) << 4u)), bbox_min, bbox_ext);
+                buf_verts.Store3(p_im1_off, asuint(rest_im1));
+                buf_verts.Store3(p_im1_off + 12u, asuint(rest_im1));
+                buf_verts.Store2(p_im1_off + 24u, uint2(0u, 0u));
+            }
+
+            if (is_finite3(pos_t_sol)) {
+                buf_verts.Store3(p_i_off, asuint(pos_t_sol));
+                buf_verts.Store2(p_i_off + 24u, uint2(tip_vel_xy, tip_vel_z_hi28));
+            } else {
+                float3 rest_last = decode_rest(buf_target.Load2(rest_base + (v_cur << 4u)), bbox_min, bbox_ext);
+                buf_verts.Store3(p_i_off, asuint(rest_last));
+                buf_verts.Store3(p_i_off + 12u, asuint(rest_last));
+                buf_verts.Store2(p_i_off + 24u, uint2(0u, 0u));
+            }
         }
     }
 }

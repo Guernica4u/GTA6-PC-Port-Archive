@@ -104,6 +104,9 @@ pub(super) struct Presenter {
     /// The swap chain is NVIDIA Streamline's DLSS-G proxy swap chain
     /// (`VICTORY_DLSS_FRAMEGEN`, [`crate::dlss`]).
     pub(super) dlss_fg: Option<crate::dlss::DlssSwap>,
+    /// True when `dlss::upgrade_swap_chain` wrapped the plain DXGI swap chain
+    /// with a Streamline proxy for `presentCommon()` hooks.
+    pub(super) dlss_upgraded: bool,
     /// HDR10 (`VICTORY_HDR10`): the swap chain's colour space and the
     /// monitor it is on ([`crate::hdr::Output`]).
     pub(super) hdr: crate::hdr::Output,
@@ -942,6 +945,7 @@ impl Host {
                     present_stage::Pending {
                         swap_chain: p.swap_chain.clone(),
                         allow_tearing: p.allow_tearing,
+                        plain_dxgi: !p.dlss_upgraded && p.framegen.is_none() && p.dlss_fg.is_none(),
                         frame,
                         generated: false,
                         dlss_generated: false,
@@ -1469,6 +1473,7 @@ impl Host {
                 present_stage::reserve(present_stage::Pending {
                     swap_chain: p.swap_chain.clone(),
                     allow_tearing: p.allow_tearing,
+                    plain_dxgi: !p.dlss_upgraded && p.framegen.is_none() && p.dlss_fg.is_none(),
                     frame,
                     generated,
                     dlss_generated,
@@ -1639,10 +1644,10 @@ impl Host {
                 .clamp(1, 4);
             let made = crate::ledger::measured("the swap chain (and frame generation's)", || {
                 if let Some((dlss_fg, swap_chain)) = crate::dlss::DlssSwap::create(&factory, hwnd, &desc, &self.queue) {
-                    return Ok::<_, windows::core::Error>((None, Some(dlss_fg), swap_chain, None, BUFFERS));
+                    return Ok::<_, windows::core::Error>((None, Some(dlss_fg), swap_chain, None, BUFFERS, false));
                 }
                 Ok::<_, windows::core::Error>(match crate::framegen::Swap::create(&factory, hwnd, &desc, &self.queue) {
-                    Some((fg, swap_chain)) => (Some(fg), None, swap_chain, None, BUFFERS),
+                    Some((fg, swap_chain)) => (Some(fg), None, swap_chain, None, BUFFERS, false),
                     None => {
                         let want_waitable = std::env::var_os("VICTORY_WAITABLE_SWAPCHAIN")
                             .as_deref()
@@ -1676,12 +1681,14 @@ impl Host {
                         };
                         // When DLSS SR is active without DLSS-G, upgrade the swap chain so
                         // Streamline's `presentCommon()` runs every frame.
+                        let before_raw = sc.as_raw();
                         let sc = crate::dlss::upgrade_swap_chain(sc);
-                        (None, None, sc, waitable, plain_buffers)
+                        let dlss_upgraded = sc.as_raw() != before_raw;
+                        (None, None, sc, waitable, plain_buffers, dlss_upgraded)
                     }
                 })
             });
-            let (framegen, dlss_fg, swap_chain, waitable, buffer_count) = made?;
+            let (framegen, dlss_fg, swap_chain, waitable, buffer_count, dlss_upgraded) = made?;
             // (HDR10, `VICTORY_HDR10`: the swap chain's color space is set
             // at each present by `Presenter::hdr`; SDR is left exactly as
             // Windows made it.)
@@ -1714,6 +1721,7 @@ impl Host {
                 clear_view: None,
                 framegen,
                 dlss_fg,
+                dlss_upgraded,
                 hdr: crate::hdr::Output::new(),
                 waitable,
                 max_latency: latency,

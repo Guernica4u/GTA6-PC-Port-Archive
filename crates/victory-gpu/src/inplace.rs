@@ -1445,11 +1445,21 @@ pub(crate) fn replace_soft_views_batch_with(
                             s.quiet_peer_keys.push(key);
                         }
                         if shown_len <= crate::watch::MANY_VIEWS {
-                            s.peer_pages.extend(shown.iter().copied().filter(|&p| p != page_at));
+                            s.peer_pages.extend(
+                                shown
+                                    .iter()
+                                    .copied()
+                                    .filter(|&p| p != page_at && !crate::soft::is_soft_page(p / K64)),
+                            );
                         }
                     } else {
                         if shown_len <= crate::watch::MANY_VIEWS {
-                            s.peer_pages.extend(shown.iter().copied().filter(|&p| p != page_at));
+                            s.peer_pages.extend(
+                                shown
+                                    .iter()
+                                    .copied()
+                                    .filter(|&p| p != page_at && !crate::soft::is_soft_page(p / K64)),
+                            );
                         }
                         v.pages_twice += usize::from(shown_len == 2);
                         dirty_keys_n += 1;

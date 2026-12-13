@@ -2217,10 +2217,7 @@ fn words_for(view: &mut View) -> [u32; 2] {
                     // the thread-local append-only cache before touching VIEWS.
                     let idx = kept_shape_index(&shape).or_else(|| {
                         let known = views_read().shape_index.get(&shape).copied();
-                        let found = known.or_else(|| {
-                            let _prio = crate::inplace::HighPriorityGuard::enter();
-                            views_write().shape(shape)
-                        })?;
+                        let found = known.or_else(|| views_write_boosted().shape(shape))?;
                         keep_shape_index(shape, found);
                         Some(found)
                     });
@@ -2238,8 +2235,7 @@ fn words_for(view: &mut View) -> [u32; 2] {
     if let Some(words) = views_read().entry_of(view, now) {
         return words;
     }
-    let _prio = crate::inplace::HighPriorityGuard::enter();
-    views_write().entry(view.clone(), now)
+    views_write_boosted().entry(view.clone(), now)
 }
 
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
@@ -2260,6 +2256,43 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
         Err(std::sync::TryLockError::WouldBlock) => {
             let _wait = crate::list::thin::timed(crate::list::thin::Cost::Views);
             VIEWS.write().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+}
+
+/// Write guard for `VIEWS` that only raises thread priority (`HighPriorityGuard`)
+/// on genuine contention (`WouldBlock`), skipping win32 `SetThreadPriority`
+/// syscalls on uncontended fast paths while always dropping the lock before lowering priority.
+struct BoostedViewsWrite {
+    guard: std::sync::RwLockWriteGuard<'static, Views>,
+    _prio: Option<crate::inplace::HighPriorityGuard>,
+}
+
+impl std::ops::Deref for BoostedViewsWrite {
+    type Target = Views;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for BoostedViewsWrite {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+fn views_write_boosted() -> BoostedViewsWrite {
+    match VIEWS.try_write() {
+        Ok(guard) => BoostedViewsWrite { guard, _prio: None },
+        Err(std::sync::TryLockError::Poisoned(e)) => BoostedViewsWrite {
+            guard: e.into_inner(),
+            _prio: None,
+        },
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let prio = crate::inplace::HighPriorityGuard::enter();
+            let _wait = crate::list::thin::timed(crate::list::thin::Cost::Views);
+            let guard = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+            BoostedViewsWrite { guard, _prio: Some(prio) }
         }
     }
 }
@@ -2836,17 +2869,17 @@ pub(crate) fn forget_resource(resource: usize, is_buffer: bool) {
     #[cfg(not(windows))]
     let _ = is_buffer;
     #[cfg(windows)]
-    WAITING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&resource);
-    #[cfg(windows)]
-    LEFT_WAITING.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource);
+    if !is_buffer {
+        WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&resource);
+        LEFT_WAITING.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource);
+    }
     #[cfg(windows)]
     let mut forgotten: Vec<(u64, NullDesc)> = Vec::new();
     {
-        let _prio = crate::inplace::HighPriorityGuard::enter();
-        let mut views = views_write();
+        let mut views = views_write_boosted();
         let Some(entries) = views.by_resource.remove(&resource) else {
             return;
         };

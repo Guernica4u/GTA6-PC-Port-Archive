@@ -5103,19 +5103,24 @@ impl State {
                     UNSTEADY_LOOKS[2].fetch_add(1, Ordering::Relaxed);
                 }
                 recheck_changed = true;
+                // Of its pages, those the runtime's table of streamed pages
+                // shows (VICTORY_SOFT_PAGES), and how long ago one of them
+                // was last changed there (each change tells this pass).
+                let (table_pages, stamped) = crate::soft::texture_pages(at as usize, len as usize);
+                let told_by_table = stamped.is_some_and(|s| s >= uploaded);
                 let mut newly_unsteady = false;
-                if recheck_always() {
+                if !told_by_table && recheck_always() {
                     let mut set = UNSTEADY.lock().unwrap_or_else(|e| e.into_inner());
                     if set.len() < UNSTEADY_MOST && set.insert(key) {
                         UNSTEADY_LOOKS[0].fetch_add(1, Ordering::Relaxed);
                         newly_unsteady = true;
                     }
                 }
-                if recheck_soon() {
+                if !told_by_table && recheck_soon() {
                     again_in = 1;
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if newly_unsteady || n < 20 || n.is_multiple_of(1000) {
+                if !told_by_table && (newly_unsteady || n < 20 || n.is_multiple_of(1000)) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -5123,10 +5128,6 @@ impl State {
                         View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
                         _ => 0,
                     });
-                    // Of its pages, those the runtime's table of streamed pages
-                    // shows (VICTORY_SOFT_PAGES), and how long ago one of them
-                    // was last changed there (each change tells this pass).
-                    let (table_pages, stamped) = crate::soft::texture_pages(at as usize, len as usize);
                     tracing::warn!(
                         first_level = first,
                         blocks_shown_elsewhere = elsewhere.len(),

@@ -878,31 +878,12 @@ fn sweep() {
     // reaches `target_percent + 2` (87%+), or with a 150 ms cooldown whenever
     // textures were refused for room (`vram::has_wanted`).)
     let early_wanted = crate::vram::has_wanted() && now >= last + 150;
-    let early_budget = !early_wanted
+    let budget_probe_due = !early_wanted
         && now < last_full + 1000
         && now >= last + 250
         && now >= LAST_BUDGET_CHECK.load(Ordering::Relaxed) + 250
-        && crate::vram::budget_changed()
-        && {
-            LAST_BUDGET_CHECK.store(now, Ordering::Relaxed);
-            let target = u128::from(crate::vram::target_percent());
-            host().and_then(|h| h.video_memory_raw()).is_some_and(|[budget, used, ..]| {
-                if budget == 0 {
-                    return false;
-                }
-                let prev = LAST_BUDGET.load(Ordering::Relaxed);
-                if prev == 0 || budget > prev {
-                    LAST_BUDGET.store(budget, Ordering::Relaxed);
-                }
-                let large_drop = prev > 0
-                    && budget.saturating_add(256 << 20) <= prev
-                    && u128::from(used) * 100 >= u128::from(budget) * target;
-                let high_use = now >= last + 500
-                    && u128::from(used) * 100 >= u128::from(budget) * (target + 2);
-                large_drop || high_use
-            })
-        };
-    let full_due = now >= last_full + 1000 || early_budget || early_wanted;
+        && crate::vram::budget_changed();
+    let full_due = now >= last_full + 1000 || early_wanted;
     let drain_interval = if DRAIN_STREAK.load(Ordering::Relaxed) >= 2 && !crate::vram::has_wanted() {
         1500
     } else {
@@ -911,7 +892,7 @@ fn sweep() {
     static CONTINUE_DRAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let continue_drain =
         !early_wanted && !full_due && now >= last + drain_interval && CONTINUE_DRAIN.load(Ordering::Acquire);
-    let due = full_due || continue_drain;
+    let due = full_due || continue_drain || budget_probe_due;
     if !due
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
@@ -929,7 +910,33 @@ fn sweep() {
     static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let go = move || {
         let target_pct = crate::vram::target_percent();
-        if !full_due {
+        let mut run_full = full_due;
+        if !run_full && budget_probe_due {
+            LAST_BUDGET_CHECK.store(now, Ordering::Relaxed);
+            let target = u128::from(target_pct);
+            let triggered = host().and_then(|h| h.video_memory_raw()).is_some_and(|[budget, used, ..]| {
+                if budget == 0 {
+                    return false;
+                }
+                let prev = LAST_BUDGET.load(Ordering::Relaxed);
+                if prev == 0 || budget > prev {
+                    LAST_BUDGET.store(budget, Ordering::Relaxed);
+                }
+                let large_drop = prev > 0
+                    && budget.saturating_add(256 << 20) <= prev
+                    && u128::from(used) * 100 >= u128::from(budget) * target;
+                let high_use = now >= last + 500
+                    && u128::from(used) * 100 >= u128::from(budget) * (target + 2);
+                large_drop || high_use
+            });
+            if triggered {
+                run_full = true;
+                LAST_FULL.store(now, Ordering::Relaxed);
+            } else if !continue_drain {
+                return;
+            }
+        }
+        if !run_full {
             let memory = host().and_then(|h| h.video_memory());
             crate::pool::room(memory);
             let (more_drain, evicted_bytes) = crate::resource::let_go_idle(memory);

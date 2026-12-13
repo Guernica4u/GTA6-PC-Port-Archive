@@ -885,15 +885,20 @@ impl Section {
         committed.then_some(base + index * PAGE)
     }
 
-    /// Pre-faults committed `Section::window` prototype PTEs covering
-    /// `[addr, addr + bytes)` in one batched `PrefetchVirtualMemory` call so
-    /// subsequent multi-threaded copies avoid per-4 KiB hardware soft-fault
-    /// serialization on `AddressCreationLock`.
-    fn prefetch_window_range(&self, addr: usize, bytes: usize) {
+    /// Collects unfaulted committed pages from `[addr, addr + bytes)` within
+    /// `self.window` into `out_ranges` (merging adjacent contiguous ranges) and
+    /// `out_runs` as `(sec_idx, start_page, end_page)`.
+    pub(super) fn collect_unfaulted_window_ranges(
+        &self,
+        addr: usize,
+        bytes: usize,
+        sec_idx: usize,
+        out_ranges: &mut Vec<windows_sys::Win32::System::Memory::WIN32_MEMORY_RANGE_ENTRY>,
+        out_runs: &mut Vec<(usize, usize, usize)>,
+    ) {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        if bytes < 256 * 1024 {
+        use windows_sys::Win32::System::Memory::WIN32_MEMORY_RANGE_ENTRY;
+        if bytes == 0 || self.pages == 0 {
             return;
         }
         let Some(&base) = self.window.get() else {
@@ -931,8 +936,6 @@ impl Section {
         if !any_needed {
             return;
         }
-        let mut ranges: Vec<WIN32_MEMORY_RANGE_ENTRY> = Vec::new();
-        let mut page_runs: Vec<(usize, usize)> = Vec::new();
         let mut page = start_page;
         while page < end_page {
             let word = page / 64;
@@ -955,13 +958,49 @@ impl Section {
                 }
                 page += 1;
             }
-            let run_pages = page - run_start;
-            ranges.push(WIN32_MEMORY_RANGE_ENTRY {
-                VirtualAddress: (base + run_start * PAGE) as *mut c_void,
-                NumberOfBytes: run_pages * PAGE,
-            });
-            page_runs.push((run_start, page));
+            let va = base + run_start * PAGE;
+            let nb = (page - run_start) * PAGE;
+            if let Some(prev) = out_ranges.last_mut()
+                && (prev.VirtualAddress as usize).saturating_add(prev.NumberOfBytes) == va
+            {
+                prev.NumberOfBytes += nb;
+            } else {
+                out_ranges.push(WIN32_MEMORY_RANGE_ENTRY {
+                    VirtualAddress: va as *mut c_void,
+                    NumberOfBytes: nb,
+                });
+            }
+            out_runs.push((sec_idx, run_start, page));
         }
+    }
+
+    pub(super) fn mark_window_faulted(&self, r_start: usize, r_end: usize) {
+        use std::sync::atomic::Ordering;
+        let mut p = r_start;
+        while p < r_end.min(self.pages) {
+            let w = p / 64;
+            let lo = p % 64;
+            let hi = (r_end.min(self.pages) - w * 64).min(64);
+            let mask = (!0u64 >> (64 - (hi - lo))) << lo;
+            self.window_faulted[w].fetch_or(mask, Ordering::Release);
+            p = w * 64 + hi;
+        }
+    }
+
+    /// Pre-faults committed `Section::window` prototype PTEs covering
+    /// `[addr, addr + bytes)` in one batched `PrefetchVirtualMemory` call so
+    /// subsequent multi-threaded copies avoid per-4 KiB hardware soft-fault
+    /// serialization on `AddressCreationLock`.
+    #[allow(dead_code)]
+    fn prefetch_window_range(&self, addr: usize, bytes: usize) {
+        use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if bytes < 256 * 1024 {
+            return;
+        }
+        let mut ranges: Vec<WIN32_MEMORY_RANGE_ENTRY> = Vec::new();
+        let mut page_runs: Vec<(usize, usize, usize)> = Vec::new();
+        self.collect_unfaulted_window_ranges(addr, bytes, 0, &mut ranges, &mut page_runs);
         if ranges.is_empty() {
             return;
         }
@@ -969,16 +1008,8 @@ impl Section {
         // window and only covers pages verified committed above.
         let ok = unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) } != 0;
         if ok {
-            for (r_start, r_end) in page_runs {
-                let mut p = r_start;
-                while p < r_end {
-                    let w = p / 64;
-                    let lo = p % 64;
-                    let hi = (r_end - w * 64).min(64);
-                    let mask = (!0u64 >> (64 - (hi - lo))) << lo;
-                    self.window_faulted[w].fetch_or(mask, Ordering::Release);
-                    p = w * 64 + hi;
-                }
+            for (_, r_start, r_end) in page_runs {
+                self.mark_window_faulted(r_start, r_end);
             }
         }
     }

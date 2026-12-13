@@ -410,6 +410,17 @@ impl WakeEvent {
         }
     }
 
+    pub(crate) fn reset(&self) {
+        if let Some(&h) = self.0.get()
+            && h != 0
+        {
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::System::Threading::ResetEvent;
+            // SAFETY: live Win32 event owned by `self` until `Drop`.
+            unsafe { ResetEvent(h as HANDLE) };
+        }
+    }
+
     pub(crate) fn wait_high_res_us(&self, us: u64) {
         sleep_high_res_or_event_us(us, self.raw());
     }

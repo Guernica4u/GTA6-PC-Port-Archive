@@ -8181,7 +8181,8 @@ impl Shadow {
     /// Uses deadlock-free leaf-only work stealing ([`run_leaf_work`]) so huge
     /// spans fan out even when called from inside [`wide_each`].
     fn take_all(&self, runs: &[(usize, usize, bool)]) -> usize {
-        let long = 2 << 20;
+        let idle_workers = wide_threads().saturating_sub(workers().active.load(Ordering::Relaxed));
+        let long = if idle_workers > 0 { 512 << 10 } else { 1 << 20 };
         let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < long || !crate::watch::light() {
             for &(from, to, known) in runs {
@@ -8189,11 +8190,9 @@ impl Shadow {
             }
             return bytes;
         }
-        // Scale chunk size to ~2 chunks per worker (clamped to [256 KiB, 512 KiB],
-        // page-aligned) so >= 2 MiB spans fan out without 64 KiB fragmentation or
-        // oversubscribed 512 KiB convoys.
         let target_chunks = ((wide_threads() + 1) * 2).max(1);
-        let part = bytes.div_ceil(target_chunks).div_ceil(PAGE).max(4) * PAGE;
+        let min_pages = if bytes >= (4 << 20) { 4 } else { 2 };
+        let part = bytes.div_ceil(target_chunks).div_ceil(PAGE).max(min_pages) * PAGE;
         let part = part.min(512 << 10);
         let mut parts = Vec::with_capacity(bytes / part + runs.len());
         for &(from, to, known) in runs {
@@ -8212,11 +8211,12 @@ impl Shadow {
             return bytes;
         }
         let len = parts.len();
-        let idle_workers = wide_threads().saturating_sub(workers().active.load(Ordering::Relaxed));
-        let min_helpers = if bytes >= (4 << 20) {
+        let min_helpers = if bytes >= (2 << 20) {
             wide_threads()
-        } else if bytes >= (2 << 20) {
+        } else if bytes >= (1 << 20) {
             wide_threads().min(4)
+        } else if bytes >= (512 << 10) && idle_workers > 0 {
+            wide_threads().min(2)
         } else {
             0
         };

@@ -2098,7 +2098,7 @@ fn collect_placed_in_ranges(
 /// was unmapped by the title and that no list or descriptor slot holds.
 /// Runs at the start of [`let_go_idle`] before querying DXGI VRAM pressure.
 #[cfg(windows)]
-fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u128) {
+fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u128) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     const UNMAPPED_IDLE_MS: u64 = 250;
     const UNMAPPED_IDLE_FRAMES: u64 = 4;
@@ -2108,11 +2108,11 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
     const INITIAL_RETRIES: u8 = 16;
 
     if !reclaim_unmapped_enabled() {
-        return;
+        return 0;
     }
     let rem_us = total_budget_us.saturating_sub(sweep_began.elapsed().as_micros());
     if rem_us < 100 {
-        return;
+        return 0;
     }
     let max_reclaim_us = rem_us.min(MAX_RECLAIM_US);
     let mut ranges = {
@@ -2124,7 +2124,7 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
         std::mem::take(&mut *guard)
     };
     if ranges.is_empty() && deferred.is_empty() {
-        return;
+        return 0;
     }
     merge_unmapped_ranges(&mut ranges);
     if !ranges.is_empty() {
@@ -2140,7 +2140,7 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
         }
     }
     if deferred.is_empty() {
-        return;
+        return 0;
     }
     let raw_candidates: Vec<(u64, usize, u8)> = deferred
         .into_iter()
@@ -2150,6 +2150,7 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
     let mut prune_index: Vec<(u64, usize)> = Vec::new();
     let mut keep_deferred: Vec<(u64, usize, u8)> = Vec::new();
     let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
+    let mut to_unstage: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let mut looked = 0usize;
     let began = std::time::Instant::now();
@@ -2230,7 +2231,9 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1;
                     if idle {
-                        crate::texture::unstage(at as This);
+                        if let Some(staging) = crate::texture::unstage_take(at as This) {
+                            to_unstage.push(staging);
+                        }
                         r.host.wanted.store(u32::MAX, Relaxed);
                         r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
                         made.take()
@@ -2269,6 +2272,7 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
         );
     }
     crate::host::retire_batch(to_retire);
+    crate::host::drop_later(to_unstage);
 
     // Prune candidates that were checked within budget but have already left
     // `HOSTED_TEXTURES` (host copy already gone or resource destroyed).
@@ -2318,6 +2322,7 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
             )
         });
     }
+    went
 }
 
 /// Every title texture alive (not buffers), by address: for the sweep and
@@ -3822,6 +3827,7 @@ fn repack_sparse(budget: u64, used: u64, sparse_holes: u64, block: u64, scan_us:
     chosen.truncate(32);
     let mut moved = 0u64;
     let mut due: Vec<(u64, u64)> = Vec::new();
+    let mut to_unstage: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     // (Those still there: the table was let go since, `table_parts`.)
     in_parts_of(&HOSTED_TEXTURES, &HOSTED_WANTED, table_parts(), &chosen, |&at| at, |&at| {
         // SAFETY: as above.
@@ -3836,7 +3842,9 @@ fn repack_sparse(budget: u64, used: u64, sparse_holes: u64, block: u64, scan_us:
         r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
         moved += old.0.bytes;
         // Under the lock, as in `want_level`.
-        crate::texture::unstage(at as This);
+        if let Some(staging) = crate::texture::unstage_take(at as This) {
+            to_unstage.push(staging);
+        }
         r.host.grown.store(true, Relaxed);
         *r.host.replaced.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::downgrade(&old.0));
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
@@ -3845,6 +3853,7 @@ fn repack_sparse(budget: u64, used: u64, sparse_holes: u64, block: u64, scan_us:
         crate::vram::REPACKED[0].fetch_add(1, Relaxed);
         true
     });
+    crate::host::drop_later(to_unstage);
     prune_stale_hosted(&chosen);
     crate::vram::REPACKED[1].fetch_add(moved, Relaxed);
     crate::vram::REPACKED[2].fetch_add(emptied, Relaxed);
@@ -4002,6 +4011,7 @@ pub(crate) fn shrink_held(most: u64, rem_us: u128) {
         crate::vram::settled(&mut seen, &found, now)
     };
     let mut due: Vec<(u64, u64)> = Vec::new();
+    let mut to_unstage: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     let chosen = crate::vram::shrink_order(&copies, most, crate::pool::block_bytes());
     // (Those still there: the table was let go since.)
     in_parts_of(&HOSTED_TEXTURES, &HOSTED_WANTED, table_parts(), &chosen, |&at| at, |&at| {
@@ -4025,7 +4035,9 @@ pub(crate) fn shrink_held(most: u64, rem_us: u128) {
         crate::vram::SHRUNK[0].fetch_add(1, Relaxed);
         crate::vram::SHRUNK[1].fetch_add(old.0.bytes.saturating_sub(without), Relaxed);
         // Under the lock, as in `want_level`.
-        crate::texture::unstage(at as This);
+        if let Some(staging) = crate::texture::unstage_take(at as This) {
+            to_unstage.push(staging);
+        }
         r.host.wanted.store(base, Relaxed);
         r.host.grown.store(true, Relaxed);
         *r.host.replaced.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::downgrade(&old.0));
@@ -4034,6 +4046,7 @@ pub(crate) fn shrink_held(most: u64, rem_us: u128) {
         due.push((r.data() as u64, footprint(&r.desc).map_or(1, |f| f.size)));
         true
     });
+    crate::host::drop_later(to_unstage);
     prune_stale_hosted(&chosen);
     if !due.is_empty() {
         let spans: Vec<(usize, usize)> = due.into_iter().map(|(at, len)| (at as usize, len as usize)).collect();
@@ -4264,7 +4277,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> (bool, u64) {
         drop(replaced);
         crate::host::retire_batch(gone.into_iter().map(|(_, made)| made).collect());
     }
-    reclaim_unmapped_placed(sweep_began, total_budget_us.saturating_sub(evict_reserve_us).min(900));
+    let reclaimed_went = reclaim_unmapped_placed(sweep_began, total_budget_us.saturating_sub(evict_reserve_us).min(900));
     let censused = block_census(rem_pre().min(800));
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
@@ -4607,13 +4620,15 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> (bool, u64) {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    let max_evict_per_tick: u64 = if drain && high_pressure { 128 } else if drain { 96 } else { 64 };
+    let max_evict_per_tick: u64 = (if drain && high_pressure { 128 } else if drain { 96 } else { 64 })
+        .min(128u64.saturating_sub(reclaimed_went));
     let max_sweep_us: u128 = total_budget_us
         .saturating_sub(sweep_began.elapsed().as_micros())
         .min(if drain && high_pressure { 1_000 } else if drain { 900 } else { 600 });
     let mut gone_placed: Vec<(u64, usize)> = Vec::new();
     let mut evicted_ats: Vec<usize> = Vec::new();
     let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
+    let mut to_unstage: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     let mut look = |at: usize, gives: Option<u64>| {
         if given >= most
             || went >= max_evict_per_tick
@@ -4648,7 +4663,9 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> (bool, u64) {
             if idle {
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
+                if let Some(staging) = crate::texture::unstage_take(at as This) {
+                    to_unstage.push(staging);
+                }
                 r.host.wanted.store(u32::MAX, Relaxed);
                 r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
                 made.take()
@@ -4692,6 +4709,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> (bool, u64) {
     prune_stale_hosted(&evicted_ats);
     note_placed_hosts_gone(&gone_placed);
     crate::host::retire_batch(to_retire);
+    crate::host::drop_later(to_unstage);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);

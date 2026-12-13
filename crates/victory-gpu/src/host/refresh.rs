@@ -627,7 +627,7 @@ pub(super) const fn longest_first_on() -> bool {
 
 /// `refreshes` (copy, from, to) longest first, with [`longest_first_on`].
 pub(super) fn longest_first(refreshes: &mut [(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
-    if longest_first_on() && refreshes.len() > 2 {
+    if longest_first_on() && refreshes.len() > 1 {
         refreshes.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_sub(r.1)));
     }
 }
@@ -1509,7 +1509,7 @@ impl Batch {
         };
         if !due.is_empty() {
             longest_first(&mut due);
-            const BIG_FANOUT: usize = 4 << 20;
+            const BIG_FANOUT: usize = 2 << 20;
             let big = due
                 .iter()
                 .take(2)

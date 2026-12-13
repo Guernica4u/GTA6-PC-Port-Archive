@@ -39,13 +39,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_INVALID_CALL, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, IDXGISwapChain3,
+    DXGI_ERROR_INVALID_CALL, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_PRESENT_TEST, IDXGISwapChain3,
 };
 
 /// What `victory-send` needs to execute one `IDXGISwapChain3::Present`.
 pub(super) struct Pending {
     pub(super) swap_chain: IDXGISwapChain3,
     pub(super) allow_tearing: bool,
+    pub(super) plain_dxgi: bool,
     pub(super) frame: u64,
     pub(super) generated: bool,
     pub(super) dlss_generated: bool,
@@ -337,6 +338,25 @@ pub(super) fn take_all_previous() -> Vec<Done> {
     results
 }
 
+/// Whether probing occluded plain DXGI swap chains via `DXGI_PRESENT_TEST`
+/// before calling full `Present(0, ...)` is enabled (`VICTORY_OCCLUDED_PRESENT_TEST`,
+/// on by default; `=0` disables).
+fn occluded_present_test_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_OCCLUDED_PRESENT_TEST")
+            .as_deref()
+            .is_none_or(|v| v != "0")
+    })
+}
+
+/// True only while `victory-present` is actively inside `swap_chain.Present(...)`.
+static IN_PRESENT_CALL: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn in_present_call() -> bool {
+    IN_PRESENT_CALL.load(Ordering::Acquire)
+}
+
 /// Calls `IDXGISwapChain3::Present` with optional tearing and a one-time
 /// fallback to `DXGI_PRESENT(0)` on `DXGI_ERROR_INVALID_CALL`. Returns
 /// `(status, finished_at, elapsed)` from a single post-Present timestamp so
@@ -349,7 +369,48 @@ pub(super) unsafe fn present_now(
     swap_chain: &IDXGISwapChain3,
     allow_tearing: bool,
 ) -> (windows::core::HRESULT, std::time::Instant, std::time::Duration) {
+    // SAFETY: upheld by caller.
+    unsafe { present_now_checked(swap_chain, allow_tearing, false) }
+}
+
+/// Variant of [`present_now`] that optionally probes `DXGI_PRESENT_TEST` first
+/// when the previous frame was occluded (`probe_occluded = true`), skipping full
+/// DWM occluded token submission when still occluded while resuming real
+/// `Present` immediately on the same frame when `S_OK` returns.
+///
+/// # Safety
+/// Caller must ensure `swap_chain` is live and externally serialized against
+/// `ResizeBuffers`, `GetCurrentBackBufferIndex`, and any concurrent `Present`.
+unsafe fn present_now_checked(
+    swap_chain: &IDXGISwapChain3,
+    allow_tearing: bool,
+    probe_occluded: bool,
+) -> (windows::core::HRESULT, std::time::Instant, std::time::Duration) {
+    struct InPresentCallGuard;
+    impl InPresentCallGuard {
+        fn enter() -> Self {
+            IN_PRESENT_CALL.store(true, Ordering::Release);
+            Self
+        }
+    }
+    impl Drop for InPresentCallGuard {
+        fn drop(&mut self) {
+            IN_PRESENT_CALL.store(false, Ordering::Release);
+        }
+    }
     let began = std::time::Instant::now();
+    let _in_present = InPresentCallGuard::enter();
+    if probe_occluded {
+        // SAFETY: upheld by caller.
+        let test_status = unsafe { swap_chain.Present(0, DXGI_PRESENT_TEST) };
+        if test_status != windows::Win32::Foundation::S_OK {
+            drop(_in_present);
+            let finished_at = std::time::Instant::now();
+            let elapsed = finished_at.saturating_duration_since(began);
+            super::present::record_present_us(elapsed.as_micros() as u64);
+            return (test_status, finished_at, elapsed);
+        }
+    }
     let present_flags = if allow_tearing {
         DXGI_PRESENT_ALLOW_TEARING
     } else {
@@ -367,6 +428,7 @@ pub(super) unsafe fn present_now(
         // SAFETY: upheld by caller.
         status = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
     }
+    drop(_in_present);
     let finished_at = std::time::Instant::now();
     let elapsed = finished_at.saturating_duration_since(began);
     super::present::record_present_us(elapsed.as_micros() as u64);
@@ -375,12 +437,17 @@ pub(super) unsafe fn present_now(
 
 fn run_present(job: Pending) -> Done {
     let _showing = crate::timeline::span("the host's Present");
+    let probe_occluded =
+        job.plain_dxgi && occluded_present_test_on() && !last_present_ok() && last_present_healthy();
     // SAFETY: our live swap chain; no ResizeBuffers, GetCurrentBackBufferIndex,
     // or concurrent Present runs until this reservation completes, and
     // `victory-send` runs no subsequent `ExecuteCommandLists` until `Present`
     // returns.
-    let (status, finished_at, elapsed) = unsafe { present_now(&job.swap_chain, job.allow_tearing) };
-    crate::hdr::probe_after_present(&job.swap_chain);
+    let (status, finished_at, elapsed) =
+        unsafe { present_now_checked(&job.swap_chain, job.allow_tearing, probe_occluded) };
+    if status == windows::Win32::Foundation::S_OK {
+        crate::hdr::probe_after_present(&job.swap_chain);
+    }
     note_present_status(status);
     let elapsed_us = elapsed.as_micros() as u64;
     let slow_threshold_us = if status == windows::Win32::Foundation::S_OK {

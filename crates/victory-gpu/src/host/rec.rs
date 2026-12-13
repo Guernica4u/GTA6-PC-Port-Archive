@@ -663,16 +663,25 @@ fn narrow_buffer_uav_with_cache(
     (scopes, did_narrow)
 }
 
-/// Narrows `COMPUTE_SHADING -> ALL_SHADING` (`UNORDERED_ACCESS -> UNORDERED_ACCESS`)
-/// buffer barriers on Direct command lists to `COMPUTE_SHADING -> COMPUTE_SHADING`
-/// when flushed specifically for a compute dispatch (`list_for_compute`), deferring
-/// any `COMPUTE_SHADING -> VERTEX_SHADING | PIXEL_SHADING` drain until a graphics,
+/// Narrows `COMPUTE_SHADING -> (ALL_SHADING | NON_PIXEL_SHADING)` buffer
+/// barriers (`UNORDERED_ACCESS -> UAV / SRV / UAV|SRV`) on Direct command lists
+/// to `COMPUTE_SHADING -> COMPUTE_SHADING` when flushed specifically for a
+/// compute dispatch (`list_for_compute`), deferring any
+/// `COMPUTE_SHADING -> VERTEX_SHADING | PIXEL_SHADING` drain until a graphics,
 /// indirect-draw, global, or close transition.
 fn narrow_compute_buffer_sync_after(barrier: &mut D3D12_BUFFER_BARRIER) -> bool {
+    let valid_after_sync = matches!(
+        barrier.SyncAfter,
+        D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING
+    );
+    let uav_or_srv = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+    let valid_after_access = barrier.AccessAfter == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+        || barrier.AccessAfter == D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+        || barrier.AccessAfter == uav_or_srv;
     if barrier.SyncBefore == D3D12_BARRIER_SYNC_COMPUTE_SHADING
-        && barrier.SyncAfter == D3D12_BARRIER_SYNC_ALL_SHADING
+        && valid_after_sync
         && barrier.AccessBefore == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-        && barrier.AccessAfter == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+        && valid_after_access
     {
         barrier.SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
         true
@@ -694,9 +703,21 @@ fn global_drains_cs_uav_to_gfx(s: crate::list::groups::Scopes) -> bool {
     let after_gfx = (s.sync_after & (sync::ALL | sync::ALL_SHADING)) != 0
         || (s.sync_after & (sync::VERTEX_SHADING | sync::PIXEL_SHADING))
             == (sync::VERTEX_SHADING | sync::PIXEL_SHADING);
+    let uav_or_srv = access::UNORDERED_ACCESS | access::SHADER_RESOURCE;
     let after_uav =
-        s.access_after == access::COMMON || (s.access_after & access::UNORDERED_ACCESS) != 0;
+        s.access_after == access::COMMON || (s.access_after & uav_or_srv) != 0;
     drains_cs && drains_uav && after_gfx && after_uav
+}
+
+/// Whether global barrier `s` satisfies both UAV and SRV post-compute visibility.
+#[inline]
+fn global_drains_cs_uav_and_srv_to_gfx(s: crate::list::groups::Scopes) -> bool {
+    use crate::list::groups::access;
+    if !global_drains_cs_uav_to_gfx(s) {
+        return false;
+    }
+    let uav_or_srv = access::UNORDERED_ACCESS | access::SHADER_RESOURCE;
+    s.access_after == access::COMMON || (s.access_after & uav_or_srv) == uav_or_srv
 }
 
 /// Computes the next `stage_state` after recording a global barrier `s`.
@@ -1671,11 +1692,14 @@ impl RecInner {
     }
 
     /// Underlying command list for timestamp query end/resolve on close:
-    /// flushes held barriers without dirtying stage or copy tracking.
+    /// flushes held barriers (and any pending deferred compute->graphics drain)
+    /// without dirtying stage or copy tracking.
     #[inline]
     pub(crate) fn list_for_query(&self) -> &ID3D12GraphicsCommandList {
         if self.any.load(Relaxed) {
             self.flush();
+        } else {
+            self.flush_deferred_cs_to_gfx();
         }
         &self.list
     }
@@ -2225,7 +2249,7 @@ impl RecInner {
         };
         // SAFETY: the caller's; `sanitized` outlives the call.
         unsafe { list7.Barrier(&[group]) };
-        if global_drains_cs_uav_to_gfx(scopes) {
+        if global_drains_cs_uav_and_srv_to_gfx(scopes) {
             self.deferred_cs_to_gfx.store(false, Relaxed);
         }
         if crate::host::gpu_timings::on() {
@@ -2478,7 +2502,7 @@ impl RecInner {
         ];
         // SAFETY: open list; both barrier structs and `b.pResource` outlive the call.
         unsafe { list7.Barrier(&groups) };
-        if global_drains_cs_uav_to_gfx(scopes) {
+        if global_drains_cs_uav_and_srv_to_gfx(scopes) {
             self.deferred_cs_to_gfx.store(false, Relaxed);
         }
         if crate::host::gpu_timings::on() {
@@ -2639,7 +2663,7 @@ impl RecInner {
             }
             // SAFETY: open list; `global_b` and `buffers` outlive the call.
             unsafe { list7.Barrier(&groups[..n]) };
-            if global.is_some_and(global_drains_cs_uav_to_gfx) {
+            if global.is_some_and(global_drains_cs_uav_and_srv_to_gfx) {
                 self.deferred_cs_to_gfx.store(false, Relaxed);
             }
             self.barriers_recorded.store(true, Relaxed);
@@ -2660,7 +2684,7 @@ impl RecInner {
             SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             SyncAfter: D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING,
             AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
         };
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -3665,14 +3689,33 @@ mod tests {
         assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
         // Second call sees COMPUTE_SHADING and returns false.
         assert!(!narrow_compute_buffer_sync_after(&mut b));
-        // Non-UAV / non-COMPUTE_SHADING barriers are untouched.
+        // COMPUTE -> NON_PIXEL_SHADING and SRV / UAV|SRV access are narrowed too;
+        // non-shader accesses like COPY_SOURCE remain untouched.
         let mut srv = make_b(
             sync::COMPUTE_SHADING as i32,
             sync::ALL_SHADING as i32,
             access::UNORDERED_ACCESS as i32,
             access::SHADER_RESOURCE as i32,
         );
-        assert!(!narrow_compute_buffer_sync_after(&mut srv));
+        assert!(narrow_compute_buffer_sync_after(&mut srv));
+        assert_eq!(srv.SyncAfter, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+
+        let mut non_px_uav_srv = make_b(
+            sync::COMPUTE_SHADING as i32,
+            sync::NON_PIXEL_SHADING as i32,
+            access::UNORDERED_ACCESS as i32,
+            (access::UNORDERED_ACCESS | access::SHADER_RESOURCE) as i32,
+        );
+        assert!(narrow_compute_buffer_sync_after(&mut non_px_uav_srv));
+        assert_eq!(non_px_uav_srv.SyncAfter, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+
+        let mut copy_src = make_b(
+            sync::COMPUTE_SHADING as i32,
+            sync::ALL_SHADING as i32,
+            access::UNORDERED_ACCESS as i32,
+            access::COPY_SOURCE as i32,
+        );
+        assert!(!narrow_compute_buffer_sync_after(&mut copy_src));
 
         let g_cs_to_gfx = Scopes {
             sync_before: sync::COMPUTE_SHADING,

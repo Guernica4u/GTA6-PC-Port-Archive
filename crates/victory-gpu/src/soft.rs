@@ -679,7 +679,7 @@ pub(crate) fn note_quiet_batch<T>(items: &[(usize, T)], mut still: impl FnMut(&T
     if items.is_empty() {
         return;
     }
-    if items.len() <= 2 {
+    if items.len() <= 8 {
         for (page, ctx) in items {
             note_quiet(*page, || still(ctx));
         }
@@ -691,35 +691,46 @@ pub(crate) fn note_quiet_batch<T>(items: &[(usize, T)], mut still: impl FnMut(&T
             QUIET_LOCKS[self.0].active_note.fetch_sub(1, Ordering::Release);
         }
     }
+    const WORDS: usize = QUIET_STRIPES / 64;
     thread_local! {
-        static NOTE_BUCKETS: std::cell::RefCell<Box<[Vec<usize>; QUIET_STRIPES]>> =
-            std::cell::RefCell::new(Box::new(std::array::from_fn(|_| Vec::new())));
+        static NOTE_BUCKETS: std::cell::RefCell<(Box<[Vec<usize>; QUIET_STRIPES]>, bool)> =
+            std::cell::RefCell::new((Box::new(std::array::from_fn(|_| Vec::new())), false));
     }
-    NOTE_BUCKETS.with_borrow_mut(|buckets| {
-        for b in buckets.iter_mut() {
-            b.clear();
-        }
-        for (idx, (page, _)) in items.iter().enumerate() {
-            buckets[page & (QUIET_STRIPES - 1)].push(idx);
-        }
-        for (stripe, bucket) in buckets.iter_mut().enumerate() {
-            if bucket.is_empty() {
-                continue;
+    NOTE_BUCKETS.with_borrow_mut(|(buckets, dirty)| {
+        if *dirty {
+            for b in buckets.iter_mut() {
+                b.clear();
             }
-            QUIET_LOCKS[stripe].active_note.fetch_add(1, Ordering::SeqCst);
-            let _active = ActiveNoteGuard(stripe);
-            let _lock = QUIET_LOCKS[stripe].lock.lock().unwrap_or_else(|e| e.into_inner());
-            for &idx in bucket.iter() {
-                let (page, ref ctx) = items[idx];
-                if SOFT.get(page) && still(ctx) {
-                    QUIET.set(page, true);
+        }
+        *dirty = true;
+        let mut touched = [0u64; WORDS];
+        for (idx, (page, _)) in items.iter().enumerate() {
+            let stripe = page & (QUIET_STRIPES - 1);
+            buckets[stripe].push(idx);
+            touched[stripe >> 6] |= 1u64 << (stripe & 63);
+        }
+        for (w, mut bits) in touched.into_iter().enumerate() {
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let stripe = (w << 6) | bit;
+                let bucket = &mut buckets[stripe];
+                QUIET_LOCKS[stripe].active_note.fetch_add(1, Ordering::SeqCst);
+                let _active = ActiveNoteGuard(stripe);
+                let _lock = QUIET_LOCKS[stripe].lock.lock().unwrap_or_else(|e| e.into_inner());
+                for &idx in bucket.iter() {
+                    let (page, ref ctx) = items[idx];
+                    if SOFT.get(page) && still(ctx) {
+                        QUIET.set(page, true);
+                    }
+                }
+                bucket.clear();
+                if bucket.capacity() > 512 {
+                    bucket.shrink_to(512);
                 }
             }
-            bucket.clear();
-            if bucket.capacity() > 512 {
-                bucket.shrink_to(512);
-            }
         }
+        *dirty = false;
     });
 }
 
@@ -758,37 +769,48 @@ fn clear_quiet_batched(pages: &[usize], only_if_soft: bool) {
         }
         return;
     }
+    const WORDS: usize = QUIET_STRIPES / 64;
     thread_local! {
-        static STRIPE_BUCKETS: std::cell::RefCell<Box<[Vec<usize>; QUIET_STRIPES]>> =
-            std::cell::RefCell::new(Box::new(std::array::from_fn(|_| Vec::new())));
+        static STRIPE_BUCKETS: std::cell::RefCell<(Box<[Vec<usize>; QUIET_STRIPES]>, bool)> =
+            std::cell::RefCell::new((Box::new(std::array::from_fn(|_| Vec::new())), false));
     }
-    let cleared = STRIPE_BUCKETS.with_borrow_mut(|buckets| {
-        for bucket in buckets.iter_mut() {
-            bucket.clear();
+    let cleared = STRIPE_BUCKETS.with_borrow_mut(|(buckets, dirty)| {
+        if *dirty {
+            for bucket in buckets.iter_mut() {
+                bucket.clear();
+            }
         }
+        *dirty = true;
+        let mut touched = [0u64; WORDS];
         for &page in pages {
             if !only_if_soft || SOFT.get(page) {
-                buckets[page & (QUIET_STRIPES - 1)].push(page);
+                let stripe = page & (QUIET_STRIPES - 1);
+                buckets[stripe].push(page);
+                touched[stripe >> 6] |= 1u64 << (stripe & 63);
             }
         }
         let mut any_cleared = false;
-        for (stripe, bucket) in buckets.iter_mut().enumerate() {
-            if bucket.is_empty() {
-                continue;
-            }
-            let need_lock = QUIET_LOCKS[stripe].active_note.load(Ordering::Acquire) != 0
-                || bucket.iter().any(|&p| QUIET.get(p));
-            if need_lock {
-                let _lock = QUIET_LOCKS[stripe].lock.lock().unwrap_or_else(|e| e.into_inner());
-                for &page in bucket.iter() {
-                    any_cleared |= QUIET.clear_bit_release(page);
+        for (w, mut bits) in touched.into_iter().enumerate() {
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let stripe = (w << 6) | bit;
+                let bucket = &mut buckets[stripe];
+                let need_lock = QUIET_LOCKS[stripe].active_note.load(Ordering::Acquire) != 0
+                    || bucket.iter().any(|&p| QUIET.get(p));
+                if need_lock {
+                    let _lock = QUIET_LOCKS[stripe].lock.lock().unwrap_or_else(|e| e.into_inner());
+                    for &page in bucket.iter() {
+                        any_cleared |= QUIET.clear_bit_release(page);
+                    }
+                }
+                bucket.clear();
+                if bucket.capacity() > 512 {
+                    bucket.shrink_to(512);
                 }
             }
-            bucket.clear();
-            if bucket.capacity() > 512 {
-                bucket.shrink_to(512);
-            }
         }
+        *dirty = false;
         any_cleared
     });
     if cleared {
@@ -2625,8 +2647,8 @@ pub(crate) fn visit_read_all(
     let mut pages = 0u64;
     let mut ok = true;
     while pos < end {
-        // Process in up to 1 MiB chunks so the TLS fast path (`<= 16` pages) stays hit.
-        let chunk_end = (pos + (1 << 20)).min(end);
+        // Process in up to 4 MiB chunks matching `TLS_RUN_MAX_PAGES` to cut table lock round-trips.
+        let chunk_end = (pos + (4 << 20)).min(end);
         let base_off = pos - at;
         let done = visit_fn(pos, chunk_end - pos, &mut |off, data, n| {
             visit(base_off + off, data, n);

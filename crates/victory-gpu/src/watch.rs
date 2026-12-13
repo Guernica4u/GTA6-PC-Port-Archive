@@ -7571,6 +7571,7 @@ fn table_pages_unguarded_in(
         }
     }
     if !many_pages.is_empty() {
+        #[derive(Clone, Copy)]
         struct ChunkKey {
             key: (usize, u64),
             scan: crate::inplace::KeyPeerScan,
@@ -7578,35 +7579,35 @@ fn table_pages_unguarded_in(
             peers_cached: Option<(usize, usize)>,
         }
         let mut peer_pool: Vec<usize> = Vec::new();
-        let mut seen: Vec<ChunkKey> = Vec::with_capacity(8);
+        let mut seen: [Option<ChunkKey>; 16] = [None; 16];
         let mut cached_gen = u64::MAX;
         for chunk in many_pages.chunks(8) {
             let mut cursor = crate::inplace::ViewsCursor::open();
             let cur_gen = cursor.views_gen();
             if cur_gen != cached_gen {
                 peer_pool.clear();
-                seen.clear();
+                seen.fill(None);
                 cached_gen = cur_gen;
             }
             for &page in chunk {
                 let Some(key) = cursor.phys_key(page) else {
                     continue;
                 };
-                let idx = if let Some(pos) = seen.iter().position(|e| e.key == key) {
-                    pos
-                } else {
+                let slot_idx = ((key.0 >> 6).wrapping_mul(0x9e37_79b9)
+                    ^ ((key.1 as usize) >> 16).wrapping_mul(0x517c_c1b7))
+                    & 15;
+                if !seen[slot_idx].as_ref().is_some_and(|e| e.key == key) {
                     let soft_epoch = crate::soft::soft_clear_epoch();
                     let scan = cursor.scan_key_peers_detailed(key, guarded_already);
-                    seen.push(ChunkKey {
+                    seen[slot_idx] = Some(ChunkKey {
                         key,
                         scan,
                         soft_epoch,
                         peers_cached: None,
                     });
-                    seen.len() - 1
-                };
+                }
                 let (scan, soft_epoch, cached) = {
-                    let entry = &seen[idx];
+                    let entry = seen[slot_idx].as_ref().expect("populated cache slot");
                     (entry.scan, entry.soft_epoch, entry.peers_cached)
                 };
                 let all_others_guarded = scan.all_guarded || scan.only_unguarded == Some(page);
@@ -7647,7 +7648,9 @@ fn table_pages_unguarded_in(
                             let start = peer_pool.len();
                             cursor.peers_for_key(key, &mut peer_pool);
                             let c = (start, peer_pool.len() - start);
-                            seen[idx].peers_cached = Some(c);
+                            if let Some(entry) = seen[slot_idx].as_mut() {
+                                entry.peers_cached = Some(c);
+                            }
                             c
                         }
                     };
@@ -8119,27 +8122,32 @@ fn guard_soft_aliases_collected(
         if !multi_alias.is_empty() {
             // Keep lock order identical to `table_pages_unguarded`: open `ViewsCursor` (census read)
             // before `note_quiet` (quiet page lock), only when `> 2` aliases require census lookup,
-            // and process in 8-page chunks with `VIEWS_GEN`-validated key cache so `VIEWS.write()` never starves.
-            let mut seen: Vec<((usize, u64), crate::inplace::KeyPeerScan, u64)> = Vec::with_capacity(8);
+            // and process in 8-page chunks with a fixed direct-mapped `VIEWS_GEN`-validated key cache.
+            let mut seen: [Option<((usize, u64), crate::inplace::KeyPeerScan, u64)>; 16] = [None; 16];
             let mut cached_gen = u64::MAX;
             for chunk in multi_alias.chunks(8) {
                 let mut cursor = crate::inplace::ViewsCursor::open();
                 let cur_gen = cursor.views_gen();
                 if cur_gen != cached_gen {
-                    seen.clear();
+                    seen.fill(None);
                     cached_gen = cur_gen;
                 }
                 for &page in chunk {
                     let Some(key) = cursor.phys_key(page) else {
                         continue;
                     };
+                    let slot_idx = ((key.0 >> 6).wrapping_mul(0x9e37_79b9)
+                        ^ ((key.1 as usize) >> 16).wrapping_mul(0x517c_c1b7))
+                        & 15;
                     let (scan, soft_epoch) =
-                        if let Some(&(_, s, ep)) = seen.iter().find(|e| e.0 == key) {
+                        if let Some((k, s, ep)) = seen[slot_idx]
+                            && k == key
+                        {
                             (s, ep)
                         } else {
                             let soft_epoch = crate::soft::soft_clear_epoch();
                             let scan = cursor.scan_key_peers_detailed(key, guarded_for_table);
-                            seen.push((key, scan, soft_epoch));
+                            seen[slot_idx] = Some((key, scan, soft_epoch));
                             (scan, soft_epoch)
                         };
                     if scan.peer_count == 0 || (scan.peer_count == 1 && scan.first_addr == page) {
@@ -8883,6 +8891,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    let _vp = VpActiveGuard::enter();
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
     for &block in blocks {
@@ -10210,6 +10219,9 @@ pub fn title_memory_left_absent(at: usize, len: usize) {
     let first = at / BLOCK;
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if first >= last {
+        return;
+    }
+    if (first..last).all(crate::soft::is_soft_page) {
         return;
     }
     if port_guard() {

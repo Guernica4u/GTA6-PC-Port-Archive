@@ -1400,3 +1400,53 @@ fn map_now_contention_parks_without_epoch_thrash_and_wakes_on_busy_clear() {
     settled();
     assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
 }
+
+#[test]
+fn told_mapped_batch_exact_match_ignores_mod256_index_collision() {
+    use super::super::Section;
+    let sec = std::sync::Arc::new(Section {
+        handle: std::ptr::null_mut(),
+        pages: 512,
+        window: std::sync::OnceLock::new(),
+        committed: Box::new([]),
+        window_faulted: Box::new([]),
+    });
+    // Index 2 and index 258 share `index % 256` on the same section, so the old
+    // 256-bucket filter would falsely collide; exact tracking must not block.
+    let slice_258 = Slice { section: sec.clone(), index: 258 };
+    let _active = MappingActiveGuard::enter(std::sync::Arc::as_ptr(&sec) as usize, 2, 0x20_0000);
+    let non_colliding = vec![(0x50_0000, None, Some(slice_258))];
+    told_mapped_batch(&non_colliding);
+}
+
+#[test]
+fn prefetch_ops_windows_batches_scattered_64k_copies() {
+    let pages = allocate(8);
+    let picked = [pages[0], pages[2], pages[4], pages[6]];
+    let slices: Vec<_> = {
+        let pt = super::super::page_table();
+        picked
+            .iter()
+            .map(|p| pt.pages.get(p).cloned().expect("allocated physical page"))
+            .collect()
+    };
+    let sections: Vec<_> = slices.iter().map(|s| s.section.clone()).collect();
+    let mut ops = Vec::with_capacity(slices.len());
+    for (idx, slice) in slices.iter().enumerate() {
+        let ptr = slice.section.window(slice.index, 1).expect("live section window");
+        ops.push(RunOp::Copy {
+            src: ptr,
+            dst_off: idx * PAGE,
+            bytes: PAGE,
+            sec_idx: idx,
+        });
+    }
+    prefetch_ops_windows(&ops, &sections);
+    for (idx, slice) in slices.iter().enumerate() {
+        let faulted = (slice.section.window_faulted[slice.index / 64].load(Ordering::Acquire)
+            >> (slice.index % 64))
+            & 1;
+        assert_eq!(faulted, 1, "scattered 64 KiB RunOp::Copy {idx} must be prefetched");
+    }
+    assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+}

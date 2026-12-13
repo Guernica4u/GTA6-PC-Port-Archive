@@ -2070,6 +2070,8 @@ pub(crate) struct Spans {
     /// When a newer view makes an older one stale.
     rule: Rule,
     by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
+    /// Maximum `end - start` inserted into `by_start` (0 when empty).
+    max_span_len: u64,
     by_slot: std::collections::HashMap<u32, u64>,
     /// The level each slot's view starts at, and where what it is read from
     /// ends ([`Spans::shows`]).
@@ -2195,6 +2197,7 @@ impl Spans {
             }
         }
         self.by_start.entry(start).or_insert_with(|| (end, Default::default())).1.insert(index);
+        self.max_span_len = self.max_span_len.max(end - start);
         self.by_slot.insert(index, start);
         stale
     }
@@ -2238,6 +2241,23 @@ impl Spans {
                 self.by_start.remove(&start);
             }
         }
+        if self.by_start.is_empty() {
+            self.max_span_len = 0;
+        }
+    }
+
+    /// Finds the nearest span starting before `start` within `max_span_len`
+    /// that still reaches past `start` for at least one of its slots.
+    fn span_before(&self, start: u64) -> Option<&(u64, std::collections::BTreeSet<u32>)> {
+        if self.max_span_len == 0 {
+            return None;
+        }
+        let lo = start.saturating_sub(self.max_span_len);
+        self.by_start
+            .range(lo..start)
+            .rev()
+            .find(|(_, span)| span.0 > start && span.1.iter().any(|&slot| self.reaches(slot, start)))
+            .map(|(_, span)| span)
     }
 
     /// The slots whose texture's memory overlaps `[start, end)`.
@@ -2245,12 +2265,7 @@ impl Spans {
         if end < start {
             return Vec::new();
         }
-        let before = self
-            .by_start
-            .range(..start)
-            .next_back()
-            .filter(|(_, span)| span.0 > start)
-            .map(|(_, span)| span);
+        let before = self.span_before(start);
         before
             .into_iter()
             .chain(self.by_start.range(start..end).map(|(_, span)| span))
@@ -2271,7 +2286,7 @@ impl Spans {
         let before = if self.by_start.contains_key(&start) {
             None
         } else {
-            self.by_start.range(..start).next_back().filter(|(_, span)| span.0 > start).map(|(_, span)| span)
+            self.span_before(start)
         };
         before
             .into_iter()
@@ -3016,6 +3031,22 @@ impl TextureQueue {
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         let (since, waited, away) = self.kept(index);
         self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+    }
+
+    /// Advances a queued slot's write token without altering counters or `[held, uploaded_before, made_due]`
+    /// stats so any stale in-flight completion with the old token is rejected.
+    fn bump_write(&mut self, index: u32) {
+        if !self.slots.contains_key(&index) {
+            return;
+        }
+        let write = self.next_write();
+        if let Some(w) = self.slots.get_mut(&index) {
+            w.write = write;
+            self.marks.set(index, write);
+            if let Some(hw) = self.held.get_mut(&index) {
+                *hw = write;
+            }
+        }
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -4538,8 +4569,12 @@ impl HostHeap {
         slots.retain(|&slot| {
             let mut textures = self.textures.of(slot);
             let before = textures.slots.get(&slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0);
-            if before && due {
-                textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
+            if due {
+                if before {
+                    textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
+                } else {
+                    textures.bump_write(slot);
+                }
             }
             before
         });

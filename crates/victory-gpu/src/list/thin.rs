@@ -112,7 +112,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        if WORK_OPS.contains(&op) {
+        if is_work_op(op) {
             self.chunk_work = self.chunk_work.saturating_add(1);
         }
         self.words.push(op | (args.len() as u64) << 16);
@@ -127,7 +127,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        if WORK_OPS.contains(&op) {
+        if is_work_op(op) {
             self.chunk_work = self.chunk_work.saturating_add(1);
         }
         let at = self.words.len();
@@ -1130,14 +1130,44 @@ fn split_keep(left: u64, part: u32, max_parts: u32) -> u64 {
 }
 
 #[inline]
-fn adaptive_split_parts(left: u64) -> u32 {
-    if left >= 48 {
+fn adaptive_split_parts_with_work(left: u64, queued_work: u64) -> u32 {
+    if left >= 48 || (left >= 8 && queued_work >= 384) {
         4
-    } else if left >= 32 {
+    } else if left >= 32 || (left >= 6 && queued_work >= 192) {
         3
     } else {
         2
     }
+}
+
+#[cfg(test)]
+#[inline]
+fn adaptive_split_parts(left: u64) -> u32 {
+    adaptive_split_parts_with_work(left, 0)
+}
+
+/// Picks a chunk split boundary that balances remaining draw/dispatch work
+/// rather than raw chunk count when chunks vary widely in work density.
+fn split_index_by_work(chunk_work: &VecDeque<u16>, left: u64, part: u32, max_parts: u32, min_keep: u64) -> usize {
+    let fallback = split_keep_with_min(left, part, max_parts, min_keep) as usize;
+    let len = chunk_work.len();
+    if len < 2 || fallback == 0 || fallback >= len {
+        return fallback;
+    }
+    let total_work: u64 = chunk_work.iter().map(|&w| u64::from(w)).sum();
+    if total_work < 16 {
+        return fallback;
+    }
+    let remaining_parts = u64::from(max_parts.saturating_sub(part)).max(2);
+    let target = (total_work / remaining_parts).max(1);
+    let mut acc = 0u64;
+    for i in 0..(len - 1) {
+        acc += u64::from(chunk_work[i]);
+        if acc >= target {
+            return i + 1;
+        }
+    }
+    len - 1
 }
 
 fn split_parts_override() -> Option<u32> {
@@ -1340,7 +1370,14 @@ impl Recording {
     /// `words.clone()` or `victory-ahead` threads on normal lists). Its host
     /// lists run after this one's ([`super::join_split`]). Once per part.
     #[cfg(windows)]
-    fn split(self: &Arc<Self>, seq: u64, left: u64, current_chunk: &[u64], min_keep_override: Option<u64>) {
+    fn split(
+        self: &Arc<Self>,
+        seq: u64,
+        left: u64,
+        queued_work_left: u64,
+        current_chunk: &[u64],
+        min_keep_override: Option<u64>,
+    ) {
         if self.abandoned.load(Acquire) {
             return;
         }
@@ -1348,7 +1385,7 @@ impl Recording {
         let (max_parts, min_keep) = match split_parts_override() {
             Some(p) => (p, min_keep_override.unwrap_or(SPLIT_KEEP_MIN)),
             None => {
-                let p = adaptive_split_parts(left);
+                let p = adaptive_split_parts_with_work(left, queued_work_left);
                 let default_min = if p > 2 { SPLIT_KEEP_ADAPTIVE_MIN } else { SPLIT_KEEP_MIN };
                 (p, min_keep_override.unwrap_or(default_min))
             }
@@ -1363,13 +1400,13 @@ impl Recording {
         if (crate::hwrt::requested() && !root.front_closed.load(Acquire)) || root.has_external.load(Acquire) {
             return;
         }
-        let from = split_keep_with_min(left, part, max_parts, min_keep) as usize;
-        if from == 0 {
+        if split_keep_with_min(left, part, max_parts, min_keep) == 0 {
             return;
         }
-        let (kept, keep_front, keep_front_work, keep_front_work_sum) = {
+        let (from, kept, keep_front, keep_front_work, keep_front_work_sum) = {
             let mut inner = held(&self.inner);
-            if inner.child.is_some() || inner.waiting_for_back || from >= inner.chunks.len() {
+            let from = split_index_by_work(&inner.chunk_work, left, part, max_parts, min_keep);
+            if inner.child.is_some() || inner.waiting_for_back || from == 0 || from >= inner.chunks.len() {
                 return;
             }
             let tail = inner.chunks.split_off(from);
@@ -1379,7 +1416,7 @@ impl Recording {
             let keep_front_work = std::mem::replace(&mut inner.chunk_work, tail_work);
             let keep_front_sum: u64 = keep_front_work.iter().map(|&w| u64::from(w)).sum();
             inner.queued_work = inner.queued_work.saturating_sub(keep_front_sum);
-            (kept, keep_front, keep_front_work, keep_front_sum)
+            (from, kept, keep_front, keep_front_work, keep_front_sum)
         };
         struct RestoreChunks<'a> {
             inner: &'a Mutex<Inner>,
@@ -1643,7 +1680,7 @@ impl Recording {
                 || root.as_ref().is_some_and(|r| r.submitted_at.load(Relaxed) != 0);
             #[cfg(windows)]
             if crate::live::THIN_SPLIT.get() && split_kind_eligible(self.kind) {
-                const WORK_SPLIT_MIN: u64 = 96;
+                const WORK_SPLIT_MIN: u64 = 256;
                 const WORK_SPLIT_MIN_SUBMITTED: u64 = 48;
                 const WORK_SPLIT_KEEP_MIN: u64 = 2;
                 let sub_started = is_submitted || self.submitted_at.load(Relaxed) != 0;
@@ -1654,6 +1691,7 @@ impl Recording {
                     self.split(
                         seq,
                         left,
+                        queued_work_left,
                         &chunk,
                         (by_work && left < split_min).then_some(WORK_SPLIT_KEEP_MIN),
                     );
@@ -2677,7 +2715,7 @@ fn translate_with(
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        let is_work = WORK_OPS.contains(&op);
+        let is_work = is_work_op(op);
         work += u64::from(is_work);
         let op_t0 = (probe && (is_work || matches!(op, BARRIER | BARRIER_GROUPS | RESET | CLOSE | COPY_TEXTURE)))
             .then(std::time::Instant::now);
@@ -2806,16 +2844,23 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
     (calls, closed, work, work_ns)
 }
 
-/// The calls that draw or dispatch ([`translate`]'s count of them).
-const WORK_OPS: [u64; 7] = [
-    Plain::DRAW as u64,
-    Plain::DRAW_INDEXED as u64,
-    Plain::DISPATCH as u64,
-    Plain::DISPATCH_X as u64,
-    Plain::DISPATCH_MESH as u64,
-    Plain::DISPATCH_MESH_X as u64,
-    Plain::EXECUTE_INDIRECT as u64,
-];
+/// Bitmask of the calls that draw or dispatch (`translate`'s count of them).
+const WORK_OP_MASK: u64 = (1u64 << (Plain::DRAW as u64))
+    | (1u64 << (Plain::DRAW_INDEXED as u64))
+    | (1u64 << (Plain::DISPATCH as u64))
+    | (1u64 << (Plain::DISPATCH_X as u64))
+    | (1u64 << (Plain::DISPATCH_MESH as u64))
+    | (1u64 << (Plain::DISPATCH_MESH_X as u64))
+    | (1u64 << (Plain::EXECUTE_INDIRECT as u64));
+
+const _: () = {
+    assert!((Plain::END as u64) <= 64);
+};
+
+#[inline(always)]
+const fn is_work_op(op: u64) -> bool {
+    op < 64 && ((WORK_OP_MASK >> op) & 1) != 0
+}
 
 /// The table of a list whose calls are written down: that of the others with
 /// the methods that record replaced (slots as in [`super::METHODS`]).
@@ -3261,5 +3306,31 @@ mod tests {
         assert_eq!(Vec::from(tail_work), vec![7u16]);
         assert_eq!(inner.queued_work, 5);
         f.submitted = true;
+    }
+
+    #[test]
+    fn split_index_by_work_balances_skewed_work_chunks() {
+        // Front-heavy: chunk 0 alone holds 80 of 100 work ops (>= 50 target for 2 parts) -> split at 1.
+        let front_heavy: VecDeque<u16> = vec![80, 5, 5, 5, 5].into();
+        assert_eq!(split_index_by_work(&front_heavy, 5, 0, 2, 2), 1);
+
+        // Back-heavy: last chunk holds 70 of 100 work ops -> keeps prefix [10, 10, 10, 10] up to >= 50 -> split at 4.
+        let back_heavy: VecDeque<u16> = vec![10, 10, 10, 10, 70].into();
+        assert_eq!(split_index_by_work(&back_heavy, 5, 0, 2, 2), 4);
+
+        // Uniform work across 6 chunks -> 2 parts splits in half at 3.
+        let uniform: VecDeque<u16> = vec![10, 10, 10, 10, 10, 10].into();
+        assert_eq!(split_index_by_work(&uniform, 6, 0, 2, 2), 3);
+
+        // 4-part split (part 0 of 4 => target = total / 4): 400 work ops -> keeps >= 100 -> split at 2 (50+60=110).
+        let four_part: VecDeque<u16> = vec![50, 60, 100, 100, 90].into();
+        assert_eq!(split_index_by_work(&four_part, 5, 0, 4, 2), 2);
+
+        // Low total work (< 16) falls back to `split_keep_with_min(left, part, max_parts, min_keep)`.
+        let low_work: VecDeque<u16> = vec![10, 0, 0, 0, 0, 0].into();
+        assert_eq!(
+            split_index_by_work(&low_work, 6, 0, 2, 2),
+            split_keep_with_min(6, 0, 2, 2) as usize
+        );
     }
 }

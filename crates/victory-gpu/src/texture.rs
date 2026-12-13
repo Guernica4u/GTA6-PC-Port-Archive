@@ -3122,7 +3122,11 @@ impl Staging {
             tiled_len: tiled.len(),
         };
         let idle = crate::shadow::wide_idle_workers();
-        let min_helpers = if total_detile_bytes >= if idle > 0 { 1 << 20 } else { 2 << 20 } { wide.min(4) } else { 0 };
+        let min_helpers = if total_detile_bytes >= if idle > 0 { 512 << 10 } else { 1 << 20 } {
+            wide.min(4)
+        } else {
+            0
+        };
         let helpers = if items.len() >= 2 && total_detile_bytes >= (256 << 10) && wide > 1 {
             (items.len() - 1).min(idle.max(min_helpers))
         } else {
@@ -3255,15 +3259,18 @@ impl Staging {
     }
 }
 
+/// Removes and returns a title texture's staging buffer without dropping it,
+/// allowing callers holding locks to defer COM `Release()` outside shard locks.
+pub(crate) fn unstage_take(resource: This) -> Option<Arc<Staging>> {
+    let mut map = staging_shard(resource as usize).write().unwrap_or_else(|e| e.into_inner());
+    map.as_mut().and_then(|map| map.remove(&(resource as usize)))
+}
+
 /// Lets go of a title texture's staging buffer (lists that recorded an
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let dropped = {
-        let mut map = staging_shard(resource as usize).write().unwrap_or_else(|e| e.into_inner());
-        map.as_mut().and_then(|map| map.remove(&(resource as usize)))
-    };
-    drop(dropped);
+    drop(unstage_take(resource));
 }
 
 /// Where a staged title texture's memory is: address and bytes.
