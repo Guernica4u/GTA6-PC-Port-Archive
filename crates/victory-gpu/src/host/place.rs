@@ -175,20 +175,59 @@ impl Placed {
     /// source or destination), title memory at the destination does. Gives
     /// the bytes if it took them.
     pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
-        if !free && self.from.is_none() {
+        if !free {
+            let to = self.from?;
+            let no_overlap = self.src.saturating_add(self.len) <= to || to.saturating_add(self.len) <= self.src;
+            if self.len >= (512 << 10) && no_overlap {
+                const CHUNK: usize = 256 << 10;
+                let count = self.len.div_ceil(CHUNK);
+                let src = self.src;
+                let len = self.len;
+                crate::shadow::wide_each(count, move |i| {
+                    let off = i * CHUNK;
+                    let n = (len - off).min(CHUNK);
+                    copy_mapped((to + off) as *mut u8, (src + off) as *const u8, n, false);
+                });
+            } else {
+                copy_mapped(to as *mut u8, self.src as *const u8, self.len, false);
+            }
             return None;
         }
         let mut bytes = vec![0u8; self.len];
-        // (What is not there reads as zeros, as any copy's source.)
-        copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
-        if let Some(to) = self.from {
-            // SAFETY: the list's own upload memory of that many bytes.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
-        }
-        if !free {
-            return None;
-        }
-        let ok = copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
+        let no_src_dst_overlap = self.src.saturating_add(self.len) <= self.dst || self.dst.saturating_add(self.len) <= self.src;
+        let ok = if self.len >= (512 << 10) && no_src_dst_overlap {
+            const CHUNK: usize = 256 << 10;
+            let count = self.len.div_ceil(CHUNK);
+            let buf_addr = bytes.as_mut_ptr() as usize;
+            let src = self.src;
+            let dst = self.dst;
+            let len = self.len;
+            let from = self.from;
+            let all_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let ok_flag = all_ok.clone();
+            crate::shadow::wide_each(count, move |i| {
+                let off = i * CHUNK;
+                let n = (len - off).min(CHUNK);
+                let mid = (buf_addr + off) as *mut u8;
+                copy_mapped(mid, (src + off) as *const u8, n, false);
+                if let Some(to) = from {
+                    // SAFETY: `to` is our own upload memory of `self.len` bytes and `[off..off+n)` is disjoint per chunk.
+                    unsafe { std::ptr::copy_nonoverlapping(mid.cast_const(), (to + off) as *mut u8, n) };
+                }
+                if !copy_mapped((dst + off) as *mut u8, mid.cast_const(), n, true) {
+                    ok_flag.store(false, Ordering::Relaxed);
+                }
+            });
+            all_ok.load(Ordering::Relaxed)
+        } else {
+            // (What is not there reads as zeros, as any copy's source.)
+            copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
+            if let Some(to) = self.from {
+                // SAFETY: the list's own upload memory of that many bytes.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
+            }
+            copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true)
+        };
         crate::watch::wrote(self.dst, self.len);
         if ok {
             return Some(bytes);

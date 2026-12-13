@@ -548,10 +548,14 @@ enum Left3 {
 
 /// [`leave_now`] by a thread beside the title.
 fn leave_beside(at: usize) {
+    leave_beside_with(at, true);
+}
+
+fn leave_beside_with(at: usize, mark_absent: bool) {
     #[cfg(test)]
     PAUSE_BESIDE.pass(at);
     let began = std::time::Instant::now();
-    if leave_now(at) == Left3::Done {
+    if leave_now_own(at, mark_absent).0 == Left3::Done {
         count(24, began.elapsed().as_micros() as u64);
         count(25, 1);
     }
@@ -777,13 +781,13 @@ fn beside(unmap: &[usize], map: &[usize]) {
                             if !queue.unmap.is_empty() {
                                 let qlen = queue.unmap.len();
                                 BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
-                                let bypass_pause = LEFT_WAITERS.load(Ordering::Relaxed) > 0 || qlen >= 64;
+                                let fg_waiting = LEFT_WAITERS.load(Ordering::Relaxed) > 0;
                                 let bg_busy = BG_UNMAP_IN_FLIGHT.load(Ordering::SeqCst) > 0;
-                                let fg_vp = !bypass_pause && victory_gpu::watch_vp_active() && (bg_busy || qlen < 512);
-                                let fault_pause = !bypass_pause
+                                let fg_vp = !fg_waiting && victory_gpu::watch_vp_active() && (bg_busy || qlen < 512);
+                                let fault_pause = !fg_waiting
                                     && FAULT_IN_FLIGHT.load(Ordering::SeqCst) > 0
                                     && (bg_busy || qlen < 512);
-                                let cap_serial = cfg!(not(test)) && bg_busy && qlen < 32;
+                                let cap_serial = cfg!(not(test)) && !fg_waiting && bg_busy && qlen < 32;
                                 if fg_vp || fault_pause || cap_serial {
                                     queue.sleeping += 1;
                                     let (g, _) = BESIDE
@@ -823,7 +827,7 @@ fn beside(unmap: &[usize], map: &[usize]) {
                         }
                     };
                     let done = std::panic::catch_unwind(|| match kind {
-                        WorkKind::UrgentUnmap => leave_beside(at),
+                        WorkKind::UrgentUnmap => leave_beside_with(at, false),
                         WorkKind::LazyUnmap => {
                             if FAULT_IN_FLIGHT.load(Ordering::Acquire) > 0 {
                                 std::thread::yield_now();
@@ -1368,18 +1372,30 @@ fn finish_apply_aside(tail: AsideTail, panel: bool) -> (Vec<usize>, Vec<usize>, 
     let mut sub = FinishSub::default();
     let mut t_step = panel.then(std::time::Instant::now);
     // Keep `changed` in ascending address order for `runs(...)` coalescing below.
-    changed.sort_unstable_by_key(|c| c.0);
+    if !changed.windows(2).all(|w| w[0].0 <= w[1].0) {
+        changed.sort_unstable_by_key(|c| c.0);
+    }
     victory_gpu::title_memory_soft_batch_for_remap_cleared(&soft_removed, &clear_busy.0);
     if let Some(t) = t_step.as_mut() {
         sub.t_soft_bits = t.elapsed().as_micros() as u64;
         *t = std::time::Instant::now();
     }
     let need_settle: Vec<usize> = if !clear_busy.0.is_empty() && LEAVES.load(Ordering::Acquire) != 0 {
-        let l = leaving();
-        changed
+        let maybe_leaving: Vec<usize> = changed
             .iter()
-            .filter_map(|(at, _, want)| (want.is_some() && l.views.contains_key(at)).then_some(*at))
-            .collect()
+            .filter_map(|(at, _, want)| {
+                (want.is_some() && victory_gpu::title_memory_soft_leaving(*at, *at + PAGE)).then_some(*at)
+            })
+            .collect();
+        if maybe_leaving.is_empty() {
+            Vec::new()
+        } else {
+            let l = leaving();
+            maybe_leaving
+                .into_iter()
+                .filter(|at| l.views.contains_key(at))
+                .collect()
+        }
     } else {
         Vec::new()
     };

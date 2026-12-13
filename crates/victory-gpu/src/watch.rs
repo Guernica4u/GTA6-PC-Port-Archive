@@ -4093,8 +4093,9 @@ fn fault_ahead_max() -> usize {
 }
 
 thread_local! {
-    /// Per-thread `(expected_next_block, streak)` for ascending sequential fault-ahead opening.
-    static FAULT_STREAK: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// Per-thread `(last_block, dir, streak)` for ascending/descending sequential
+    /// fault-ahead opening (`dir`: `1` = ascending, `-1` = descending, `0` = unset).
+    static FAULT_STREAK: std::cell::Cell<(usize, i8, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// Inserts `block` and its lock-free `inplace::alias_of` peers into `out` sorted
@@ -4201,38 +4202,63 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
     let waited = std::time::Duration::ZERO;
     #[cfg(feature = "diagnostics")]
     port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
-    let (expected, streak) = FAULT_STREAK.get();
+    let (last, dir, streak) = FAULT_STREAK.get();
     let max_ahead = fault_ahead_max();
-    if max_ahead > 1 && block == expected && !FAULT_VAD.has(block) {
+    let asc = max_ahead > 1 && last != 0 && dir >= 0 && block == last.saturating_add(1) && !FAULT_VAD.has(block);
+    let desc = !asc && max_ahead > 1 && last > 0 && dir <= 0 && block == last - 1 && !FAULT_VAD.has(block);
+    if asc || desc {
         let next_streak = streak.saturating_add(1);
         let want = (1usize << next_streak.min(4)).min(max_ahead);
-        let mut end = block + 1;
-        let limit = block.saturating_add(want);
-        while end < limit && PROTECTED.has(end) && !FAULT_VAD.has(end) {
-            end += 1;
-        }
-        let clipped_end = crate::inplace::split_block_range_by_views(block, end)
-            .into_iter()
-            .next()
-            .map_or(block + 1, |(_, hi)| hi);
-        if clipped_end > block + 1 {
-            let opened_list = open_fault_run_shared(&g, block, clipped_end);
-            if !opened_list.is_empty() {
-                let last_opened = opened_list.iter().map(|&(b, _)| b).max().unwrap_or(block);
-                FAULT_STREAK.set((last_opened + 1, next_streak));
-                port6_count(P6_FAULTS, 1);
-                return (opened_list.len(), waited);
+        if asc {
+            let mut end = block + 1;
+            let limit = block.saturating_add(want);
+            while end < limit && PROTECTED.has(end) && !FAULT_VAD.has(end) {
+                end += 1;
             }
-            FAULT_STREAK.set((0, 0));
-            return (0, waited);
+            let clipped_end = crate::inplace::split_block_range_by_views(block, end)
+                .into_iter()
+                .next()
+                .map_or(block + 1, |(_, hi)| hi);
+            if clipped_end > block + 1 {
+                let opened_list = open_fault_run_shared(&g, block, block, clipped_end);
+                if !opened_list.is_empty() {
+                    let last_opened = opened_list.iter().map(|&(b, _)| b).max().unwrap_or(block);
+                    FAULT_STREAK.set((last_opened, 1, next_streak));
+                    port6_count(P6_FAULTS, 1);
+                    return (opened_list.len(), waited);
+                }
+                FAULT_STREAK.set((0, 0, 0));
+                return (0, waited);
+            }
+        } else {
+            let mut start = block;
+            let floor = block.saturating_add(1).saturating_sub(want).max(1);
+            while start > floor && PROTECTED.has(start - 1) && !FAULT_VAD.has(start - 1) {
+                start -= 1;
+            }
+            let clipped_start = crate::inplace::split_block_range_by_views(start, block + 1)
+                .into_iter()
+                .last()
+                .map_or(block, |(lo, _)| lo);
+            if clipped_start < block {
+                let opened_list = open_fault_run_shared(&g, block, clipped_start, block + 1);
+                if !opened_list.is_empty() {
+                    let first_opened = opened_list.iter().map(|&(b, _)| b).min().unwrap_or(block);
+                    FAULT_STREAK.set((first_opened, -1, next_streak));
+                    port6_count(P6_FAULTS, 1);
+                    return (opened_list.len(), waited);
+                }
+                FAULT_STREAK.set((0, 0, 0));
+                return (0, waited);
+            }
         }
     }
     let (opened, _was_aliased) = open_one_shared(&g, block, true);
     if opened != 0 {
-        FAULT_STREAK.set((block + 1, 0));
+        FAULT_STREAK.set((block, 0, 0));
         port6_count(P6_FAULTS, 1);
     } else {
-        FAULT_STREAK.set((0, 0));
+        FAULT_STREAK.set((0, 0, 0));
     }
     (opened, waited)
 }
@@ -4318,27 +4344,29 @@ fn open_one_shared(g: &Guards, block: usize, mark_opened: bool) -> (usize, bool)
 /// lying inside a single view/region boundary. Speculative blocks (`b > block`)
 /// are trimmed cleanly if unguarded or contended so only uncontended contiguous
 /// blocks are opened in one coalesced `VirtualProtect`.
-fn open_fault_run_shared(g: &Guards, block: usize, max_end: usize) -> Vec<(usize, bool)> {
-    let mut candidates: Vec<usize> = Vec::with_capacity(max_end - block);
-    let mut claims: Vec<usize> = Vec::with_capacity((max_end - block) * 2);
-    for b in block..max_end {
-        if b > block && (!g.protected.contains(b) || BUSY.has(b)) {
-            break;
+fn open_fault_run_shared(g: &Guards, fault_block: usize, start: usize, max_end: usize) -> Vec<(usize, bool)> {
+    let ascending = fault_block == start;
+    let mut candidates: Vec<usize> = Vec::with_capacity(max_end - start);
+    let mut claims: Vec<usize> = Vec::with_capacity((max_end - start) * 2);
+    let push_candidate = |b: usize, candidates: &mut Vec<usize>, claims: &mut Vec<usize>| -> bool {
+        if b != fault_block && (!g.protected.contains(b) || BUSY.has(b)) {
+            return false;
         }
         if g.aliased.contains(b) {
             let mut buf = [0usize; 3];
             match collect_alias_blocks_stack(b, &mut buf) {
                 Some(n) => {
-                    if b > block && buf[..n].iter().any(|&o| BUSY.has(o)) {
-                        break;
+                    if b != fault_block && buf[..n].iter().any(|&o| BUSY.has(o)) {
+                        return false;
                     }
                     claims.extend_from_slice(&buf[..n]);
                 }
                 None => {
-                    if b > block {
-                        break;
+                    if b != fault_block {
+                        return false;
                     }
-                    let mut many: Vec<usize> = crate::inplace::pages_of(b * BLOCK).into_iter().map(|p| p / BLOCK).collect();
+                    let mut many: Vec<usize> =
+                        crate::inplace::pages_of(b * BLOCK).into_iter().map(|p| p / BLOCK).collect();
                     many.push(b);
                     many.sort_unstable();
                     many.dedup();
@@ -4349,34 +4377,69 @@ fn open_fault_run_shared(g: &Guards, block: usize, max_end: usize) -> Vec<(usize
             claims.push(b);
         }
         candidates.push(b);
+        true
+    };
+    if ascending {
+        for b in fault_block..max_end {
+            if !push_candidate(b, &mut candidates, &mut claims) {
+                break;
+            }
+        }
+    } else {
+        for b in (start..=fault_block).rev() {
+            if !push_candidate(b, &mut candidates, &mut claims) {
+                break;
+            }
+        }
+        candidates.reverse();
     }
     if candidates.len() <= 1 {
-        let (opened, was_aliased) = open_one_shared(g, block, true);
-        return if opened != 0 { vec![(block, was_aliased)] } else { Vec::new() };
+        let (opened, was_aliased) = open_one_shared(g, fault_block, true);
+        return if opened != 0 {
+            vec![(fault_block, was_aliased)]
+        } else {
+            Vec::new()
+        };
     }
     claims.sort_unstable();
     claims.dedup();
     loop {
         let _held = Claims::wait_for(&claims);
-        if !g.protected.contains(block) {
+        if !g.protected.contains(fault_block) {
             return Vec::new();
         }
         let mut live: Vec<usize> = Vec::with_capacity(candidates.len());
-        for &b in &candidates {
-            if g.protected.contains(b) {
-                live.push(b);
-            } else if b > block {
-                break;
+        if ascending {
+            for &b in &candidates {
+                if g.protected.contains(b) {
+                    live.push(b);
+                } else if b > fault_block {
+                    break;
+                }
             }
+        } else {
+            for &b in candidates.iter().rev() {
+                if g.protected.contains(b) {
+                    live.push(b);
+                } else if b < fault_block {
+                    break;
+                }
+            }
+            live.reverse();
         }
-        if live.first() != Some(&block) {
+        if !live.contains(&fault_block) {
             return Vec::new();
         }
         let mut expanded = claims.clone();
         let mut need_retry = false;
         let mut final_live: Vec<(usize, bool)> = Vec::with_capacity(live.len());
         let mut aliased_map: Vec<(usize, Vec<usize>)> = Vec::new();
-        for &b in &live {
+        let live_iter: Box<dyn Iterator<Item = usize>> = if ascending {
+            Box::new(live.iter().copied())
+        } else {
+            Box::new(live.iter().rev().copied())
+        };
+        for b in live_iter {
             if !g.aliased.contains(b) {
                 final_live.push((b, false));
                 continue;
@@ -4395,7 +4458,7 @@ fn open_fault_run_shared(g: &Guards, block: usize, max_end: usize) -> Vec<(usize
             };
             let missing = others.iter().any(|o| claims.binary_search(o).is_err());
             if missing {
-                if b == block {
+                if b == fault_block {
                     for o in others {
                         if claims.binary_search(&o).is_err() {
                             expanded.push(o);
@@ -4414,10 +4477,14 @@ fn open_fault_run_shared(g: &Guards, block: usize, max_end: usize) -> Vec<(usize
             claims = expanded;
             continue;
         }
+        if !ascending {
+            final_live.reverse();
+        }
         if final_live.is_empty() {
             return Vec::new();
         }
-        let opened_end = final_live.last().map_or(block, |&(b, _)| b) + 1;
+        let opened_start = final_live.first().map_or(fault_block, |&(b, _)| b);
+        let opened_end = final_live.last().map_or(fault_block, |&(b, _)| b) + 1;
         let mut blocks_to_unguard: Vec<usize> = final_live.iter().map(|&(b, _)| b).collect();
         if !aliased_map.is_empty() {
             let one = open_one_view();
@@ -4434,7 +4501,7 @@ fn open_fault_run_shared(g: &Guards, block: usize, max_end: usize) -> Vec<(usize
                         continue;
                     }
                     g.aliased.remove(other);
-                    if !(block..opened_end).contains(&other) && g.protected.contains(other) {
+                    if !(opened_start..opened_end).contains(&other) && g.protected.contains(other) {
                         blocks_to_unguard.push(other);
                     }
                 }
@@ -5391,7 +5458,7 @@ fn alias_hot_cap() -> std::time::Duration {
 }
 
 /// Heat threshold at which a continuously-written aliased block escapes
-/// [`alias_hot_cap`] to full [`hot_rest`] (`VICTORY_ALIAS_HOT_ESCAPE`, default `3`;
+/// [`alias_hot_cap`] to full [`hot_rest`] (`VICTORY_ALIAS_HOT_ESCAPE`, default `2`;
 /// `0` keeps all alias blocks capped).
 fn alias_hot_escape() -> u8 {
     static ESCAPE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -5399,7 +5466,7 @@ fn alias_hot_escape() -> u8 {
         std::env::var("VICTORY_ALIAS_HOT_ESCAPE")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(3)
+            .unwrap_or(2)
     })
 }
 
@@ -5421,7 +5488,7 @@ fn alias_base_rest(rest: std::time::Duration) -> std::time::Duration {
     if rest.is_zero() || hot_rest().is_zero() {
         rest
     } else {
-        rest.max(std::time::Duration::from_millis(28))
+        rest.max(std::time::Duration::from_millis(40))
     }
 }
 
@@ -6896,7 +6963,7 @@ fn protect_aliases_batch_with_hint(
 
     // Phase 4: claim, mark `PROTECTED`, and VirtualProtect one view sub-run at
     // a time so no `Claims` or `PROTECTED` bits outlive each sub-run or wait across `VIEWS`.
-    const MAX_SUB_VP_BLOCKS: usize = 256;
+    const MAX_SUB_VP_BLOCKS: usize = 64;
     let _vp_guard = (!stack.is_empty()).then(VpActiveGuard::enter);
     let mut sub_vp: Vec<(usize, bool)> = Vec::new();
     let mut sub_stack: Vec<(usize, usize)> = Vec::new();
@@ -9064,7 +9131,11 @@ pub(crate) fn views_mapped_checked(at: usize, len: usize, section: usize, offset
     if !view_guard() {
         return true;
     }
-    let (ranges, exceeded) = crate::inplace::views_of_section_checked(section, offset, len);
+    let (ranges, exceeded) = if len == BLOCK && at.is_multiple_of(BLOCK) {
+        crate::inplace::views_of_page_checked(at, section, offset)
+    } else {
+        crate::inplace::views_of_section_checked(section, offset, len)
+    };
     let new_ranges = if len != 0 { &[(at, len)][..] } else { &[][..] };
     views_mapped_ranges(ranges, new_ranges);
     exceeded || len == 0
@@ -10752,7 +10823,7 @@ impl OneTest {
         REST_IN_TEST.set(std::time::Duration::ZERO);
         HOT_IN_TEST.set(0);
         FAULT_AHEAD_IN_TEST.set(0);
-        FAULT_STREAK.set((0, 0));
+        FAULT_STREAK.set((0, 0, 0));
         PORT_GUARD_IN_TEST.set(false);
         SOFT_QUICK_OFF_IN_TEST.set(false);
         SOFT_FREE_OFF_IN_TEST.set(false);

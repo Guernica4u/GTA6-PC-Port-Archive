@@ -726,7 +726,7 @@ fn clear_quiet_batched(pages: &[usize], only_if_soft: bool) {
             if bucket.is_empty() {
                 continue;
             }
-            let need_lock = QUIET_LOCKS[stripe].active_note.load(Ordering::SeqCst) != 0
+            let need_lock = QUIET_LOCKS[stripe].active_note.load(Ordering::Acquire) != 0
                 || bucket.iter().any(|&p| QUIET.get(p));
             if need_lock {
                 let _lock = QUIET_LOCKS[stripe].lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1512,7 +1512,7 @@ pub(crate) fn leaving_word(word: usize) -> u64 {
 
 /// Whether a view of `[start, end)` leaves ([`title_memory_leaving`]). To be
 /// asked before the system is.
-pub(crate) fn leaving(start: usize, end: usize) -> bool {
+pub fn leaving(start: usize, end: usize) -> bool {
     LEAVES.load(Ordering::SeqCst) != 0 && LEAVING.any_in(start / PAGE, end.div_ceil(PAGE))
 }
 

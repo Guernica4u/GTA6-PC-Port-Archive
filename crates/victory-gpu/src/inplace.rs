@@ -1017,7 +1017,6 @@ pub(crate) fn replace_soft_views_batch(
         merged_unmap: Vec<(usize, usize)>,
         peer_pages: Vec<usize>,
         removed_addrs: Vec<usize>,
-        dirty_alias_keys: Vec<(usize, u64)>,
         quiet_peer_keys: Vec<(usize, u64)>,
         bulk_removals: Vec<((usize, u64), usize)>,
         forget_pages: Vec<usize>,
@@ -1039,10 +1038,6 @@ pub(crate) fn replace_soft_views_batch(
             self.removed_addrs.clear();
             if self.removed_addrs.capacity() > 8192 {
                 self.removed_addrs.shrink_to(8192);
-            }
-            self.dirty_alias_keys.clear();
-            if self.dirty_alias_keys.capacity() > 8192 {
-                self.dirty_alias_keys.shrink_to(8192);
             }
             self.quiet_peer_keys.clear();
             if self.quiet_peer_keys.capacity() > 8192 {
@@ -1111,17 +1106,35 @@ pub(crate) fn replace_soft_views_batch(
             s.merged_unmap.truncate(write);
         }
         let mut old_alias_pages: Vec<usize> = Vec::new();
-        let immediate_solo_unmap = items.is_empty();
         {
             struct RemoveViewState<'a> {
                 pages: &'a mut PageViews,
                 pages_twice: &'a mut usize,
                 old_alias_pages: &'a mut Vec<usize>,
                 removed_addrs: &'a mut Vec<usize>,
-                dirty_alias_keys: &'a mut Vec<(usize, u64)>,
                 bulk_removals: &'a mut Vec<((usize, u64), usize)>,
                 forget_pages: &'a mut Vec<usize>,
-                immediate_solo_unmap: bool,
+            }
+            fn update_peers_alias_inline(pages: &SmallAddrs, forget_pages: &mut Vec<usize>) {
+                if pages.len() == 1 {
+                    let peer_page = pages.first_addr() / K64;
+                    if let Some(slot) = ALIASES.slot(peer_page, false) {
+                        slot.store(1, Ordering::Release);
+                    }
+                    if crate::soft::is_soft_page(peer_page) {
+                        forget_pages.push(peer_page);
+                    }
+                } else {
+                    for &peer_addr in pages.iter() {
+                        let page = peer_addr / K64;
+                        if let Some(slot) = ALIASES.slot(page, false) {
+                            slot.store(encode_alias_from_shown(pages, peer_addr), Ordering::Release);
+                        }
+                        if crate::soft::is_soft_page(page) {
+                            forget_pages.push(page);
+                        }
+                    }
+                }
             }
             fn remove_view_pages_in(
                 state: &mut RemoveViewState<'_>,
@@ -1150,16 +1163,8 @@ pub(crate) fn replace_soft_views_batch(
                         *state.pages_twice = state.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
                         if after == 0 {
                             occ.remove();
-                        } else if state.immediate_solo_unmap && after == 1 {
-                            let peer_page = pages.first_addr() / K64;
-                            if let Some(slot) = ALIASES.slot(peer_page, false) {
-                                slot.store(1, Ordering::Release);
-                            }
-                            if crate::soft::is_soft_page(peer_page) {
-                                state.forget_pages.push(peer_page);
-                            }
                         } else if before < 4 || after < 4 {
-                            state.dirty_alias_keys.push(key);
+                            update_peers_alias_inline(pages, state.forget_pages);
                         }
                     }
                 }
@@ -1168,9 +1173,7 @@ pub(crate) fn replace_soft_views_batch(
                 pages_map: &mut PageViews,
                 pages_twice: &mut usize,
                 bulk_removals: &mut Vec<((usize, u64), usize)>,
-                dirty_alias_keys: &mut Vec<(usize, u64)>,
                 forget_pages: &mut Vec<usize>,
-                immediate_solo_unmap: bool,
             ) {
                 use std::collections::hash_map::Entry;
                 if bulk_removals.is_empty() {
@@ -1193,16 +1196,8 @@ pub(crate) fn replace_soft_views_batch(
                         *pages_twice = pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
                         if after == 0 {
                             occ.remove();
-                        } else if immediate_solo_unmap && after == 1 {
-                            let peer_page = pages.first_addr() / K64;
-                            if let Some(slot) = ALIASES.slot(peer_page, false) {
-                                slot.store(1, Ordering::Release);
-                            }
-                            if crate::soft::is_soft_page(peer_page) {
-                                forget_pages.push(peer_page);
-                            }
                         } else if after < 4 {
-                            dirty_alias_keys.push(key);
+                            update_peers_alias_inline(pages, forget_pages);
                         }
                     }
                     k0 = k1;
@@ -1333,10 +1328,8 @@ pub(crate) fn replace_soft_views_batch(
                             pages_twice: &mut v.pages_twice,
                             old_alias_pages: &mut old_alias_pages,
                             removed_addrs: &mut s.removed_addrs,
-                            dirty_alias_keys: &mut s.dirty_alias_keys,
                             bulk_removals: &mut s.bulk_removals,
                             forget_pages: &mut s.forget_pages,
-                            immediate_solo_unmap,
                         };
                         remove_view_pages_in(&mut state, base, r_from, r_stop, section, offset);
                     }
@@ -1349,14 +1342,13 @@ pub(crate) fn replace_soft_views_batch(
                 &mut v.pages,
                 &mut v.pages_twice,
                 &mut s.bulk_removals,
-                &mut s.dirty_alias_keys,
                 &mut s.forget_pages,
-                immediate_solo_unmap,
             );
             flush_removed_addrs(&mut s.removed_addrs, &mut s.forget_pages);
             let mut add_bits = ShownWordAccum::new(&SHOWN_BITS, true);
             let mut add_starts = ShownWordAccum::new(&SHOWN_STARTS, true);
             let mut clear_ins_starts = ShownWordAccum::new(&SHOWN_STARTS, false);
+            let mut dirty_keys_n = 0usize;
             for (item_idx, &(at, len, section, offset)) in items.iter().enumerate() {
                 let in_place = s.in_place_items.get(item_idx).copied().unwrap_or(false);
                 if !in_place {
@@ -1370,19 +1362,15 @@ pub(crate) fn replace_soft_views_batch(
                             pages_twice: &mut v.pages_twice,
                             old_alias_pages: &mut old_alias_pages,
                             removed_addrs: &mut s.removed_addrs,
-                            dirty_alias_keys: &mut s.dirty_alias_keys,
                             bulk_removals: &mut s.bulk_removals,
                             forget_pages: &mut s.forget_pages,
-                            immediate_solo_unmap: false,
                         };
                         remove_view_pages_in(&mut state, at, at, at.saturating_add(bytes), old_section, old_offset);
                         flush_bulk_removals(
                             &mut v.pages,
                             &mut v.pages_twice,
                             &mut s.bulk_removals,
-                            &mut s.dirty_alias_keys,
                             &mut s.forget_pages,
-                            false,
                         );
                         flush_removed_addrs(&mut s.removed_addrs, &mut s.forget_pages);
                     }
@@ -1433,7 +1421,8 @@ pub(crate) fn replace_soft_views_batch(
                             s.peer_pages.extend(shown.iter().copied().filter(|&p| p != page_at));
                         }
                         v.pages_twice += usize::from(shown_len == 2);
-                        s.dirty_alias_keys.push(key);
+                        dirty_keys_n += 1;
+                        update_peers_alias_inline(shown, &mut s.forget_pages);
                     }
                 }
             }
@@ -1454,25 +1443,7 @@ pub(crate) fn replace_soft_views_batch(
                     }
                 }
             }
-            let dirty_keys_n = s.dirty_alias_keys.len();
             let quiet_keys_n = s.quiet_peer_keys.len();
-            if !s.dirty_alias_keys.is_empty() {
-                s.dirty_alias_keys.sort_unstable();
-                s.dirty_alias_keys.dedup();
-                for &key in &s.dirty_alias_keys {
-                    if let Some(shown) = v.pages.get(&key) {
-                        for &peer_addr in shown.iter() {
-                            let page = peer_addr / K64;
-                            if let Some(slot) = ALIASES.slot(page, false) {
-                                slot.store(encode_alias_from_shown(shown, peer_addr), Ordering::Release);
-                            }
-                            if crate::soft::is_soft_page(page) {
-                                s.forget_pages.push(page);
-                            }
-                        }
-                    }
-                }
-            }
             sync_shown_view_count(v);
             let t_work_us = t_work0.map_or(0, |t| t.elapsed().as_micros() as u64);
             let t_drop0 = panel.then(std::time::Instant::now);
@@ -2322,6 +2293,47 @@ impl ViewsCursor {
             }
         }
         any_other
+    }
+}
+
+pub(crate) fn views_of_page_checked(
+    at: usize,
+    section: usize,
+    offset: u64,
+) -> (Vec<(usize, usize)>, bool) {
+    let page = at & !(K64 - 1);
+    match alias_known(page) {
+        Some(Alias::Alone) => (vec![(page, K64)], false),
+        Some(Alias::One(other)) => {
+            let other = other & !(K64 - 1);
+            if other == page {
+                (vec![(page, K64)], false)
+            } else if page < other {
+                if page + K64 == other {
+                    (vec![(page, 2 * K64)], false)
+                } else {
+                    (vec![(page, K64), (other, K64)], false)
+                }
+            } else if other + K64 == page {
+                (vec![(other, 2 * K64)], false)
+            } else {
+                (vec![(other, K64), (page, K64)], false)
+            }
+        }
+        Some(Alias::Two(a, b)) => {
+            let mut pages = [page, a & !(K64 - 1), b & !(K64 - 1)];
+            pages.sort_unstable();
+            let mut runs: Vec<(usize, usize)> = Vec::with_capacity(3);
+            for p in pages {
+                match runs.last_mut() {
+                    Some((first, bytes)) if *first + *bytes == p => *bytes += K64,
+                    Some((first, bytes)) if *first + *bytes > p => {}
+                    _ => runs.push((p, K64)),
+                }
+            }
+            (runs, false)
+        }
+        Some(Alias::Many) | None => views_of_section_checked(section, offset, K64),
     }
 }
 
@@ -3879,5 +3891,81 @@ pub(crate) mod tests {
         views_gone(peer, K64);
         assert_eq!(shown_bytes(base, 5 * K64), None);
         assert_eq!(shown_bytes(peer, K64), None);
+    }
+
+    #[test]
+    fn replace_soft_views_batch_inline_peer_aliases_across_counts_one_to_five_and_back() {
+        let _one = crate::watch::one_test_at_a_time();
+        let sec = 98usize;
+        let p = [
+            0x7_f000_0000usize,
+            0x7_f010_0000usize,
+            0x7_f020_0000usize,
+            0x7_f030_0000usize,
+            0x7_f040_0000usize,
+        ];
+        let assert_views_match = |addr: usize| {
+            let (mut by_page, page_multi) = views_of_page_checked(addr, sec, 0);
+            let (mut by_sec, sec_multi) = views_of_section_checked(sec, 0, K64);
+            by_page.sort_unstable();
+            by_sec.sort_unstable();
+            assert_eq!(by_page, by_sec);
+            assert_eq!(page_multi, sec_multi);
+        };
+
+        // 1 peer -> Alone
+        replace_soft_views_batch(&[], &[(p[0], K64, sec, 0)]);
+        assert_eq!(alias_of(p[0]), Alias::Alone);
+        assert_views_match(p[0]);
+
+        // 2 peers -> One
+        replace_soft_views_batch(&[], &[(p[1], K64, sec, 0)]);
+        assert_eq!(alias_of(p[0]), Alias::One(p[1]));
+        assert_eq!(alias_of(p[1]), Alias::One(p[0]));
+        assert_views_match(p[0]);
+
+        // 3 peers -> Two
+        replace_soft_views_batch(&[], &[(p[2], K64, sec, 0)]);
+        assert!(
+            matches!(
+                alias_of(p[0]),
+                Alias::Two(a, b) if (a == p[1] && b == p[2]) || (a == p[2] && b == p[1])
+            ),
+            "expected Two(p1, p2), got {:?}",
+            alias_of(p[0])
+        );
+        assert_views_match(p[0]);
+
+        // 4 -> 5 peers -> Many
+        replace_soft_views_batch(&[], &[(p[3], K64, sec, 0)]);
+        for addr in &p[..4] {
+            assert_eq!(alias_of(*addr), Alias::Many);
+        }
+        assert_views_match(p[0]);
+
+        replace_soft_views_batch(&[], &[(p[4], K64, sec, 0)]);
+        for addr in &p {
+            assert_eq!(alias_of(*addr), Alias::Many);
+        }
+        assert_views_match(p[0]);
+
+        // 5 -> 3 peers -> Two
+        replace_soft_views_batch(&[(p[3], K64), (p[4], K64)], &[]);
+        assert!(
+            matches!(
+                alias_of(p[0]),
+                Alias::Two(a, b) if (a == p[1] && b == p[2]) || (a == p[2] && b == p[1])
+            ),
+            "expected Two(p1, p2) after unmapping peers 3..5, got {:?}",
+            alias_of(p[0])
+        );
+        assert_views_match(p[0]);
+
+        // 3 -> 1 peer -> Alone
+        replace_soft_views_batch(&[(p[1], K64), (p[2], K64)], &[]);
+        assert_eq!(alias_of(p[0]), Alias::Alone);
+        assert_views_match(p[0]);
+
+        views_gone(p[0], K64);
     }
 }

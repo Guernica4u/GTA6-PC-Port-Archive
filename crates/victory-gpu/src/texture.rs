@@ -2338,6 +2338,15 @@ impl Staging {
         (self.memory as usize, self.read)
     }
 
+    /// Title virtual memory interval `[from, to)` read by this staging buffer.
+    pub(crate) fn title_span(&self) -> (usize, usize) {
+        if self.memory.is_null() {
+            return (0, usize::MAX);
+        }
+        let start = self.memory as usize;
+        (start, start.saturating_add(self.read))
+    }
+
     /// The title's level and the array slice of the staging buffer's part
     /// `i`.
     fn part(&self, i: usize) -> (u32, u32) {

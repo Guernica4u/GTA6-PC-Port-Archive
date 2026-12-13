@@ -124,7 +124,7 @@ struct Made {
 impl Made {
     const LOCKS: u32 = 14;
     /// Locks on lines of their own, at most (fewer for a heap of fewer slots).
-    const PADDED: u32 = 12;
+    const PADDED: u32 = 14;
 
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
@@ -152,6 +152,11 @@ impl Made {
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
         let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - self.bits);
         crate::list::thin::locked(&self.locks[lock * self.spread], crate::list::thin::Cost::Slot)
+    }
+
+    fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - self.bits);
+        self.locks[lock * self.spread].try_lock().ok()
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -490,8 +495,74 @@ fn begun_before(view: &View) -> Option<u64> {
     let View::Shader(resource, _) = shader else {
         return None;
     };
-    let texture = crate::resource::host_resource(resource as crate::object::This)?;
+    let r = crate::resource::direct_alias_of(resource as crate::object::This)
+        .unwrap_or(resource as crate::object::This);
+    let texture = crate::resource::host_resource(r)?;
     crate::pool::begun_before(texture)
+}
+
+struct RetireOnDrop(Option<ID3D12Resource>);
+
+impl RetireOnDrop {
+    fn defer(&mut self, res: Option<ID3D12Resource>) {
+        if let Some(res) = res
+            && let Some(prev) = self.0.replace(res)
+        {
+            crate::host::retire_resource(prev);
+        }
+    }
+}
+
+impl Drop for RetireOnDrop {
+    fn drop(&mut self) {
+        if let Some(old) = self.0.take() {
+            crate::host::retire_resource(old);
+        }
+    }
+}
+
+fn prewarm_uncached_view(view: &View, pre_warm_texture: bool) {
+    match view {
+        &View::Constant(address, size) => {
+            let _ = crate::shadow::find_with(address, u64::from(size), |_| ());
+        }
+        View::Shader(res, _) if tlas_view_va(view).is_none() => {
+            if let Some((data, len)) = crate::resource::buffer_bytes(*res as _) {
+                if len > 0 {
+                    let _ = crate::shadow::find_with(data as u64, len, |_| ());
+                }
+            } else if pre_warm_texture {
+                let r = crate::resource::direct_alias_of(*res as _).unwrap_or(*res as _);
+                let _ = crate::resource::host_copy(r);
+            }
+        }
+        View::Unordered(res, _, _) => {
+            if let Some((data, len)) = crate::resource::buffer_bytes(*res as _) {
+                if len > 0 {
+                    let _ = crate::shadow::find_with(data as u64, len, |_| ());
+                }
+            } else if pre_warm_texture {
+                let r = crate::resource::direct_alias_of(*res as _).unwrap_or(*res as _);
+                let _ = crate::resource::host_resource(r);
+            }
+        }
+        View::Placed(false, resource, _) if resource[0] != 1 => {
+            if pre_warm_texture
+                && let Some(View::Shader(res, _)) = placed_texture(view)
+            {
+                let _ = crate::resource::host_resource(res as _);
+            }
+        }
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let raw_len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let len = if raw_len == 0 { placed_width(view) } else { raw_len };
+            if len > 0 {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let _ = crate::shadow::find_with(address, len, |_| ());
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
@@ -4792,11 +4863,17 @@ impl HostHeap {
             return false;
         }
         let key = record_key(handle);
+        let pre_shown = self.made.get(index).unwrap_or(0);
+        if pre_shown == 0 || pre_shown == key {
+            return false;
+        }
         let Some(view) = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten() else {
             return false;
         };
-        let stale = {
-            let _made = self.made.lock(index);
+        let mut retire = RetireOnDrop(None);
+        let mut keep_retries = 0u8;
+        let stale = loop {
+            let held = self.made.lock(index);
             let shown = self.made.get(index).unwrap_or(0);
             if shown == 0 || shown == key {
                 return false;
@@ -4810,8 +4887,25 @@ impl HostHeap {
             // The same texture moved, which the pass found first: it needs
             // no room to go on showing what it shows ([`keep_moved`]).
             let kin = kin(&old, &view);
-            if keep_moved() && kin == Kin::Moved && self.keep_safely(index, (shown, &old), (key, &view), handle) {
-                return false;
+            if keep_moved() && kin == Kin::Moved {
+                match self.keep_safely_cached(index, shown, key) {
+                    Some(true) => return false,
+                    Some(false) => {}
+                    None if keep_retries < 2 => {
+                        let shows = self
+                            .kept
+                            .get(index as usize)
+                            .map_or(std::ptr::null_mut(), |p| p.load(std::sync::atomic::Ordering::Acquire));
+                        drop(held);
+                        let _ = self.keep_safely_compute(index, (shown, &old), (key, &view), handle, shows);
+                        keep_retries += 1;
+                        continue;
+                    }
+                    None if self.keep_safely(index, (shown, &old), (key, &view), handle) => {
+                        return false;
+                    }
+                    None => {}
+                }
             }
             if matches!(kin, Kin::Sized | Kin::Other) && self.keep_other(index, (shown, &old), (key, &view), handle) {
                 return false;
@@ -4835,9 +4929,10 @@ impl HostHeap {
             self.neutral_given(index, kept.is_some(), true, Gave::Kept);
             #[cfg(feature = "diagnostics")]
             swapped(index, shown, key, "no room");
-            self.keep(index, kept);
-            stale
+            retire.defer(self.keep_deferred(index, kept));
+            break stale;
         };
+        drop(retire);
         UNKEPT_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.unmake_stale(index, stale);
         true
@@ -5050,7 +5145,7 @@ impl HostHeap {
             _ => None,
         };
         let current = texture
-            .and_then(crate::resource::made_copy)
+            .and_then(crate::resource::made_copy_try)
             .filter(|c| windows::core::Interface::as_raw(&c.texture) == shows);
         let copy = match current {
             Some(c) => {
@@ -5207,12 +5302,16 @@ impl HostHeap {
     fn show_later(&self, index: u32, handle: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let key = record_key(handle);
-        let view = view_at(key as u32, (key >> 32) as u32);
-        let (true, Some(view)) = (key != 0, view) else {
+        if key == 0 || self.made.get(index) == Some(key) {
+            return false;
+        }
+        let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
             return false;
         };
-        let stale = {
-            let _made = self.made.lock(index);
+        let mut retire = RetireOnDrop(None);
+        let mut keep_retries = 0u8;
+        let stale = loop {
+            let held = self.made.lock(index);
             let Some(shown) = self.made.get(index) else {
                 return false;
             };
@@ -5222,8 +5321,31 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = shown != 0
-                && old.is_some_and(|old| self.can_keep_previous(index, (shown, &old), (key, &view), handle).1);
+            let kept = if shown != 0
+                && let Some(old) = old.as_ref()
+            {
+                let (_, opt_kept) = self.can_keep_previous_fast(index, (shown, old), (key, &view), handle);
+                match opt_kept {
+                    Some(k) => k,
+                    None if keep_retries < 2 => {
+                        let shows = self
+                            .kept
+                            .get(index as usize)
+                            .map_or(std::ptr::null_mut(), |p| p.load(std::sync::atomic::Ordering::Acquire));
+                        drop(held);
+                        self.unmake_stale(index, stale);
+                        let _ = self.keep_safely_compute(index, (shown, old), (key, &view), handle, shows);
+                        if !super::record_live(key as u32, (key >> 32) as u32) {
+                            return false;
+                        }
+                        keep_retries += 1;
+                        continue;
+                    }
+                    None => self.keep_safely(index, (shown, old), (key, &view), handle),
+                }
+            } else {
+                false
+            };
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -5238,10 +5360,11 @@ impl HostHeap {
                 self.neutral_given(index, kept.is_some(), texture_shown(shown), Gave::Upload);
                 #[cfg(feature = "diagnostics")]
                 swapped(index, shown, key, "upload");
-                self.keep(index, kept);
+                retire.defer(self.keep_deferred(index, kept));
             }
-            stale
+            break stale;
         };
+        drop(retire);
         self.unmake_stale(index, stale);
         true
     }
@@ -6417,9 +6540,12 @@ impl HostHeap {
             if made_key == 0 || !forgotten.contains_key(&made_key) {
                 continue;
             }
-            // Re-verify under the slot lock so a concurrent live overwrite is
-            // never clobbered.
-            let _held = self.made.lock(slot);
+            // Re-verify under the slot lock using `try_lock` so `victory-later`
+            // never blocks on or contends with an active translator holding
+            // this bucket (live overwrite/mirror already handles the slot).
+            let Some(_held) = self.made.try_lock(slot) else {
+                continue;
+            };
             if self.kept[slot_idx].load(Ordering::Acquire).is_null() {
                 continue;
             }
@@ -7527,6 +7653,9 @@ impl HostHeap {
         } else {
             None
         };
+        if !self.sampler && (for_draw || self.table_read_now(index)) && self.made.get(index) != Some(key) {
+            prewarm_uncached_view(&view, for_draw && pre_begun.is_none());
+        }
         self.mirror_inner_locked(index, handle, key, for_draw, true, false, Some(view), pre_begun)
     }
 
@@ -7619,7 +7748,8 @@ impl HostHeap {
             return;
         }
         let Some(host) = host() else { return };
-        let _held = self.made.lock(index);
+        let mut retire = RetireOnDrop(None);
+        let held = self.made.lock(index);
         if self.made.get(index).unwrap_or(0) == key {
             return;
         }
@@ -7654,11 +7784,11 @@ impl HostHeap {
                 host.device.CreateConstantBufferView(Some(&desc), twin);
             }
         }
-        if keep_lent() {
-            self.keep_ref(index, Some(buffer));
+        retire.defer(if keep_lent() {
+            self.keep_ref_deferred(index, Some(buffer))
         } else {
-            self.keep(index, Some(buffer.clone()));
-        }
+            self.keep_deferred(index, Some(buffer.clone()))
+        });
         self.note_written(index);
         if dst_twin.is_some() {
             self.note_written(self.raw + index);
@@ -7667,6 +7797,8 @@ impl HostHeap {
             }
         }
         self.quick_is(index, key);
+        drop(held);
+        drop(retire);
     }
 
     /// Fast commit of a validated port-5 in-place CBV straight from
@@ -7906,24 +8038,8 @@ impl HostHeap {
             } else {
                 None
             };
-            if for_draw && !self.sampler && pre_begun.is_none() && self.made.get(index) != Some(key) {
-                match &view {
-                    &View::Constant(address, size) => {
-                        let _ = crate::shadow::find_with(address, u64::from(size), |_| ());
-                    }
-                    View::Shader(res, _)
-                        if tlas_view_va(&view).is_none() && crate::resource::buffer_bytes(*res as _).is_none() =>
-                    {
-                        let r = crate::resource::direct_alias_of(*res as _).unwrap_or(*res as _);
-                        let _ = crate::resource::host_copy(r);
-                    }
-                    View::Placed(false, resource, _) if resource[0] != 1 => {
-                        if let Some(View::Shader(res, _)) = placed_texture(&view) {
-                            let _ = crate::resource::host_resource(res as _);
-                        }
-                    }
-                    _ => {}
-                }
+            if !self.sampler && (for_draw || self.table_read_now(index)) && self.made.get(index) != Some(key) {
+                prewarm_uncached_view(&view, for_draw && pre_begun.is_none());
             }
             return self.mirror_inner_locked(index, handle, key, for_draw, note_change, tabled_read, Some(view), pre_begun);
         }
@@ -8200,6 +8316,7 @@ impl HostHeap {
                 super::finish_wait_for(self.0.take());
             }
         }
+        let mut retire = RetireOnDrop(None);
         let mut pending_wait = PendingWait(None);
         let mut held = self.made.lock(index);
         let mut shown = self.made.get(index).unwrap_or(0);
@@ -8380,13 +8497,14 @@ impl HostHeap {
                         self.neutral_given(index, kept.is_some(), texture_shown(shown), Gave::Lists);
                         #[cfg(feature = "diagnostics")]
                         swapped(index, shown, key, "lists");
-                        self.keep(index, kept);
+                        retire.defer(self.keep_deferred(index, kept));
                     }
                     let late = Some(crate::frame::current());
                     let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::coarse_ms() };
                     FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                     NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(held);
+                    drop(retire);
                     self.unmake_stale(index, stale);
                     return Some(view);
                 }
@@ -8437,9 +8555,12 @@ impl HostHeap {
                     // (Not from this thread's cache of made views, which a
                     // title thread would begin for a view a frame.)
                     let twin = dst_twin.map(|twin| staged(self.sampler, 1).unwrap_or(twin));
-                    let mut keep = |kept: KeepIt<'_>| match kept {
-                        KeepIt::Owned(kept) => self.keep(index, kept),
-                        KeepIt::Lent(kept) => self.keep_ref(index, kept),
+                    let mut keep = |kept: KeepIt<'_>| {
+                        let old = match kept {
+                            KeepIt::Owned(kept) => self.keep_deferred(index, kept),
+                            KeepIt::Lent(kept) => self.keep_ref_deferred(index, kept),
+                        };
+                        retire.defer(old);
                     };
                     if make_twinned_keep(&view, self.at(index), twin, &mut keep) {
                         MadeIn::Staged
@@ -8447,9 +8568,12 @@ impl HostHeap {
                         MadeIn::None
                     }
                 } else {
-                    made_view_keep(key, &view, self.sampler, self.cpu(index), dst_twin, |kept| match kept {
-                        KeepIt::Owned(kept) => self.keep(index, kept),
-                        KeepIt::Lent(kept) => self.keep_ref(index, kept),
+                    made_view_keep(key, &view, self.sampler, self.cpu(index), dst_twin, |kept| {
+                        let old = match kept {
+                            KeepIt::Owned(kept) => self.keep_deferred(index, kept),
+                            KeepIt::Lent(kept) => self.keep_ref_deferred(index, kept),
+                        };
+                        retire.defer(old);
                     })
                 };
                 let made = made_in != MadeIn::None;
@@ -8541,11 +8665,12 @@ impl HostHeap {
                         swapped(index, shown, key, "written");
                     }
                     if !skip_null {
-                        self.keep(index, stand);
+                        retire.defer(self.keep_deferred(index, stand));
                     }
                 }
                 self.quick_is(index, if later { 0 } else { key });
                 drop(held);
+                drop(retire);
                 self.unmake_stale(index, stale);
                 // What it views is brought up to date with the submissions
                 // that follow.

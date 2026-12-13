@@ -1279,6 +1279,8 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// Lock-free mirror of `made.is_some()`, updated under `made`'s lock.
+    has_made: std::sync::atomic::AtomicBool,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1876,6 +1878,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
         *r.host.replaced.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::downgrade(&old.0));
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
@@ -2225,6 +2228,7 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
                     if idle {
                         crate::texture::unstage(at as This);
                         r.host.wanted.store(u32::MAX, Relaxed);
+                        r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
                         made.take()
                     } else {
                         if tries > 1 {
@@ -2719,6 +2723,22 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+        && !r.host.has_made.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Exact locked version of [`host_waits`] for use outside slot locks
+/// (`descriptor::finish_wait_for`) so concurrent host creation never races.
+#[cfg(windows)]
+pub(crate) fn host_waits_exact(this: This) -> bool {
+    if this.is_null() || !lazy() {
+        return false;
+    }
+    if let Some(source) = direct_alias_of(this) {
+        return host_waits_exact(source);
+    }
+    let r = resource(this);
+    r.desc.dimension != BUFFER
+        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
@@ -2741,7 +2761,10 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
     if r.desc.dimension == BUFFER {
         return None;
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if !make && !r.host.has_made.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let mut made = crate::list::thin::locked(&r.host.made, crate::list::thin::Cost::Texture);
     let mut created_placed_va: Option<u64> = None;
     let mut created_hosted = false;
     let mut created_new = false;
@@ -2889,6 +2912,7 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
+        r.host.has_made.store(true, std::sync::atomic::Ordering::Release);
         created_new = true;
     }
     let now = crate::host::moment();
@@ -3805,6 +3829,7 @@ fn repack_sparse(budget: u64, used: u64, sparse_holes: u64, block: u64, scan_us:
         }
         let Ok(mut made) = r.host.made.try_lock() else { return true };
         let Some(old) = made.take() else { return true };
+        r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
         moved += old.0.bytes;
         // Under the lock, as in `want_level`.
         crate::texture::unstage(at as This);
@@ -3992,6 +4017,7 @@ pub(crate) fn shrink_held(most: u64, rem_us: u128) {
             return true;
         };
         let Some(old) = made.take() else { return true };
+        r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
         crate::vram::SHRUNK[0].fetch_add(1, Relaxed);
         crate::vram::SHRUNK[1].fetch_add(old.0.bytes.saturating_sub(without), Relaxed);
         // Under the lock, as in `want_level`.
@@ -4620,6 +4646,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> (bool, u64) {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
                 made.take()
             } else {
                 None
@@ -5025,6 +5052,25 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     hosted(this, false).map(|made| made.0)
+}
+
+/// Non-blocking [`made_copy`]: returns `None` if no host copy exists or if
+/// its creation lock (`r.host.made`) is currently held, avoiding stalls under
+/// descriptor slot locks.
+#[cfg(windows)]
+pub(crate) fn made_copy_try(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::Acquire;
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || !r.host.has_made.load(Acquire) {
+        return None;
+    }
+    let Ok(made) = r.host.made.try_lock() else {
+        return None;
+    };
+    made.as_ref().map(|m| m.0.clone())
 }
 
 /// The host copy of `this` matching `raw` (`ID3D12Resource::as_raw`): checks
@@ -5469,6 +5515,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            has_made: std::sync::atomic::AtomicBool::new(false),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.

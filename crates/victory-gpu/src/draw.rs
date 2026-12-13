@@ -555,6 +555,10 @@ pub(crate) struct State {
     /// `HostList::use_id()` and strides GPU VA already registered by
     /// `State::heap_buffers` (skips locking `list.deferred` on every draw).
     heap_buffers_done: std::cell::Cell<(u64, u64)>,
+    /// `(HostList::use_id(), args_shadow_ptr)` last pinned for direct
+    /// `execute_indirect`, skipping redundant `list.deferred()` locks on
+    /// repeated draws from the same argument buffer.
+    last_direct_args: (u64, usize),
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -2053,6 +2057,7 @@ pub(crate) fn aside_texture_pass(at: usize) {
 /// for at most `us` microseconds, and four times [`handed_us`] for all the
 /// lists of a frame. Skipped immediately when `victory-submit` is waiting.
 fn handed_textures(list: &HostList, heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, us: u64) {
+    let us = if crate::list::thin::translating() { us.min(100) } else { us };
     if us == 0
         || crate::list::thin::submit_waiting()
         || crate::list::thin::current_submitted()
@@ -2086,6 +2091,7 @@ fn handed_textures(list: &HostList, heap: &crate::descriptor::Heap, host: &crate
         return;
     }
     let _stall = crate::StallProbe::begin("handed_textures", us as usize, 0);
+    let _cost = crate::list::thin::timed(crate::list::thin::Cost::Handed);
     let began = std::time::Instant::now();
     let until = began + std::time::Duration::from_micros(left.min(us));
     let _stage = crate::timeline::span("the heap pass: textures handed back");
@@ -2692,6 +2698,7 @@ impl State {
         self.batch = None;
         self.batch_list_id = 0;
         self.heap_buffers_done.set((0, 0));
+        self.last_direct_args = (0, 0);
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
@@ -8965,12 +8972,17 @@ impl State {
                     if let Some((s, at)) = counter {
                         s.refresh(list, at, 4);
                     }
-                    {
+                    let use_id = list.use_id();
+                    let args_ptr = std::sync::Arc::as_ptr(args) as usize;
+                    if counter.is_some() || self.last_direct_args != (use_id, args_ptr) {
                         let mut list_held = list.deferred();
                         if let Some((s, _)) = counter {
                             list_held.keep_once(1 << 62 | std::sync::Arc::as_ptr(s) as usize, &s.buffer);
                         }
-                        list_held.keep_once(1 << 62 | std::sync::Arc::as_ptr(args) as usize, &args.buffer);
+                        if self.last_direct_args != (use_id, args_ptr) {
+                            list_held.keep_once(1 << 62 | args_ptr, &args.buffer);
+                            self.last_direct_args = (use_id, args_ptr);
+                        }
                     }
                     if direct_mode == DirectIndirect::Synced
                         && (kind != DISPATCH || list.list.has_pfp_sync_pending())

@@ -3917,7 +3917,7 @@ mod kernel_write_tests {
         let _one = crate::watch::one_test_at_a_time();
         super::PORT_GUARD_IN_TEST.set(true);
         super::FAULT_AHEAD_IN_TEST.set(16);
-        super::FAULT_STREAK.set((0, 0));
+        super::FAULT_STREAK.set((0, 0, 0));
         super::REST_IN_TEST.set(Duration::from_millis(5));
 
         const BLOCKS: usize = 8;
@@ -3948,7 +3948,7 @@ mod kernel_write_tests {
         // First fault: random / cold -> opens only 1 block (`b0`), leaving `b0 + 1` guarded.
         let (opened1, _) = super::open_faulted(b0 * BLOCK);
         assert_eq!(opened1, 1);
-        assert_eq!(super::FAULT_STREAK.get(), (b0 + 1, 0));
+        assert_eq!(super::FAULT_STREAK.get(), (b0, 0, 0));
         assert!(!PROTECTED.has(b0));
         assert!(PROTECTED.has(b0 + 1));
         assert!(super::RESTING.has(b0));
@@ -3956,7 +3956,7 @@ mod kernel_write_tests {
         // Adjacent fault at `b0 + 1`: streak 1 -> opens 2 blocks (`b0 + 1..b0 + 3`).
         let (opened2, _) = super::open_faulted((b0 + 1) * BLOCK);
         assert_eq!(opened2, 2);
-        assert_eq!(super::FAULT_STREAK.get(), (b0 + 3, 1));
+        assert_eq!(super::FAULT_STREAK.get(), (b0 + 2, 1, 1));
         assert!(!PROTECTED.has(b0 + 1));
         assert!(!PROTECTED.has(b0 + 2));
         assert!(PROTECTED.has(b0 + 3));
@@ -3965,7 +3965,7 @@ mod kernel_write_tests {
         // Adjacent fault at `b0 + 3`: streak 2 -> opens 4 blocks (`b0 + 3..b0 + 7`).
         let (opened3, _) = super::open_faulted((b0 + 3) * BLOCK);
         assert_eq!(opened3, 4);
-        assert_eq!(super::FAULT_STREAK.get(), (b0 + 7, 2));
+        assert_eq!(super::FAULT_STREAK.get(), (b0 + 6, 1, 2));
         for b in b0 + 3..b0 + 7 {
             assert!(!PROTECTED.has(b));
             // SAFETY: unguarded block is writable RW memory of our buffer.
@@ -3980,7 +3980,7 @@ mod kernel_write_tests {
         }
         let (opened_jump, _) = super::open_faulted(b0 * BLOCK);
         assert_eq!(opened_jump, 1);
-        assert_eq!(super::FAULT_STREAK.get(), (b0 + 1, 0));
+        assert_eq!(super::FAULT_STREAK.get(), (b0, 0, 0));
         assert!(!PROTECTED.has(b0));
         assert!(PROTECTED.has(b0 + 1));
     }
@@ -3995,7 +3995,7 @@ mod kernel_write_tests {
         let rest = Duration::from_millis(3);
         let block_cap = 0x7b90_0000usize / BLOCK;
         let block_esc = block_cap + 1;
-        for hot in 0..=2u8 {
+        for hot in 0..=1u8 {
             let cap = super::alias_rest_cap_for(hot);
             assert_eq!(cap, super::alias_hot_cap());
             let o = super::Opened {
@@ -4005,7 +4005,7 @@ mod kernel_write_tests {
             };
             assert!(o.rest_capped(block_cap, rest, cap) <= Duration::from_millis(225));
         }
-        for hot in 3..=16u8 {
+        for hot in 2..=16u8 {
             assert_eq!(super::alias_rest_cap_for(hot), Duration::MAX);
         }
         let o16 = super::Opened {
@@ -4015,7 +4015,7 @@ mod kernel_write_tests {
         };
         assert!(o16.rest_capped(block_esc, rest, super::alias_rest_cap_for(16)) >= Duration::from_millis(750));
 
-        // Verify `Guards::rests_alias` expires `hot=2` before 200ms while keeping `hot=8` resting.
+        // Verify `Guards::rests_alias` expires `hot=1` before 200ms while keeping `hot=8` resting.
         let past = std::time::Instant::now() - Duration::from_millis(200);
         {
             let g = super::guards_shared();
@@ -4025,7 +4025,7 @@ mod kernel_write_tests {
                 .0
                 .lock()
                 .unwrap()
-                .insert(block_cap, super::Opened { at: past, hot: 2, late: 0 });
+                .insert(block_cap, super::Opened { at: past, hot: 1, late: 0 });
             g.opened[block_esc % super::OPENED_SHARDS]
                 .0
                 .lock()
@@ -4619,5 +4619,63 @@ mod kernel_write_tests {
             0,
             "FAULT_VAD-marked single-page views must protect individually with 0 VirtualProtect failures"
         );
+    }
+
+    #[test]
+    fn fault_ahead_coalesces_descending_sequential_blocks() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::PORT_GUARD_IN_TEST.set(true);
+        super::FAULT_AHEAD_IN_TEST.set(16);
+        super::FAULT_STREAK.set((0, 0, 0));
+        super::REST_IN_TEST.set(Duration::from_millis(5));
+
+        const BLOCKS: usize = 8;
+        // SAFETY: reserves and commits an 8-block RW buffer freed below.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), BLOCKS * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(base, 0);
+        assert_eq!(base % BLOCK, 0);
+        struct BufGuard(usize);
+        impl Drop for BufGuard {
+            fn drop(&mut self) {
+                title_memory_freed(self.0, BLOCKS * BLOCK);
+                // SAFETY: matches VirtualAlloc above.
+                unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+        let _buf = BufGuard(base);
+        let b0 = base / BLOCK;
+        {
+            let g = super::guards_shared();
+            super::protect_here(&g, b0, b0 + BLOCKS);
+        }
+
+        // First fault at top block `b0 + 7`: cold -> opens 1 block.
+        let (opened1, _) = super::open_faulted((b0 + 7) * BLOCK);
+        assert_eq!(opened1, 1);
+        assert_eq!(super::FAULT_STREAK.get(), (b0 + 7, 0, 0));
+        assert!(!PROTECTED.has(b0 + 7));
+        assert!(PROTECTED.has(b0 + 6));
+
+        // Adjacent descending fault at `b0 + 6`: streak 1 -> opens 2 blocks (`b0 + 5..b0 + 7`).
+        let (opened2, _) = super::open_faulted((b0 + 6) * BLOCK);
+        assert_eq!(opened2, 2);
+        assert_eq!(super::FAULT_STREAK.get(), (b0 + 5, -1, 1));
+        assert!(!PROTECTED.has(b0 + 6));
+        assert!(!PROTECTED.has(b0 + 5));
+        assert!(PROTECTED.has(b0 + 4));
+        assert!(super::RESTING.has(b0 + 5) && super::RESTING.has(b0 + 6));
+
+        // Adjacent descending fault at `b0 + 4`: streak 2 -> opens 4 blocks (`b0 + 1..b0 + 5`).
+        let (opened3, _) = super::open_faulted((b0 + 4) * BLOCK);
+        assert_eq!(opened3, 4);
+        assert_eq!(super::FAULT_STREAK.get(), (b0 + 1, -1, 2));
+        for b in b0 + 1..b0 + 5 {
+            assert!(!PROTECTED.has(b));
+            // SAFETY: unguarded block is writable RW memory of our buffer.
+            unsafe { ((b * BLOCK) as *mut u8).write_volatile(0xCD) };
+        }
+        assert!(PROTECTED.has(b0));
     }
 }

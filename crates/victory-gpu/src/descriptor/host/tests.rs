@@ -2402,3 +2402,14 @@ fn make_listed_reuses_mirror_cache_and_constant_raw_uses_held() {
     // SAFETY: plain device query.
     assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
 }
+
+#[test]
+fn made_try_lock_is_none_while_locked_and_succeeds_after_unlock() {
+    let made = std::sync::Arc::new(Made::new(64));
+    let guard = made.lock(7);
+    let blocked = std::thread::scope(|s| s.spawn(|| made.try_lock(7).is_none()).join().unwrap());
+    assert!(blocked, "try_lock from another thread must return None while slot lock is held");
+    drop(guard);
+    let acquired = std::thread::scope(|s| s.spawn(|| made.try_lock(7).is_some()).join().unwrap());
+    assert!(acquired, "try_lock must succeed once the lock is dropped");
+}

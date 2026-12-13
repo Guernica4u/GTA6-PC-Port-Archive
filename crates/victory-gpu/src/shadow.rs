@@ -8212,7 +8212,13 @@ impl Shadow {
         // Always post bounded ActiveGate-guarded leaf helpers for >= 512 KiB spans so
         // late-arriving `victory-wide` workers that finish small spans immediately
         // steal slices of large stragglers instead of sitting idle.
-        let min_helpers = if bytes >= (512 << 10) { wide_threads().min(4) } else { 0 };
+        let min_helpers = if bytes >= (2 << 20) {
+            wide_threads()
+        } else if bytes >= (512 << 10) {
+            wide_threads().min(4)
+        } else {
+            0
+        };
         let helpers = (len - 1).min(idle_workers.max(min_helpers));
         if helpers == 0 {
             for (from, to, known) in parts {

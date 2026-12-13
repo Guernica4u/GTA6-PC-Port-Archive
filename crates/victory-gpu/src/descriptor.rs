@@ -2686,12 +2686,12 @@ pub(crate) fn finish_wait_for(action: Option<WaitForAction>) {
                     AGAIN_KINDS[kind + 1].fetch_add(crate::resource::title_texture_bytes(resource as This), Relaxed);
                 }
             }
-            if !crate::resource::host_waits(resource as This) {
+            if !crate::resource::host_waits_exact(resource as This) {
                 texture_made(resource);
             }
         }
         WaitForAction::CheckMade { resource } => {
-            if !crate::resource::host_waits(resource as This) {
+            if !crate::resource::host_waits_exact(resource as This) {
                 texture_made(resource);
             }
         }

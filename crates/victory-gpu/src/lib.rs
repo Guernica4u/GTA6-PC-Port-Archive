@@ -293,8 +293,8 @@ pub use inplace::{
 };
 #[cfg(windows)]
 pub use soft::{
-    Coming, SOFT_BATCH_ABORTED, SoftHooks, soft_abort_on_coming, soft_counts, soft_pages_level,
-    soft_told, title_memory_asking, title_memory_coming,
+    Coming, SOFT_BATCH_ABORTED, SoftHooks, leaving as title_memory_soft_leaving, soft_abort_on_coming,
+    soft_counts, soft_pages_level, soft_told, title_memory_asking, title_memory_coming,
     title_memory_coming_raced, title_memory_leaving, title_memory_soft, title_memory_soft_batch,
     title_memory_soft_batch_for_remap, title_memory_soft_batch_for_remap_cleared,
     title_memory_soft_clear_bit, title_memory_soft_clear_bits_batch,

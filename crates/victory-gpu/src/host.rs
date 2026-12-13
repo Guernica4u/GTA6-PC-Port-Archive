@@ -12745,7 +12745,18 @@ impl HostList {
                         send_stage::before_heap_write();
                         crate::port_journal::prep_wrote();
                     }
-                    copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    let no_overlap = dst.saturating_add(len) <= src || src.saturating_add(len) <= dst;
+                    if len >= (512 << 10) && no_overlap {
+                        const CHUNK: usize = 256 << 10;
+                        let count = len.div_ceil(CHUNK);
+                        crate::shadow::wide_each(count, move |i| {
+                            let off = i * CHUNK;
+                            let n = (len - off).min(CHUNK);
+                            copy_mapped((dst + off) as *mut u8, (src + off) as *const u8, n, true);
+                        });
+                    } else {
+                        copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    }
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although

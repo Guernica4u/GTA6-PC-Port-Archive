@@ -1243,21 +1243,21 @@ static SHOWN_LONG_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// Pages of a view noted page by page in [`Shown::pages`].
 const SHORT: usize = 64;
 
-const SHOWN_SHARDS: usize = 32;
+const SHOWN_SHARDS: usize = 64;
 
 #[repr(align(64))]
 #[derive(Default)]
 struct ShownShard(RwLock<Shown>);
 
-/// Taken after [`PHYSICAL`] where both are. Sharded by `(section, page_index >> 6)`
-/// so concurrent `map_now`, `scatter_aside`, `pages_shown`, and `shown_of` on distinct
-/// 64-page physical chunks do not contend on a single section shard.
+/// Taken after [`PHYSICAL`] where both are. Sharded by `(section, page_index >> 3)`
+/// (8-page / 512 KiB chunks) so concurrent `map_now`, `scatter_aside`, `pages_shown`,
+/// and `shown_of` on distinct 512 KiB chunks do not contend on a single section shard.
 static SHOWN: LazyLock<[ShownShard; SHOWN_SHARDS]> =
     LazyLock::new(|| std::array::from_fn(|_| ShownShard::default()));
 
 #[inline]
 fn shown_shard(section: usize, page_index: usize) -> usize {
-    ((section >> 6) ^ (page_index >> 6)) & (SHOWN_SHARDS - 1)
+    ((section >> 6) ^ (page_index >> 3)) & (SHOWN_SHARDS - 1)
 }
 
 fn collect_long_at(slice: &Slice, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
@@ -1280,19 +1280,13 @@ fn with_page_shards(
     section: usize,
     mut f: impl FnMut(&mut Shown, usize, usize),
 ) {
-    if pages == 0 {
-        return;
-    }
-    let split = (64 - (base_index & 63)).min(pages);
-    {
-        let shard0 = shown_shard(section, base_index);
-        let mut shown = SHOWN[shard0].0.write().unwrap_or_else(|e| e.into_inner());
-        f(&mut shown, 0, split);
-    }
-    if split < pages {
-        let shard1 = shown_shard(section, base_index + split);
-        let mut shown = SHOWN[shard1].0.write().unwrap_or_else(|e| e.into_inner());
-        f(&mut shown, split, pages);
+    let mut pos = 0usize;
+    while pos < pages {
+        let split = (8 - ((base_index + pos) & 7)).min(pages - pos);
+        let shard = shown_shard(section, base_index + pos);
+        let mut shown = SHOWN[shard].0.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut shown, pos, pos + split);
+        pos += split;
     }
 }
 
@@ -1367,7 +1361,9 @@ fn shown_apply_batch(changed: &[(usize, Option<Slice>, Option<Slice>)]) {
             if bucket.is_empty() {
                 continue;
             }
-            bucket.sort_unstable_by_key(|&(sec, idx, _, is_note)| (sec, idx, is_note));
+            if bucket.len() > 1 {
+                bucket.sort_unstable_by_key(|&(sec, idx, _, is_note)| (sec, idx, is_note));
+            }
             {
                 let mut shown = SHOWN[shard].0.write().unwrap_or_else(|e| e.into_inner());
                 let mut i = 0;

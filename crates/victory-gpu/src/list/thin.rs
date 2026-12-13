@@ -559,11 +559,12 @@ pub(crate) enum Cost {
     Views,
     Dynamic,
     PlacedSpans,
+    Handed,
 }
 
 /// Per [`Cost`]: since the last line, times and microseconds, and the
 /// longest.
-static COSTS: [[AtomicU64; 3]; 14] = [const { [const { AtomicU64::new(0) }; 3] }; 14];
+static COSTS: [[AtomicU64; 3]; 15] = [const { [const { AtomicU64::new(0) }; 3] }; 15];
 
 /// `m` locked, the wait timed as `cost` on a translating thread when it is
 /// taken by another ([`timed`]; nothing is timed when it is free).
@@ -579,7 +580,7 @@ pub(crate) fn locked<T>(m: &Mutex<T>, cost: Cost) -> std::sync::MutexGuard<'_, T
     }
 }
 
-const COST_SHORT_NAMES: [&str; 14] = [
+const COST_SHORT_NAMES: [&str; 15] = [
     "texture",
     "buffer",
     "staging",
@@ -594,6 +595,7 @@ const COST_SHORT_NAMES: [&str; 14] = [
     "views",
     "dynamic",
     "placed_spans",
+    "handed",
 ];
 
 /// Times the scope it lives in, on a translating thread only.
@@ -636,7 +638,7 @@ std::thread_local! {
     /// times, since it began: what of a list's time went to them
     /// ([`LONGEST`]).
     static WAITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static WAITED_BY_COST: std::cell::Cell<[u64; 14]> = const { std::cell::Cell::new([0; 14]) };
+    static WAITED_BY_COST: std::cell::Cell<[u64; 15]> = const { std::cell::Cell::new([0; 15]) };
 }
 
 /// [`Timed`] for `cost`.
@@ -754,7 +756,7 @@ pub(crate) fn queue_not_taken(site: usize) {
 
 /// The costs' part of the line, per frame.
 fn costs_line(frames: f64) -> String {
-    const NAMES: [&str; 14] = [
+    const NAMES: [&str; 15] = [
         "textures made",
         "buffers made",
         "staging",
@@ -769,6 +771,7 @@ fn costs_line(frames: f64) -> String {
         "views table lock waits",
         "dynamic descriptor lock waits",
         "placed spans lock waits",
+        "handed textures wait",
     ];
     let mut out = String::new();
     for (name, c) in NAMES.iter().zip(&COSTS) {
@@ -1042,7 +1045,7 @@ pub(crate) struct Recording {
     max_op: AtomicU32,
     max_op_us: AtomicU64,
     /// Per-`Cost` microseconds observed on threads translating this recording.
-    wait_by_cost: [AtomicU64; 14],
+    wait_by_cost: [AtomicU64; 15],
 }
 
 /// Since the last line, of the recordings translated to their end: the one
@@ -1204,7 +1207,7 @@ impl Recording {
             close_us: AtomicU64::new(0),
             max_op: AtomicU32::new(0),
             max_op_us: AtomicU64::new(0),
-            wait_by_cost: [const { AtomicU64::new(0) }; 14],
+            wait_by_cost: [const { AtomicU64::new(0) }; 15],
         }
     }
 

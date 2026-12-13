@@ -408,9 +408,10 @@ pub(super) struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     pub(super) index: ByCopy<usize>,
-    /// Staging buffers (by address) refreshed since the last title write,
-    /// or due to be.
-    pub(super) textures: std::collections::HashSet<usize>,
+    /// Staging buffers (by address) refreshed since the last title write (storing
+    /// each buffer's `[from, to)` title memory span so non-overlapping CPU writes
+    /// retain unrelated textures), or due to be.
+    pub(super) textures: ByCopy<(usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     pub(super) due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -447,7 +448,7 @@ impl Default for Batch {
         Self {
             refreshes: Vec::new(),
             index: ByCopy::default(),
-            textures: std::collections::HashSet::new(),
+            textures: ByCopy::default(),
             due: Vec::new(),
             placed: Vec::new(),
             unlanded: early::Unlanded::default(),
@@ -631,6 +632,30 @@ pub(super) fn longest_first(refreshes: &mut [(std::sync::Arc<crate::shadow::Shad
     }
 }
 
+pub(super) trait DueSpan {
+    fn due_title_span(&self) -> (usize, usize);
+}
+
+impl DueSpan for crate::texture::Staging {
+    fn due_title_span(&self) -> (usize, usize) {
+        self.title_span()
+    }
+}
+
+#[cfg(test)]
+impl DueSpan for [u8; 16] {
+    fn due_title_span(&self) -> (usize, usize) {
+        (0, usize::MAX)
+    }
+}
+
+#[cfg(test)]
+impl DueSpan for u32 {
+    fn due_title_span(&self) -> (usize, usize) {
+        (0, usize::MAX)
+    }
+}
+
 impl Batch {
     /// Resets per-submission state while retaining reusable scratch capacities.
     pub(super) fn clear(&mut self) {
@@ -749,20 +774,26 @@ impl Batch {
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
-    /// notes it refreshed).
-    pub(super) fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+    /// notes it refreshed alongside its title memory span).
+    pub(super) fn texture_due<T: DueSpan>(&mut self, staging: &std::sync::Arc<T>) -> bool {
+        use std::collections::hash_map::Entry;
+        let key = std::sync::Arc::as_ptr(staging) as *const () as usize;
+        match self.textures.entry(key) {
+            Entry::Vacant(v) => {
+                v.insert(staging.due_title_span());
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
     }
 
     /// Before a step that writes title memory in `[dst, dst + len)` (`Step::Copy`,
     /// `Step::Placed`): flushes only pending refreshes overlapping `[dst, dst + len)`
     /// (or any physical alias of those 64 KiB pages) and invalidates only
-    /// overlapping entries of `self.ahead`, instead of wiping the whole
-    /// submission's `ahead` table and forcing thousands of unrelated no-op
-    /// refreshes.
+    /// overlapping entries of `self.ahead` and `self.textures`, instead of wiping
+    /// the whole submission's tables and forcing unrelated no-op refreshes.
     pub(super) fn title_written_range(&mut self, dst: usize, len: usize) {
         const K64: usize = 64 * 1024;
-        self.textures.clear();
         self.title_wrote_since_turn = true;
         if len == 0 {
             return;
@@ -852,8 +883,9 @@ impl Batch {
                 let _ = count;
             }
         }
-        // Invalidate only `ahead` entries that overlap the written range or its aliases.
+        // Invalidate only `ahead` and `textures` entries that overlap the written range or its aliases.
         self.ahead.retain(|_, &mut (from, to)| !overlaps_any(from, to));
+        self.textures.retain(|_, &mut (from, to)| !overlaps_any(from, to));
     }
 
     #[inline]
@@ -1517,8 +1549,31 @@ impl Batch {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
         } else {
-            let fills = std::mem::take(&mut self.fills);
-            let part = fills.len().div_ceil(8).clamp(1, PART);
+            const CHUNK: usize = 256 << 10;
+            let raw_fills = std::mem::take(&mut self.fills);
+            let fills = if raw_fills
+                .iter()
+                .any(|&(dst, src, len)| len > CHUNK && (dst.saturating_add(len) <= src || src.saturating_add(len) <= dst))
+            {
+                let mut split = Vec::with_capacity(raw_fills.len());
+                for (dst, src, len) in raw_fills {
+                    if len > CHUNK && (dst.saturating_add(len) <= src || src.saturating_add(len) <= dst) {
+                        let mut off = 0;
+                        while off < len {
+                            let n = (len - off).min(CHUNK);
+                            split.push((dst + off, src + off, n));
+                            off += n;
+                        }
+                    } else {
+                        split.push((dst, src, len));
+                    }
+                }
+                split
+            } else {
+                raw_fills
+            };
+            let workers = crate::shadow::wide_threads_count().max(8);
+            let part = fills.len().div_ceil(workers).clamp(1, PART);
             crate::shadow::wide_each(fills.len().div_ceil(part), move |i| {
                 for &(dst, src, len) in fills.iter().skip(i * part).take(part) {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
@@ -1603,7 +1658,47 @@ impl Batch {
             let started = track_time.then(std::time::Instant::now);
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_fast(*from, *to - *from));
+            if self.refreshes.len() >= 128 && wide_refresh() {
+                let refreshes = std::sync::Arc::new(std::mem::take(&mut self.refreshes));
+                let len = refreshes.len();
+                let keep: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>> = std::sync::Arc::new(
+                    (0..len).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+                );
+                const FILTER_CHUNK: usize = 64;
+                let chunks = len.div_ceil(FILTER_CHUNK);
+                let r_in = refreshes.clone();
+                let k_in = keep.clone();
+                crate::shadow::wide_each(chunks, move |c| {
+                    let lo = c * FILTER_CHUNK;
+                    let hi = (lo + FILTER_CHUNK).min(r_in.len());
+                    for i in lo..hi {
+                        let (ref shadow, from, to) = r_in[i];
+                        if !shadow.nothing_new_fast(from, to - from) {
+                            k_in[i].store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+                match std::sync::Arc::try_unwrap(refreshes) {
+                    Ok(owned) => {
+                        self.refreshes = owned
+                            .into_iter()
+                            .zip(keep.iter())
+                            .filter_map(|(entry, k)| k.load(Ordering::Relaxed).then_some(entry))
+                            .collect();
+                    }
+                    Err(refreshes) => {
+                        self.refreshes.extend(
+                            refreshes
+                                .iter()
+                                .zip(keep.iter())
+                                .filter(|&(_, k)| k.load(Ordering::Relaxed))
+                                .map(|(entry, _)| entry.clone()),
+                        );
+                    }
+                }
+            } else {
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_fast(*from, *to - *from));
+            }
             if let Some(started) = started {
                 PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -2586,5 +2681,49 @@ mod read_sparse_tests {
 
         // SAFETY: releases test reservation.
         unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod batch_e51_tests {
+    use super::{Batch, DueSpan};
+    use std::sync::Arc;
+
+    struct SpanTex(usize, usize);
+
+    impl DueSpan for SpanTex {
+        fn due_title_span(&self) -> (usize, usize) {
+            (self.0, self.1)
+        }
+    }
+
+    #[test]
+    fn title_written_range_invalidates_only_overlapping_texture_spans() {
+        let mut batch = Batch::default();
+        let a = Arc::new(SpanTex(0x10_0000, 0x11_0000));
+        let b = Arc::new(SpanTex(0x20_0000, 0x21_0000));
+        assert!(batch.texture_due(&a));
+        assert!(batch.texture_due(&b));
+        assert!(!batch.texture_due(&a));
+        assert!(!batch.texture_due(&b));
+
+        // Writing inside `a`'s span dirties only `a`, keeping disjoint `b` cached.
+        batch.title_written_range(0x10_1000, 64);
+        assert!(batch.texture_due(&a));
+        assert!(!batch.texture_due(&b));
+    }
+
+    #[test]
+    fn batch_fill_splits_and_copies_ranges_above_chunk_threshold() {
+        const BYTES: usize = 600 * 1024;
+        let src: Vec<u32> = (0..(BYTES / 4) as u32).map(|i| i.wrapping_mul(0x9E37_79B1) ^ 0x5A5A_A5A5).collect();
+        let mut dst = vec![0u32; src.len()];
+
+        let mut batch = Batch::default();
+        batch.fills.push((dst.as_mut_ptr() as usize, src.as_ptr() as usize, BYTES));
+        batch.fill();
+
+        assert!(batch.fills.is_empty());
+        assert_eq!(dst, src);
     }
 }
