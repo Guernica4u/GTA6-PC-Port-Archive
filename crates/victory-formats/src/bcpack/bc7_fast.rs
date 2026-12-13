@@ -178,8 +178,10 @@ fn row_bits(row: [u16; 8]) -> __m128i {
     unsafe { std::mem::transmute(row) }
 }
 
-// The caller checks BMI2 at runtime. SSE2 is baseline for x86_64.
-#[target_feature(enable = "bmi2,sse2")]
+// The caller checks BMI2 + AVX2 at runtime. Enabling AVX2 emits VEX-encoded
+// 128-bit vector instructions, avoiding AVX-512/AVX2 -> legacy SSE2 transition
+// stalls when alternating with the SIMD lane decoder.
+#[target_feature(enable = "bmi2,avx2")]
 pub(super) fn decode_block(
     i: usize,
     s: &[u8; 32],
@@ -250,7 +252,7 @@ pub(super) fn decode_block(
 }
 
 #[inline]
-#[target_feature(enable = "sse2")]
+#[target_feature(enable = "avx2")]
 fn reconstruct_row(raw: [u8; 8], base: [u16; 8], scale: __m128i, mask: __m128i) -> [u16; 8] {
     let zero = _mm_setzero_si128();
     let bytes = _mm_unpacklo_epi8(_mm_cvtsi64_si128(i64::from_le_bytes(raw)), zero);

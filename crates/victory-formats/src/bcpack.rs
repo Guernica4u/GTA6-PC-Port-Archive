@@ -22,6 +22,7 @@
 use std::fmt;
 
 mod avx2;
+mod avx512;
 #[cfg(target_arch = "x86_64")]
 mod bc7_fast;
 #[cfg(test)]
@@ -415,13 +416,15 @@ const RECORD_SLACK: usize = 32;
 /// Decodes the lanes `CHUNK` blocks at a time and makes each block from its
 /// record with `make` (given the block number). An error of the lanes wins
 /// over one of a block, as when all records were decoded first.
-/// Whether the packed BC7 path may run: BMI2 and `VICTORY_BCPACK_FAST_BC7=1`.
+/// Whether the packed BC7 path may run: BMI2 + AVX2, on by default
+/// (`VICTORY_BCPACK_FAST_BC7=0`: off).
 #[cfg(target_arch = "x86_64")]
 fn fast_bc7_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::arch::is_x86_feature_detected!("bmi2")
-            && std::env::var_os("VICTORY_BCPACK_FAST_BC7").is_some_and(|v| v == "1")
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::env::var_os("VICTORY_BCPACK_FAST_BC7").is_none_or(|v| v != "0")
     })
 }
 
@@ -528,6 +531,9 @@ struct Lanes<'a> {
     /// frequencies (buckets 0-8).
     bounds: [[u16; 16]; 8],
     freqs: [[u16; 16]; 9],
+    /// Precomputed `ceil_f32(1.0 / freq)` for buckets 1..=8 (0.0 for bucket 0)
+    /// so SIMD rANS replaces floating-point division with a 3-cycle multiply.
+    inv_freqs: [[f32; 16]; 9],
 }
 
 impl<'a> Lanes<'a> {
@@ -562,6 +568,7 @@ impl<'a> Lanes<'a> {
             idle: 0,
             bounds: [[0; 16]; 8],
             freqs: [[0; 16]; 9],
+            inv_freqs: [[0.0; 16]; 9],
         }
     }
 
@@ -573,8 +580,13 @@ impl<'a> Lanes<'a> {
     fn run(&mut self, t: &Tables, records: &mut [u8], count: usize) -> Result<(), Error> {
         assert!(records.len() >= count * self.n * self.per + RECORD_SLACK);
         if self.vector {
-            // SAFETY: `vector` is only set where `avx2::usable` said so.
-            unsafe { avx2::run(self, t, records, count) }
+            if avx512::usable() {
+                // SAFETY: `avx512::usable()` checks AVX-512F/BW/VL and POPCNT.
+                unsafe { avx512::run(self, t, records, count) }
+            } else {
+                // SAFETY: `vector` is only set where `avx2::usable` said so.
+                unsafe { avx2::run(self, t, records, count) }
+            }
         } else {
             self.run_scalar(t, records, count)
         }
@@ -708,7 +720,18 @@ impl<'a> Lanes<'a> {
                     bounds[j] = (t.start[usize::from(model)][b + 1] - 1) as u16 ^ 0x8000;
                 }
                 for (b, freqs) in self.freqs.iter_mut().enumerate() {
-                    freqs[j] = t.slots[usize::from(model)][b].freq as u16;
+                    let f = t.slots[usize::from(model)][b].freq;
+                    freqs[j] = f as u16;
+                    self.inv_freqs[b][j] = if b == 0 || f == 0 {
+                        0.0
+                    } else {
+                        let base = (1.0f64 / f64::from(f)) as f32;
+                        if f64::from(base) * f64::from(f) < 1.0 {
+                            f32::from_bits(base.to_bits() + 1)
+                        } else {
+                            base
+                        }
+                    };
                 }
                 self.reset = if b & 0x10 != 0 {
                     self.reset | bit
@@ -1853,15 +1876,19 @@ mod tests {
             for model in 0..MODELS as u8 {
                 for high in [0x100u32, 0x1234, 0xffff] {
                     let x: Vec<u32> = (0..1u32 << 16).map(|slot| high << 16 | slot).collect();
-                    // SAFETY: the processor has AVX2 where it is asked to.
-                    let vector =
-                        (avx2::usable() && false).then(|| unsafe { avx2::rans_all(&t, model, &x) });
+                    // SAFETY: the processor has AVX2 / AVX-512 where it is asked to.
+                    let vector = avx2::usable().then(|| unsafe { avx2::rans_all(&t, model, &x) });
+                    let vector512 =
+                        avx512::usable().then(|| unsafe { avx512::rans_all(&t, model, &x) });
                     for (k, &x) in x.iter().enumerate() {
                         let (sym, next) = reference_decode(&t, model, x);
                         let want = (u32::from(sym), next);
                         assert_eq!(rans(&t, model, x), want, "model {model} x {x:#x}");
                         if let Some(vector) = &vector {
-                            assert_eq!(vector[k], want, "model {model} x {x:#x}, 16 at a time");
+                            assert_eq!(vector[k], want, "avx2 model {model} x {x:#x}");
+                        }
+                        if let Some(vector512) = &vector512 {
+                            assert_eq!(vector512[k], want, "avx512 model {model} x {x:#x}");
                         }
                     }
                 }
@@ -2001,7 +2028,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn packed_bc7_matches_the_lane_decoder() {
-        if !std::arch::is_x86_feature_detected!("bmi2") {
+        if !std::arch::is_x86_feature_detected!("bmi2") || !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
         let t = Tables::builtin().unwrap();
@@ -2223,6 +2250,31 @@ mod tests {
                 best[2] / best[0],
                 best[3],
             );
+        }
+    }
+
+    #[test]
+    fn avx512_lanes_match_avx2_and_scalar() {
+        if !avx512::usable() {
+            return;
+        }
+        let t = Tables::parse(&tables()).unwrap();
+        for bc in [1u8, 3, 4, 5, 6, 7] {
+            let (widths, per) = layout(bc);
+            let records = random_records(widths, per, 128, bc == 7);
+            let src = stream(widths, per, &records);
+            let expected = records.concat();
+            let stride = widths.len() * per;
+            let mut got_512 = vec![0u8; records.len() * stride + RECORD_SLACK];
+            let mut l512 = Lanes::new(widths, per, &src, true);
+            unsafe { avx512::run(&mut l512, &t, &mut got_512, records.len()) }.unwrap();
+            assert_eq!(got_512[..expected.len()], expected, "BC{bc} avx512");
+            if avx2::usable() {
+                let mut got_2 = vec![0u8; records.len() * stride + RECORD_SLACK];
+                let mut l2 = Lanes::new(widths, per, &src, true);
+                unsafe { avx2::run(&mut l2, &t, &mut got_2, records.len()) }.unwrap();
+                assert_eq!(got_2[..expected.len()], expected, "BC{bc} avx2");
+            }
         }
     }
 }
