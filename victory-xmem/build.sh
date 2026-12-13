@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/env.sh"
+if [ -d "${CARGO_HOME:-$HOME/.cargo}/bin" ] && [[ ":$PATH:" != *":${CARGO_HOME:-$HOME/.cargo}/bin:"* ]]; then
+  export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+fi
 sdk=$root/deps/msvc
 source "$root/tools/sdk.sh"
 sdk_rc=0

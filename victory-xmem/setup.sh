@@ -163,10 +163,24 @@ check_prefix_lib32() {
 }
 
 step_tools() {
+  local cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+  if [ -d "$cargo_bin" ] && [[ ":$PATH:" != *":$cargo_bin:"* ]]; then
+    export PATH="$cargo_bin:$PATH"
+  fi
   local missing=() pc=() need_mesa_deps=0 step rustup_init=0
   if ! command -v rustup >/dev/null; then
     if command -v rustup-init >/dev/null; then
-      rustup_init=1
+      # Fedora's rustup RPM installs only rustup-init; initialize the shims
+      # non-interactively without downloading an extra default toolchain
+      # (rust-toolchain.toml pins the repo's exact toolchain, #1174).
+      echo "initializing rustup (rustup-init -y --default-toolchain none)"
+      if rustup-init -y --default-toolchain none; then
+        if [ -d "$cargo_bin" ] && [[ ":$PATH:" != *":$cargo_bin:"* ]]; then
+          export PATH="$cargo_bin:$PATH"
+        fi
+        hash -r
+      fi
+      command -v rustup >/dev/null || rustup_init=1
     else
       missing+=(rustup)
     fi
@@ -393,6 +407,9 @@ step_xess() {
 }
 
 mkdir -p "$deps"
+if [ -d "${CARGO_HOME:-$HOME/.cargo}/bin" ] && [[ ":$PATH:" != *":${CARGO_HOME:-$HOME/.cargo}/bin:"* ]]; then
+  export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+fi
 export PATH=$deps/venv/bin:$PATH
 if (( $# == 0 )); then set -- sdk dlls mesa vkd3d wine prefix victory; fi
 step_tools "$@"
