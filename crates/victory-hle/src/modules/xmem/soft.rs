@@ -304,9 +304,11 @@ struct Leaving {
     /// What is done: a page's own placeholder, to be noted as one
     /// ([`Physical::holes`]) by who holds [`super::PHYSICAL`] next.
     holes: Vec<usize>,
+    /// Threads currently waiting on [`LEFT`].
+    waiters: usize,
 }
 
-static LEAVING: Mutex<Leaving> = Mutex::new(Leaving { views: std::collections::HashMap::with_hasher(Fixed), holes: Vec::new() });
+static LEAVING: Mutex<Leaving> = Mutex::new(Leaving { views: std::collections::HashMap::with_hasher(Fixed), holes: Vec::new(), waiters: 0 });
 /// Something of [`LEAVING`] is done.
 static LEFT: Condvar = Condvar::new();
 /// How many are in [`LEAVING`] (the way out of those that find none).
@@ -372,8 +374,11 @@ fn leave_now(at: usize) -> Left3 {
             left.begun = false;
             left.stays = true;
         }
+        let wake = l.waiters > 0;
         drop(l);
-        LEFT.notify_all();
+        if wake {
+            LEFT.notify_all();
+        }
         return Left3::Stays;
     }
     // (The page is not there any more: its bit goes before its note.)
@@ -383,8 +388,23 @@ fn leave_now(at: usize) -> Left3 {
         l.holes.push(at);
     }
     LEAVES.fetch_sub(1, Ordering::Release);
+    let wake = l.waiters > 0;
     drop(l);
-    LEFT.notify_all();
+    if wake {
+        LEFT.notify_all();
+    }
+    if unmapped == Unmapped::Own {
+        // The unmapped view left its own 64 KiB placeholder; mark any unmapped
+        // replacement entry in `TABLE` so `map_now()` can call `MapViewOfFile3`
+        // directly without taking the global `CUTS` lock and calling `VirtualFree`.
+        // Done after dropping `LEAVING` to preserve `TABLE -> LEAVING` lock order.
+        let mut table = table_mut();
+        if let Some(e) = table.get_mut(&at)
+            && !e.mapped
+        {
+            e.own = true;
+        }
+    }
     Left3::Done
 }
 
@@ -393,10 +413,15 @@ struct Begun(usize);
 
 impl Drop for Begun {
     fn drop(&mut self) {
-        if let Some(left) = leaving().views.get_mut(&self.0) {
+        let mut l = leaving();
+        if let Some(left) = l.views.get_mut(&self.0) {
             left.begun = false;
         }
-        LEFT.notify_all();
+        let wake = l.waiters > 0;
+        drop(l);
+        if wake {
+            LEFT.notify_all();
+        }
     }
 }
 
@@ -450,8 +475,16 @@ fn settle_ahead(wanted: &[(usize, Option<Slice>)]) {
         for &at in &asked[1..] {
             queue.unmap.push_front(at);
         }
+        let wake = queue.idle > 0;
+        let total = asked.len().saturating_sub(1);
         drop(queue);
-        BESIDE.1.notify_all();
+        if wake {
+            if total == 1 {
+                BESIDE.1.notify_one();
+            } else {
+                BESIDE.1.notify_all();
+            }
+        }
     }
     for &at in &asked {
         if leave_now(at) == Left3::Done {
@@ -459,8 +492,12 @@ fn settle_ahead(wanted: &[(usize, Option<Slice>)]) {
         }
     }
     let mut l = leaving();
-    while asked.iter().any(|at| l.views.get(at).is_some_and(|left| left.begun)) {
-        l = LEFT.wait(l).unwrap_or_else(|e| e.into_inner());
+    if asked.iter().any(|at| l.views.get(at).is_some_and(|left| left.begun)) {
+        l.waiters += 1;
+        while asked.iter().any(|at| l.views.get(at).is_some_and(|left| left.begun)) {
+            l = LEFT.wait(l).unwrap_or_else(|e| e.into_inner());
+        }
+        l.waiters -= 1;
     }
 }
 
@@ -487,7 +524,9 @@ fn settle(physical: &mut Physical, base: usize, len: usize) {
             };
             let Some(at) = there else { break };
             if l.views.get(&at).is_some_and(|left| left.begun) {
+                l.waiters += 1;
                 l = LEFT.wait(l).unwrap_or_else(|e| e.into_inner());
+                l.waiters -= 1;
                 drop(l);
                 continue;
             }
@@ -523,9 +562,10 @@ pub(super) fn settled() {
 struct Work {
     unmap: VecDeque<usize>,
     map: VecDeque<usize>,
+    idle: usize,
 }
 
-static BESIDE: (Mutex<Work>, Condvar) = (Mutex::new(Work { unmap: VecDeque::new(), map: VecDeque::new() }), Condvar::new());
+static BESIDE: (Mutex<Work>, Condvar) = (Mutex::new(Work { unmap: VecDeque::new(), map: VecDeque::new(), idle: 0 }), Condvar::new());
 
 /// How many threads unmap and map beside the title. More are no faster: an
 /// unmapping takes the longer the more threads unmap at once (`leave_bench`).
@@ -549,7 +589,9 @@ fn beside(unmap: &[usize], map: &[usize]) {
                             if let Some(at) = queue.map.pop_front() {
                                 break (at, false);
                             }
+                            queue.idle += 1;
                             queue = BESIDE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                            queue.idle -= 1;
                         }
                     };
                     let done = std::panic::catch_unwind(|| {
@@ -574,8 +616,16 @@ fn beside(unmap: &[usize], map: &[usize]) {
     queue.map.extend(map);
     MOST_BESIDE[0].fetch_max(queue.unmap.len() as u64, Ordering::Relaxed);
     MOST_BESIDE[1].fetch_max(queue.map.len() as u64, Ordering::Relaxed);
+    let idle = queue.idle;
+    let total = unmap.len() + map.len();
     drop(queue);
-    BESIDE.1.notify_all();
+    if idle > 0 {
+        if total == 1 {
+            BESIDE.1.notify_one();
+        } else {
+            BESIDE.1.notify_all();
+        }
+    }
 }
 
 /// The most there was to do beside the title since the line: unmappings,
@@ -1799,15 +1849,21 @@ fn touched(page: usize, ns: u64, after: bool) {
     if n == 0 || !after {
         return;
     }
-    let next: Vec<usize> = {
+    let mut next = [0usize; 64];
+    let mut len = 0usize;
+    {
         let table = table();
-        table
+        for (&at, _) in table
             .range(page + PAGE..page + (n + 1) * PAGE)
             .filter(|(_, e)| !e.mapped && !e.busy)
-            .map(|(&at, _)| at)
-            .collect()
-    };
-    beside(&[], &next);
+        {
+            if len < next.len() {
+                next[len] = at;
+                len += 1;
+            }
+        }
+    }
+    beside(&[], &next[..len]);
 }
 
 /// The threads that took most of the faults since the line: their names, how
