@@ -281,6 +281,14 @@ impl Pool {
                     crate::cores::keep_helper_on_fast_cores(name);
                 } else if matches!(name, "victory-land" | "victory-views") {
                     crate::cores::keep_on_other_cores(name);
+                    #[cfg(windows)]
+                    if name == "victory-views" {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                        };
+                        // SAFETY: raises only the current worker thread priority within CCD1.
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                    }
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }

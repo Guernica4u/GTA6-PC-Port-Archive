@@ -521,50 +521,6 @@ impl Drop for RetireOnDrop {
     }
 }
 
-fn prewarm_uncached_view(view: &View, pre_warm_texture: bool) {
-    match view {
-        &View::Constant(address, size) => {
-            let _ = crate::shadow::find_with(address, u64::from(size), |_| ());
-        }
-        View::Shader(res, _) if tlas_view_va(view).is_none() => {
-            if let Some((data, len)) = crate::resource::buffer_bytes(*res as _) {
-                if len > 0 {
-                    let _ = crate::shadow::find_with(data as u64, len, |_| ());
-                }
-            } else if pre_warm_texture {
-                let r = crate::resource::direct_alias_of(*res as _).unwrap_or(*res as _);
-                let _ = crate::resource::host_copy(r);
-            }
-        }
-        View::Unordered(res, _, _) => {
-            if let Some((data, len)) = crate::resource::buffer_bytes(*res as _) {
-                if len > 0 {
-                    let _ = crate::shadow::find_with(data as u64, len, |_| ());
-                }
-            } else if pre_warm_texture {
-                let r = crate::resource::direct_alias_of(*res as _).unwrap_or(*res as _);
-                let _ = crate::resource::host_resource(r);
-            }
-        }
-        View::Placed(false, resource, _) if resource[0] != 1 => {
-            if pre_warm_texture
-                && let Some(View::Shader(res, _)) = placed_texture(view)
-            {
-                let _ = crate::resource::host_resource(res as _);
-            }
-        }
-        View::Placed(_, resource, desc) if resource[0] == 1 => {
-            let raw_len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-            let len = if raw_len == 0 { placed_width(view) } else { raw_len };
-            if len > 0 {
-                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let _ = crate::shadow::find_with(address, len, |_| ());
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
 /// those that were given the neutral texture meanwhile; those not shown any
 /// more when their time came.
@@ -7653,9 +7609,6 @@ impl HostHeap {
         } else {
             None
         };
-        if !self.sampler && (for_draw || self.table_read_now(index)) && self.made.get(index) != Some(key) {
-            prewarm_uncached_view(&view, for_draw && pre_begun.is_none());
-        }
         self.mirror_inner_locked(index, handle, key, for_draw, true, false, Some(view), pre_begun)
     }
 
@@ -8038,8 +7991,24 @@ impl HostHeap {
             } else {
                 None
             };
-            if !self.sampler && (for_draw || self.table_read_now(index)) && self.made.get(index) != Some(key) {
-                prewarm_uncached_view(&view, for_draw && pre_begun.is_none());
+            if for_draw && !self.sampler && pre_begun.is_none() && self.made.get(index) != Some(key) {
+                match &view {
+                    &View::Constant(address, size) => {
+                        let _ = crate::shadow::find_with(address, u64::from(size), |_| ());
+                    }
+                    View::Shader(res, _)
+                        if tlas_view_va(&view).is_none() && crate::resource::buffer_bytes(*res as _).is_none() =>
+                    {
+                        let r = crate::resource::direct_alias_of(*res as _).unwrap_or(*res as _);
+                        let _ = crate::resource::host_copy(r);
+                    }
+                    View::Placed(false, resource, _) if resource[0] != 1 => {
+                        if let Some(View::Shader(res, _)) = placed_texture(&view) {
+                            let _ = crate::resource::host_resource(res as _);
+                        }
+                    }
+                    _ => {}
+                }
             }
             return self.mirror_inner_locked(index, handle, key, for_draw, note_change, tabled_read, Some(view), pre_begun);
         }

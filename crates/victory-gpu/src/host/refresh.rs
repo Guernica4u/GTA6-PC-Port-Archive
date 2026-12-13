@@ -1658,47 +1658,7 @@ impl Batch {
             let started = track_time.then(std::time::Instant::now);
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            if self.refreshes.len() >= 128 && wide_refresh() {
-                let refreshes = std::sync::Arc::new(std::mem::take(&mut self.refreshes));
-                let len = refreshes.len();
-                let keep: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>> = std::sync::Arc::new(
-                    (0..len).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
-                );
-                const FILTER_CHUNK: usize = 64;
-                let chunks = len.div_ceil(FILTER_CHUNK);
-                let r_in = refreshes.clone();
-                let k_in = keep.clone();
-                crate::shadow::wide_each(chunks, move |c| {
-                    let lo = c * FILTER_CHUNK;
-                    let hi = (lo + FILTER_CHUNK).min(r_in.len());
-                    for i in lo..hi {
-                        let (ref shadow, from, to) = r_in[i];
-                        if !shadow.nothing_new_fast(from, to - from) {
-                            k_in[i].store(true, Ordering::Relaxed);
-                        }
-                    }
-                });
-                match std::sync::Arc::try_unwrap(refreshes) {
-                    Ok(owned) => {
-                        self.refreshes = owned
-                            .into_iter()
-                            .zip(keep.iter())
-                            .filter_map(|(entry, k)| k.load(Ordering::Relaxed).then_some(entry))
-                            .collect();
-                    }
-                    Err(refreshes) => {
-                        self.refreshes.extend(
-                            refreshes
-                                .iter()
-                                .zip(keep.iter())
-                                .filter(|&(_, k)| k.load(Ordering::Relaxed))
-                                .map(|(entry, _)| entry.clone()),
-                        );
-                    }
-                }
-            } else {
-                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_fast(*from, *to - *from));
-            }
+            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_fast(*from, *to - *from));
             if let Some(started) = started {
                 PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             }

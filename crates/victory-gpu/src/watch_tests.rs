@@ -3995,7 +3995,7 @@ mod kernel_write_tests {
         let rest = Duration::from_millis(3);
         let block_cap = 0x7b90_0000usize / BLOCK;
         let block_esc = block_cap + 1;
-        for hot in 0..=1u8 {
+        for hot in 0..=2u8 {
             let cap = super::alias_rest_cap_for(hot);
             assert_eq!(cap, super::alias_hot_cap());
             let o = super::Opened {
@@ -4005,7 +4005,7 @@ mod kernel_write_tests {
             };
             assert!(o.rest_capped(block_cap, rest, cap) <= Duration::from_millis(225));
         }
-        for hot in 2..=16u8 {
+        for hot in 3..=16u8 {
             assert_eq!(super::alias_rest_cap_for(hot), Duration::MAX);
         }
         let o16 = super::Opened {
@@ -4015,7 +4015,7 @@ mod kernel_write_tests {
         };
         assert!(o16.rest_capped(block_esc, rest, super::alias_rest_cap_for(16)) >= Duration::from_millis(750));
 
-        // Verify `Guards::rests_alias` expires `hot=1` before 200ms while keeping `hot=8` resting.
+        // Verify `Guards::rests_alias` expires `hot=2` before 200ms while keeping `hot=8` resting.
         let past = std::time::Instant::now() - Duration::from_millis(200);
         {
             let g = super::guards_shared();
@@ -4025,7 +4025,7 @@ mod kernel_write_tests {
                 .0
                 .lock()
                 .unwrap()
-                .insert(block_cap, super::Opened { at: past, hot: 1, late: 0 });
+                .insert(block_cap, super::Opened { at: past, hot: 2, late: 0 });
             g.opened[block_esc % super::OPENED_SHARDS]
                 .0
                 .lock()
