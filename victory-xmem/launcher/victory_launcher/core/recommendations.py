@@ -260,6 +260,35 @@ def needs_ui_plane_for_scaling(
     return True
 
 
+SERIES_S_MAX_OUTPUT = (1920, 1080)
+
+
+def series_s_output_exceeds_cap(
+    *,
+    console: str | None,
+    output: str | None,
+) -> bool:
+    """Return True when `CONSOLE=series-s` is paired with `VICTORY_OUTPUT` above 1920x1080.
+
+    Matches `series_s_output()` in `apps/victory/src/run.rs`: the Series S
+    console profile sizes its display-buffer pool for 1080p, so larger outputs
+    refuse to start with exit code 1 (#1149, #1157).
+    """
+    if (console or "").strip().lower() != "series-s":
+        return False
+    raw = (output or "").strip().lower()
+    if not raw or "x" not in raw:
+        return False
+    w_str, h_str = raw.split("x", 1)
+    try:
+        w = int(w_str.strip())
+        h = int(h_str.strip())
+    except ValueError:
+        return False
+    max_w, max_h = SERIES_S_MAX_OUTPUT
+    return w > max_w or h > max_h
+
+
 SERIES_X_4K_MAX_RENDER_SCALE = 0.67
 
 

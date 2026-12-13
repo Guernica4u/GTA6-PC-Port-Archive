@@ -17,6 +17,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 from victory_launcher import config, host
 from victory_launcher.core.benchmark import (
     BenchmarkConfig,
+    BenchmarkProfile,
     BenchmarkRun,
     FrameSample,
     GpuSample,
@@ -83,6 +84,7 @@ from victory_launcher.core.recommendations import (
     RecommendationPlan,
     evaluate_hardware_prompt,
     generate_recommendations,
+    series_s_output_exceeds_cap,
 )
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.updates import (
@@ -886,9 +888,26 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.trigger_update_check(silent_if_ok=True)
         return GLib.SOURCE_REMOVE
 
+    def _guard_series_s_output(self) -> bool:
+        """Return True and redirect to Game Settings if run.conf exceeds the Series S 1080p cap."""
+        if self._doc is None:
+            return False
+        console, _ = self._doc.effective_value("CONSOLE")
+        output, _ = self._doc.effective_value("VICTORY_OUTPUT")
+        if series_s_output_exceeds_cap(console=console, output=output):
+            self.select_section("settings")
+            self.toast(
+                f"Series S caps game output at 1920x1080 (run.conf has {output}). "
+                "Lower Output to 1920x1080 or switch Console Profile to Series X."
+            )
+            return True
+        return False
+
     def start_game(self, run_stale: bool = False) -> None:
         if self._repo is None:
             self.toast("Select your VIctory-xmem repository first.")
+            return
+        if self._guard_series_s_output():
             return
         wrapper: list[str] = []
         label = "VIctory Play"
@@ -1004,6 +1023,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             return
         if self._is_anything_running():
             self.toast("A game or build task is already running.")
+            return
+        if cfg.profile is BenchmarkProfile.MY_CONFIG and self._guard_series_s_output():
             return
 
         wrapper: list[str] = []

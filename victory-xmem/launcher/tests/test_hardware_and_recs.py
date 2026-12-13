@@ -20,6 +20,7 @@ from victory_launcher.core.recommendations import (
     is_compact_vram_gpu,
     needs_ui_plane_for_scaling,
     render_scale_exceeds_4k_budget,
+    series_s_output_exceeds_cap,
 )
 from victory_launcher.core.run_conf import RunConfDocument
 
@@ -454,6 +455,16 @@ class HardwareAndRecommendationTests(unittest.TestCase):
         self.assertFalse(
             render_scale_exceeds_4k_budget(output="3840x2160", console="series-s", render_scale="1.0")
         )
+
+    def test_series_s_output_exceeds_cap_guard(self) -> None:
+        # Series S caps VICTORY_OUTPUT at 1920x1080 (#1149, #1157).
+        for too_large in ("2560x1440", "2560X1440", "3440x1440", "3840x2160", "2560x1080"):
+            self.assertTrue(series_s_output_exceeds_cap(console="series-s", output=too_large))
+            self.assertTrue(series_s_output_exceeds_cap(console="Series-S", output=too_large))
+            self.assertFalse(series_s_output_exceeds_cap(console="series-x", output=too_large))
+            self.assertFalse(series_s_output_exceeds_cap(console=None, output=too_large))
+        for allowed in (None, "", "1920x1080", "1600x900", "1280x720", "native", "bad"):
+            self.assertFalse(series_s_output_exceeds_cap(console="series-s", output=allowed))
 
     def test_six_core_cpu_recommends_cross_queue_join_off(self) -> None:
         cards = [

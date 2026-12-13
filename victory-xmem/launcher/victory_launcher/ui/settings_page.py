@@ -15,6 +15,7 @@ from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 from victory_launcher.core.recommendations import (
     needs_ui_plane_for_scaling,
     render_scale_exceeds_4k_budget,
+    series_s_output_exceeds_cap,
 )
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.settings_catalog import (
@@ -151,6 +152,17 @@ class SettingsPage(Gtk.Box):
         self._attention_banner = Adw.Banner(revealed=False)
         self.append(self._attention_banner)
 
+        self._series_s_output_banner = Adw.Banner(
+            title=(
+                "Series S caps game output at 1920x1080; launching above 1080p will fail to start. "
+                "Lower Output to 1920x1080 or switch Console Profile to Series X."
+            ),
+            button_label="Set Output to 1080p",
+            revealed=False,
+        )
+        self._series_s_output_banner.connect("button-clicked", self._on_clamp_series_s_output)
+        self.append(self._series_s_output_banner)
+
         self._fg_banner = Adw.Banner(
             title="Frame Generation works best with Direct Frame Generation = On and Separate 4K HUD = 3840×2160.",
             button_label="Enable Companion Settings",
@@ -276,6 +288,12 @@ class SettingsPage(Gtk.Box):
         self._refresh_unsaved_bar()
         return needs_rebuild
 
+    def _on_clamp_series_s_output(self, _banner: Adw.Banner) -> None:
+        self._record_edit("VICTORY_OUTPUT", "1920x1080")
+        self._rebuild_ui()
+        self._refresh_banners()
+        self._refresh_unsaved_bar()
+
     def _on_apply_framegen_trio(self, _banner: Adw.Banner) -> None:
         self._record_edit("VICTORY_FIDELITYFX_FRAMEGEN", "1")
         self._record_edit("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT", "1")
@@ -316,6 +334,7 @@ class SettingsPage(Gtk.Box):
     def _refresh_banners(self) -> None:
         if self._doc is None:
             self._attention_banner.set_revealed(False)
+            self._series_s_output_banner.set_revealed(False)
             self._fg_banner.set_revealed(False)
             self._ui_plane_banner.set_revealed(False)
             self._render_scale_banner.set_revealed(False)
@@ -343,6 +362,17 @@ class SettingsPage(Gtk.Box):
         wayland_val, _ = self._doc.effective_value("VICTORY_WAYLAND", pending=self._pending)
         hwrt_val, _ = self._doc.effective_value("VICTORY_HW_RT", pending=self._pending)
         hwrt_reuse_val, _ = self._doc.effective_value("VICTORY_HW_RT_REUSE", pending=self._pending)
+
+        need_series_s_clamp = series_s_output_exceeds_cap(
+            console=console_val,
+            output=output_val,
+        )
+        if need_series_s_clamp:
+            self._series_s_output_banner.set_title(
+                f"Series S caps game output at 1920x1080 (selected: {output_val}), so launching above 1080p "
+                "will fail to start. Lower Output to 1920x1080 or switch Console Profile to Series X."
+            )
+        self._series_s_output_banner.set_revealed(need_series_s_clamp)
 
         need_fg_hint = fg_val == "1" and (fg_dir != "1" or ui_plane != "3840x2160")
         self._fg_banner.set_revealed(need_fg_hint)
