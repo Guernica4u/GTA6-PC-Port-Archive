@@ -6186,21 +6186,17 @@ pub(crate) fn let_go_idle() {
         crate::host::long_ago(s.used.load(Ordering::Relaxed), wait_ms, IDLE_FRAMES)
             && held_by_map_alone(map, key, s)
     };
-    let idle = |map: &BTreeMap<(u64, u64), Arc<Shadow>>, key: &(u64, u64), s: &Arc<Shadow>| {
-        if !idle_lock_safe(map, key, s) {
-            return false;
-        }
-        mapped_idle_evictable(s.gpu_only, s.written.load(Ordering::Acquire))
-            || !crate::texture::committed(s.start as *const u8, 1)
-    };
-    let (candidate_keys, has_pinned_expired): (Vec<(u64, u64)>, bool) = {
+    // Collect lock-safe candidates under `LOOSE.read()` (no OS `VirtualQuery`
+    // syscalls under the lock), then filter `committed()` outside the lock so
+    // concurrent list translations never stall behind kernel VAD walks.
+    let (mut eligible, has_pinned_expired): (Vec<(bool, u64, (u64, u64), usize, u64, u64, bool)>, bool) = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
             (Vec::new(), false)
         } else {
             let mut has_pinned_expired = false;
             let pinned_wait_ms = vram_idle.map(|v| idle_ms.min(v));
-            let mut eligible: Vec<(bool, u64, (u64, u64), usize, u64)> = map
+            let list = map
                 .iter()
                 .filter(|(key, s)| {
                     if let Some(wait_ms) = pinned_wait_ms
@@ -6211,7 +6207,7 @@ pub(crate) fn let_go_idle() {
                     {
                         has_pinned_expired = true;
                     }
-                    idle(&map, key, s)
+                    idle_lock_safe(&map, key, s)
                 })
                 .map(|(&key, s)| {
                     (
@@ -6220,31 +6216,38 @@ pub(crate) fn let_go_idle() {
                         key,
                         Arc::as_ptr(s) as usize,
                         s.len,
+                        s.start,
+                        mapped_idle_evictable(s.gpu_only, s.written.load(Ordering::Acquire)),
                     )
                 })
                 .collect();
-            let keys = if eligible.is_empty() {
-                Vec::new()
-            } else {
-                // Prioritize cold VRAM/ReBAR windows ahead of System RAM windows
-                // so `WINDOWS_A_TURN` never starves VRAM slot reclamation.
-                eligible.sort_unstable_by_key(|&(not_vram, used, _, _, _)| (not_vram, used));
-                if let Some(cap) = idle_evict_cap(ruled, keep, vram_idle.is_some() || can_repromote_l0) {
-                    eligible.truncate(cap);
-                }
-                let victims = if keep == u64::MAX {
-                    (0..eligible.len()).collect()
-                } else {
-                    let entries: Vec<(u64, u64, usize)> = eligible
-                        .iter()
-                        .map(|&(_, used, _, id, len)| (used, len, id))
-                        .collect();
-                    window_victims(&entries, keep)
-                };
-                victims.into_iter().map(|i| eligible[i].2).collect()
-            };
-            (keys, has_pinned_expired)
+            (list, has_pinned_expired)
         }
+    };
+    if !eligible.is_empty() {
+        eligible.retain(|&(_, _, _, _, _, start, fast_evictable)| {
+            fast_evictable || !crate::texture::committed(start as *const u8, 1)
+        });
+    }
+    let candidate_keys: Vec<(u64, u64)> = if eligible.is_empty() {
+        Vec::new()
+    } else {
+        // Prioritize cold VRAM/ReBAR windows ahead of System RAM windows
+        // so `WINDOWS_A_TURN` never starves VRAM slot reclamation.
+        eligible.sort_unstable_by_key(|&(not_vram, used, _, _, _, _, _)| (not_vram, used));
+        if let Some(cap) = idle_evict_cap(ruled, keep, vram_idle.is_some() || can_repromote_l0) {
+            eligible.truncate(cap);
+        }
+        let victims = if keep == u64::MAX {
+            (0..eligible.len()).collect()
+        } else {
+            let entries: Vec<(u64, u64, usize)> = eligible
+                .iter()
+                .map(|&(_, used, _, id, len, _, _)| (used, len, id))
+                .collect();
+            window_victims(&entries, keep)
+        };
+        victims.into_iter().map(|i| eligible[i].2).collect()
     };
     if has_pinned_expired {
         flush_caches(if victory_shader::emit::nvidia_mode() || wanted {

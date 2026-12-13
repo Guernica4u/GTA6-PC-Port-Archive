@@ -296,8 +296,8 @@ pub use soft::{
     Coming, SOFT_BATCH_ABORTED, SoftHooks, soft_abort_on_coming, soft_counts, soft_pages_level,
     soft_told, title_memory_asking, title_memory_coming,
     title_memory_coming_raced, title_memory_leaving, title_memory_soft, title_memory_soft_batch,
-    title_memory_soft_batch_for_remap, title_memory_soft_clear_bit, title_memory_soft_mapped,
-    title_memory_soft_mapped_access, title_memory_soft_shown,
+    title_memory_soft_batch_for_remap, title_memory_soft_clear_bit, title_memory_soft_clear_bits_batch,
+    title_memory_soft_mapped, title_memory_soft_mapped_access, title_memory_soft_shown,
     title_memory_soft_shown_batch, title_memory_soft_shown_batch_stamped, title_memory_there,
     title_memory_unchanged, use_soft_pages, use_soft_pages_batch, use_soft_pages_visit,
 };

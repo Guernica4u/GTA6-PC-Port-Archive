@@ -2135,53 +2135,66 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
     if deferred.is_empty() {
         return;
     }
-    let candidates: Vec<(usize, u64, usize, u8)> = deferred
+    let raw_candidates: Vec<(u64, usize, u8)> = deferred
         .into_iter()
-        .enumerate()
-        .map(|(idx, ((va, at), tries))| (idx, va, at, tries))
+        .map(|((va, at), tries)| (va, at, tries))
         .collect();
+    let mut candidates: Vec<(usize, u64, usize, u8)> = Vec::with_capacity(raw_candidates.len());
     let mut prune_index: Vec<(u64, usize)> = Vec::new();
     let mut keep_deferred: Vec<(u64, usize, u8)> = Vec::new();
     let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let mut looked = 0usize;
     let began = std::time::Instant::now();
+    // Run `VirtualQuery` (`texture::committed`) before locking `HOSTED_TEXTURES` shards.
+    for (pos, &(va, at, tries)) in raw_candidates.iter().enumerate() {
+        if pos > 0
+            && (pos & 3) == 0
+            && (began.elapsed().as_micros() >= max_reclaim_us
+                || sweep_began.elapsed().as_micros() >= total_budget_us)
+        {
+            keep_deferred.extend(raw_candidates[pos..].iter().copied());
+            break;
+        }
+        // If the title remapped a new texture at `va`, it is live again.
+        if !crate::texture::committed(va as *const u8, 1) {
+            let idx = candidates.len();
+            candidates.push((idx, va, at, tries));
+        }
+    }
     let parts = table_parts();
     let mut stopped_at: Option<usize> = None;
     let mut visited = vec![false; candidates.len()];
 
-    in_parts_of(
-        &HOSTED_TEXTURES,
-        &HOSTED_WANTED,
-        parts,
-        &candidates,
-        |&(_, _, at, _)| at,
-        |&(idx, va, at, tries)| {
-            if went >= MAX_RECLAIM_PER_TICK
-                || (looked > 0
-                    && (looked & 3) == 0
-                    && (began.elapsed().as_micros() >= max_reclaim_us
-                        || sweep_began.elapsed().as_micros() >= total_budget_us))
-            {
-                stopped_at = Some(idx);
-                return false;
-            }
-            visited[idx] = true;
-            looked += 1;
-            // SAFETY: `in_parts_of` holds `TEXTURES` and verified `at` is present.
-            let r = unsafe { &*(at as *const Resource) };
-            if !r.host.placed.load(Relaxed)
-                || !fills(&r.desc)
-                || crate::texture::host_wrote(at)
-            {
-                prune_index.push((va, at));
-                return true;
-            }
-            // If the title remapped a new texture at `va`, it is live again.
-            if crate::texture::committed(r.data().cast_const(), 1) {
-                return true;
-            }
-            let used = r.host.used.load(Relaxed);
+    if !candidates.is_empty() {
+        in_parts_of(
+            &HOSTED_TEXTURES,
+            &HOSTED_WANTED,
+            parts,
+            &candidates,
+            |&(_, _, at, _)| at,
+            |&(idx, va, at, tries)| {
+                if went >= MAX_RECLAIM_PER_TICK
+                    || (looked > 0
+                        && (looked & 3) == 0
+                        && (began.elapsed().as_micros() >= max_reclaim_us
+                            || sweep_began.elapsed().as_micros() >= total_budget_us))
+                {
+                    stopped_at = Some(idx);
+                    return false;
+                }
+                visited[idx] = true;
+                looked += 1;
+                // SAFETY: `in_parts_of` holds `TEXTURES` and verified `at` is present.
+                let r = unsafe { &*(at as *const Resource) };
+                if !r.host.placed.load(Relaxed)
+                    || !fills(&r.desc)
+                    || crate::texture::host_wrote(at)
+                {
+                    prune_index.push((va, at));
+                    return true;
+                }
+                let used = r.host.used.load(Relaxed);
             // Honor a short grace window for `host_resource`'s unheld shortcut.
             if used != 0 && !crate::host::long_ago(used, UNMAPPED_IDLE_MS, UNMAPPED_IDLE_FRAMES) {
                 if tries > 1 {
@@ -2245,7 +2258,8 @@ fn reclaim_unmapped_placed(sweep_began: std::time::Instant, total_budget_us: u12
             }
             true
         },
-    );
+        );
+    }
     crate::host::retire_batch(to_retire);
 
     // Prune candidates that were checked within budget but have already left
@@ -4189,11 +4203,16 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) -> bool {
     let _stall = crate::StallProbe::begin("vram_evict", 0, 0);
     let sweep_began = std::time::Instant::now();
     let target_pct = u128::from(crate::vram::target_percent());
+    let high_pct = u128::from(
+        crate::vram::room_percent()
+            .saturating_sub(2)
+            .max(crate::vram::target_percent() + 3),
+    );
     let over_target = memory.is_some_and(|[budget, used, ..]| {
         budget > 0 && u128::from(used) * 100 >= u128::from(budget) * target_pct
     });
     let mut high_pressure = memory.is_some_and(|[budget, used, ..]| {
-        budget > 0 && u128::from(used) * 100 >= u128::from(budget) * (target_pct + 2)
+        budget > 0 && u128::from(used) * 100 >= u128::from(budget) * high_pct
     });
     let mut total_budget_us: u128 = if high_pressure { 5_000 } else if over_target { 4_000 } else { 2_200 };
     let evict_reserve_us: u128 = if high_pressure { 2_200 } else if over_target { 1_700 } else { 600 };

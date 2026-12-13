@@ -1061,6 +1061,12 @@ fn page_runs(pages: &[usize]) -> Vec<(usize, usize)> {
     out.into_iter().map(|(first, count)| (first * PAGE, count * PAGE)).collect()
 }
 
+/// Lock-free query of whether 64 KiB page `page` is currently marked as soft-mapped.
+#[inline]
+pub(crate) fn is_soft_page(page: usize) -> bool {
+    ANY.load(Ordering::Acquire) && SOFT.get(page)
+}
+
 /// Lock-free clear of `at`'s soft-table bit for use while the runtime holds its
 /// table write lock, paired with [`title_memory_soft_batch`] immediately after
 /// releasing the table lock so GPU-side locks (`STAMPS`, `FINALS`, descriptors)
@@ -1068,6 +1074,23 @@ fn page_runs(pages: &[usize]) -> Vec<(usize, usize)> {
 pub fn title_memory_soft_clear_bit(at: usize) {
     let mut clear = SoftClearScope::begin();
     clear.note_cleared(SOFT.clear_was_seq_cst(at / PAGE));
+}
+
+/// Batched version of [`title_memory_soft_clear_bit`] for 64 KiB page-aligned
+/// addresses, clearing all `SOFT` bits under a single [`SoftClearScope`] and a
+/// single `SeqCst` fence instead of 5 `SeqCst` atomic RMWs per page.
+pub fn title_memory_soft_clear_bits_batch(addrs: &[usize]) {
+    if addrs.is_empty() {
+        return;
+    }
+    let mut pages: Vec<usize> = addrs.iter().map(|&at| at / PAGE).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    let mut clear = SoftClearScope::begin();
+    if SOFT.set_sorted_iter_no_fence(pages.iter().copied(), false) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        clear.note_cleared(true);
+    }
 }
 
 /// Batched version of [`title_memory_soft`] for 64 KiB page-aligned addresses

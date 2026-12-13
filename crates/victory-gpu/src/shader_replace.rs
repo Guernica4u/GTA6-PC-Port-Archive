@@ -196,11 +196,13 @@ pub fn counts() -> (u64, u64) {
 /// Returns the host `Dispatch(x, 1, 1)` X-group divisor required when a built-in
 /// replacement packs multiple title threadgroups per wave.
 pub fn builtin_dispatch_x_divisor(hash: &str, stage: &str, applied: &Path) -> u32 {
-    if stage == "compute"
-        && hash == "1ea7e2dbf731c8dc"
-        && applied == Path::new("<builtin>/1ea7e2dbf731c8dc.compute.hlsl")
-    {
+    if stage != "compute" {
+        return 1;
+    }
+    if hash == "1ea7e2dbf731c8dc" && applied == Path::new("<builtin>/1ea7e2dbf731c8dc.compute.hlsl") {
         32
+    } else if hash == "889d32cc4e668148" && applied == Path::new("<builtin>/889d32cc4e668148.compute.hlsl") {
+        4
     } else {
         1
     }
@@ -628,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_dispatch_x_divisor_only_matches_builtin_1ea7() {
+    fn builtin_dispatch_x_divisor_matches_repacked_builtins() {
         assert_eq!(
             builtin_dispatch_x_divisor(
                 "1ea7e2dbf731c8dc",
@@ -639,9 +641,25 @@ mod tests {
         );
         assert_eq!(
             builtin_dispatch_x_divisor(
+                "889d32cc4e668148",
+                "compute",
+                Path::new("<builtin>/889d32cc4e668148.compute.hlsl")
+            ),
+            4
+        );
+        assert_eq!(
+            builtin_dispatch_x_divisor(
                 "1ea7e2dbf731c8dc",
                 "compute",
                 Path::new("C:/custom/1ea7e2dbf731c8dc.compute.dxil")
+            ),
+            1
+        );
+        assert_eq!(
+            builtin_dispatch_x_divisor(
+                "889d32cc4e668148",
+                "compute",
+                Path::new("C:/custom/889d32cc4e668148.compute.dxil")
             ),
             1
         );
@@ -658,6 +676,14 @@ mod tests {
                 "1ea7e2dbf731c8dc",
                 "pixel",
                 Path::new("<builtin>/1ea7e2dbf731c8dc.compute.hlsl")
+            ),
+            1
+        );
+        assert_eq!(
+            builtin_dispatch_x_divisor(
+                "889d32cc4e668148",
+                "pixel",
+                Path::new("<builtin>/889d32cc4e668148.compute.hlsl")
             ),
             1
         );

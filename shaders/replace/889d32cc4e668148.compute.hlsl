@@ -13,6 +13,8 @@
 //    loads on i == last_v, replaces all in-loop mul 36 with += 36u induction, coalesces
 //    contiguous loads, hoists 2-valued damp/bend constants, and peels i = 1 + specializes
 //    uniform enable_bend (skipping buf_target rest loads on finite vertices when !enable_bend).
+// 5. Repacked to [numthreads(32, 1, 1)] so Wave32 utilizes all 32 lanes (4x occupancy vs 8-lane
+//    groups), paired with host `Dispatch(ceil(x / 4), 1, 1)`.
 
 cbuffer UserData : register(b0, space0) {
     uint4 ud[3];
@@ -97,12 +99,12 @@ static inline void add_packed_vel(
 }
 
 [WaveSize(32)]
-[numthreads(8, 1, 1)]
+[numthreads(32, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint table_base      = WaveReadLaneFirst(ud[1].x);
     uint override_dt_u12 = WaveReadLaneFirst(ud[1].y);
     uint inst_off        = WaveReadLaneFirst(ud[2].x * 336u);
-    uint strand_id       = (gid.x << 3u) + gtid.x;
+    uint strand_id       = (gid.x << 5u) + gtid.x;
 
     ByteAddressBuffer buf_inst = ResourceDescriptorHeap[rv_table_raw_slot(table_base, 672u)];
     uint hdr_slot = WaveReadLaneFirst(buf_inst.Load(inst_off + 288u) & 0x07FFFFFFu);

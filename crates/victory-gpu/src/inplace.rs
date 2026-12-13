@@ -742,11 +742,22 @@ pub fn title_memory_section_gone(section: usize) {
 
 /// Temporarily raises the calling thread's Windows priority to
 /// `THREAD_PRIORITY_HIGHEST` while holding [`VIEWS`] or `descriptor::VIEWS`
+/// Boosts the current thread to `THREAD_PRIORITY_HIGHEST` on Windows while held,
+/// restoring the prior priority on drop. Re-entrant via a thread-local nesting
+/// counter so outer remap scopes suppress inner `SetThreadPriority` drops.
+///
+/// Used around `inplace::VIEWS` write sections on CCD0+1 streaming threads (`+1` / `0`)
+/// so they are never preempted mid-write-lock by the 18 `HIGHEST` (`+2`) threads pinned
 /// exclusively on CCD0, preventing priority-inversion preemptions mid-lock or
 /// mid-`RtlReleaseSRWLockExclusive`.
 pub(crate) struct HighPriorityGuard {
     #[cfg(windows)]
     prev: Option<i32>,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static HIGH_PRIO_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 impl HighPriorityGuard {
@@ -759,16 +770,22 @@ impl HighPriorityGuard {
             };
             // Win32 `THREAD_PRIORITY_ERROR_RETURN` equals `LONG_MAX` (`i32::MAX`).
             const PRIORITY_ERROR: i32 = i32::MAX;
-            // SAFETY: valid pseudo-handle and plain Win32 priority query/set on the current thread.
-            let prev = unsafe {
-                let thread = GetCurrentThread();
-                let cur = GetThreadPriority(thread);
-                if cur != PRIORITY_ERROR && cur < THREAD_PRIORITY_HIGHEST {
-                    let _ = SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
-                    Some(cur)
-                } else {
-                    None
+            let depth = HIGH_PRIO_DEPTH.get();
+            HIGH_PRIO_DEPTH.set(depth + 1);
+            let prev = if depth == 0 {
+                // SAFETY: valid pseudo-handle and plain Win32 priority query/set on the current thread.
+                unsafe {
+                    let thread = GetCurrentThread();
+                    let cur = GetThreadPriority(thread);
+                    if cur != PRIORITY_ERROR && cur < THREAD_PRIORITY_HIGHEST {
+                        let _ = SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+                        Some(cur)
+                    } else {
+                        None
+                    }
                 }
+            } else {
+                None
             };
             Self { prev }
         }
@@ -781,11 +798,14 @@ impl Drop for HighPriorityGuard {
     #[inline]
     fn drop(&mut self) {
         #[cfg(windows)]
-        if let Some(prev) = self.prev {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-            // SAFETY: restoring prior thread priority saved in `enter()`.
-            unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), prev);
+        {
+            HIGH_PRIO_DEPTH.set(HIGH_PRIO_DEPTH.get().saturating_sub(1));
+            if let Some(prev) = self.prev {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                // SAFETY: restoring prior thread priority saved in outer `enter()`.
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), prev);
+                }
             }
         }
     }
@@ -1128,7 +1148,9 @@ pub(crate) fn replace_soft_views_batch(
                             if let Some(slot) = ALIASES.slot(peer_page, false) {
                                 slot.store(1, Ordering::Release);
                             }
-                            state.forget_pages.push(peer_page);
+                            if crate::soft::is_soft_page(peer_page) {
+                                state.forget_pages.push(peer_page);
+                            }
                         } else if before < 4 || after < 4 {
                             state.dirty_alias_keys.push(key);
                         }
@@ -1169,7 +1191,9 @@ pub(crate) fn replace_soft_views_batch(
                             if let Some(slot) = ALIASES.slot(peer_page, false) {
                                 slot.store(1, Ordering::Release);
                             }
-                            forget_pages.push(peer_page);
+                            if crate::soft::is_soft_page(peer_page) {
+                                forget_pages.push(peer_page);
+                            }
                         } else if after < 4 {
                             dirty_alias_keys.push(key);
                         }
@@ -1184,7 +1208,9 @@ pub(crate) fn replace_soft_views_batch(
                     if let Some(slot) = ALIASES.slot(page, false) {
                         slot.store(1, Ordering::Release);
                     }
-                    forget_pages.push(page);
+                    if crate::soft::is_soft_page(page) {
+                        forget_pages.push(page);
+                    }
                 }
             }
 
@@ -1327,14 +1353,18 @@ pub(crate) fn replace_soft_views_batch(
                         if let Some(slot) = ALIASES.slot(page, false) {
                             slot.store(1, Ordering::Release);
                         }
-                        s.forget_pages.push(page);
+                        if crate::soft::is_soft_page(page) {
+                            s.forget_pages.push(page);
+                        }
                     } else if shown_len >= 5 {
                         // Existing peers (>= 4 before this push) already hold `2` (`Many`) in `ALIASES`.
                         let page = page_at / K64;
                         if let Some(slot) = ALIASES.slot(page, false) {
                             slot.store(2, Ordering::Release);
                         }
-                        s.forget_pages.push(page);
+                        if crate::soft::is_soft_page(page) {
+                            s.forget_pages.push(page);
+                        }
                         if !crate::soft::any(page_at, page_at + K64) {
                             s.quiet_peer_keys.push(key);
                         }
@@ -1356,7 +1386,10 @@ pub(crate) fn replace_soft_views_batch(
                 for &key in &s.quiet_peer_keys {
                     if let Some(shown) = v.pages.get(&key) {
                         for &peer_addr in shown.iter() {
-                            s.forget_pages.push(peer_addr / K64);
+                            let page = peer_addr / K64;
+                            if crate::soft::is_soft_page(page) {
+                                s.forget_pages.push(page);
+                            }
                         }
                     }
                 }
@@ -1373,7 +1406,9 @@ pub(crate) fn replace_soft_views_batch(
                             if let Some(slot) = ALIASES.slot(page, false) {
                                 slot.store(encode_alias_from_shown(shown, peer_addr), Ordering::Release);
                             }
-                            s.forget_pages.push(page);
+                            if crate::soft::is_soft_page(page) {
+                                s.forget_pages.push(page);
+                            }
                         }
                     }
                 }
@@ -1383,7 +1418,6 @@ pub(crate) fn replace_soft_views_batch(
             let t_drop0 = panel.then(std::time::Instant::now);
             drop(v_guard);
             let t_drop_us = t_drop0.map_or(0, |t| t.elapsed().as_micros() as u64);
-            drop(_prio);
             let t_quiet0 = panel.then(std::time::Instant::now);
             let mut forget_n = 0usize;
             if !s.forget_pages.is_empty() {
@@ -1431,6 +1465,27 @@ pub(crate) fn replace_soft_views_batch(
     })
 }
 
+/// Scans lock-free `SHOWN_BITS`/`SHOWN_STARTS` to split 64 KiB block range `[from, to)`
+/// at registered view/gap boundaries and VAD start boundaries.
+fn push_lock_free_shown_range<T>(
+    from: usize,
+    to: usize,
+    out: &mut Vec<T>,
+    mut emit: impl FnMut(usize, usize, bool) -> T,
+) {
+    let mut cur = from;
+    let mut cur_in_view = SHOWN_BITS.is_page_set(cur);
+    for b in (from + 1)..to {
+        let in_view = SHOWN_BITS.is_page_set(b);
+        if in_view != cur_in_view || (in_view && SHOWN_STARTS.is_page_set(b)) {
+            out.push(emit(cur, b, cur_in_view));
+            cur = b;
+            cur_in_view = in_view;
+        }
+    }
+    out.push(emit(cur, to, cur_in_view));
+}
+
 /// Splits contiguous 64 KiB block ranges `[from, to)` along registered
 /// `inplace::VIEWS` VAD boundaries under a single `VIEWS.read()` lock,
 /// annotating every sub-range (including single-block ranges) with whether it
@@ -1452,20 +1507,9 @@ pub(crate) fn split_block_runs_by_views_annotated(runs: &[(usize, usize)], out: 
         && runs.iter().all(|&(_, to)| to <= SHOWN_MAX_PAGES)
     {
         for &(from, to) in runs {
-            if from >= to {
-                continue;
+            if from < to {
+                push_lock_free_shown_range(from, to, out, |a, b, in_view| (a, b, in_view));
             }
-            let mut cur = from;
-            let mut cur_in_view = SHOWN_BITS.is_page_set(cur);
-            for b in (from + 1)..to {
-                let in_view = SHOWN_BITS.is_page_set(b);
-                if in_view != cur_in_view || (in_view && SHOWN_STARTS.is_page_set(b)) {
-                    out.push((cur, b, cur_in_view));
-                    cur = b;
-                    cur_in_view = in_view;
-                }
-            }
-            out.push((cur, to, cur_in_view));
         }
         return;
     }
@@ -1516,8 +1560,13 @@ pub(crate) fn split_block_range_by_views(from: usize, to: usize) -> Vec<(usize, 
     if from >= to {
         return Vec::new();
     }
-    if to - from <= 1 {
+    if to - from <= 1 || SHOWN_VIEW_COUNT.load(Ordering::Acquire) == 0 {
         return vec![(from, to)];
+    }
+    if SHOWN_SUBPAGE_VIEWS.load(Ordering::Acquire) == 0 && to <= SHOWN_MAX_PAGES {
+        let mut out = Vec::new();
+        push_lock_free_shown_range(from, to, &mut out, |a, b, _| (a, b));
+        return out;
     }
     let v = views();
     if v.views.is_empty() {
@@ -3623,6 +3672,10 @@ pub(crate) mod tests {
         let mut split = Vec::new();
         split_block_runs_by_views_annotated(&[(p0, p0 + 8)], &mut split);
         assert_eq!(split, vec![(p0, p0 + 6, true), (p0 + 6, p0 + 8, false)]);
+        assert_eq!(
+            split_block_range_by_views(p0, p0 + 8),
+            vec![(p0, p0 + 6), (p0 + 6, p0 + 8)]
+        );
 
         // Partial middle unmap splits into [p0, p0+2) and [p0+4, p0+6) without flickering fragments.
         replace_soft_views_batch(&[(base + 2 * K64, 2 * K64)], &[]);
@@ -3639,6 +3692,10 @@ pub(crate) mod tests {
             split,
             vec![(p0, p0 + 2, true), (p0 + 2, p0 + 4, false), (p0 + 4, p0 + 6, true)]
         );
+        assert_eq!(
+            split_block_range_by_views(p0, p0 + 6),
+            vec![(p0, p0 + 2), (p0 + 2, p0 + 4), (p0 + 4, p0 + 6)]
+        );
 
         // Overwrite existing start key with shorter view, then test adjacent distinct VADs.
         title_memory_view(base, K64, section, 10 * K64 as u64);
@@ -3654,6 +3711,10 @@ pub(crate) mod tests {
         title_memory_view(base + K64, K64, section, K64 as u64);
         split_block_runs_by_views_annotated(&[(p0, p0 + 2)], &mut split);
         assert_eq!(split, vec![(p0, p0 + 1, true), (p0 + 1, p0 + 2, true)]);
+        assert_eq!(
+            split_block_range_by_views(p0, p0 + 2),
+            vec![(p0, p0 + 1), (p0 + 1, p0 + 2)]
+        );
         views_gone(base, 2 * K64);
         assert_eq!(shown_bytes(base, 2 * K64), None);
     }

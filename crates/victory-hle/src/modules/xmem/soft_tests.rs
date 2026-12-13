@@ -1343,3 +1343,50 @@ fn told_mapped_batch_waits_only_for_matching_active_mapping_slice_and_wakes() {
     drop(active);
     handle.join().unwrap();
 }
+
+#[test]
+fn map_now_contention_parks_without_epoch_thrash_and_wakes_on_busy_clear() {
+    if off() {
+        return;
+    }
+    let _alone = alone();
+    let _aside = Aside::of(2);
+    let pages = allocate(1);
+    let cpu = reserve(1);
+    scatter(cpu, &pages);
+    let shard = table_shard_index(cpu);
+    let before_epoch = TABLES[shard].epoch.load(Ordering::Acquire);
+
+    // Hold `Entry::busy = true` via `ClearAddedBusy` so a concurrent `map_now()` parks cleanly on `BUSY_WAIT`.
+    {
+        let table = table_shard(shard);
+        let e = table.get(&cpu).expect("scattered page must exist in soft table");
+        assert!(!e.busy.swap(true, Ordering::SeqCst));
+        TABLES[shard].busy_count.fetch_add(1, Ordering::AcqRel);
+    }
+    let busy_guard = ClearAddedBusy(vec![cpu]);
+
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_tx = done.clone();
+    let worker = std::thread::spawn(move || {
+        let mapped = map_now(cpu, false);
+        done_tx.store(true, Ordering::Release);
+        mapped
+    });
+
+    assert!(within(|| BUSY_WAITERS.load(Ordering::Acquire) > 0), "map_now must park on BUSY_WAIT");
+    let wait_epoch = TABLES[shard].epoch.load(Ordering::Acquire);
+    assert_eq!(
+        wait_epoch, before_epoch,
+        "contended map_now wait must not bump shard epoch"
+    );
+
+    drop(busy_guard);
+    assert!(worker.join().unwrap());
+    assert!(done.load(Ordering::Acquire));
+    assert_eq!(TABLES[shard].busy_count.load(Ordering::Acquire), 0);
+
+    scatter(cpu, &[0]);
+    settled();
+    assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+}

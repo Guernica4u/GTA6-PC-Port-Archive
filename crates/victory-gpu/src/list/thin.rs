@@ -556,11 +556,14 @@ pub(crate) enum Cost {
     Mapping,
     ReadBack,
     Windows,
+    Views,
+    Dynamic,
+    PlacedSpans,
 }
 
 /// Per [`Cost`]: since the last line, times and microseconds, and the
 /// longest.
-static COSTS: [[AtomicU64; 3]; 11] = [const { [const { AtomicU64::new(0) }; 3] }; 11];
+static COSTS: [[AtomicU64; 3]; 14] = [const { [const { AtomicU64::new(0) }; 3] }; 14];
 
 /// `m` locked, the wait timed as `cost` on a translating thread when it is
 /// taken by another ([`timed`]; nothing is timed when it is free).
@@ -587,7 +590,18 @@ impl Drop for Timed {
             c[0].fetch_add(1, Relaxed);
             c[1].fetch_add(us, Relaxed);
             c[2].fetch_max(us, Relaxed);
-            if matches!(cost, Cost::Lock | Cost::TextureQueue | Cost::Slot | Cost::Placed | Cost::Mapping | Cost::Windows) {
+            if matches!(
+                cost,
+                Cost::Lock
+                    | Cost::TextureQueue
+                    | Cost::Slot
+                    | Cost::Placed
+                    | Cost::Mapping
+                    | Cost::Windows
+                    | Cost::Views
+                    | Cost::Dynamic
+                    | Cost::PlacedSpans
+            ) {
                 WAITED.set(WAITED.get() + us);
             }
         }
@@ -716,7 +730,7 @@ pub(crate) fn queue_not_taken(site: usize) {
 
 /// The costs' part of the line, per frame.
 fn costs_line(frames: f64) -> String {
-    const NAMES: [&str; 11] = [
+    const NAMES: [&str; 14] = [
         "textures made",
         "buffers made",
         "staging",
@@ -728,6 +742,9 @@ fn costs_line(frames: f64) -> String {
         "mapping lock waits",
         "read-back buffers made",
         "windows map lock waits (shadow LOOSE)",
+        "views table lock waits",
+        "dynamic descriptor lock waits",
+        "placed spans lock waits",
     ];
     let mut out = String::new();
     for (name, c) in NAMES.iter().zip(&COSTS) {

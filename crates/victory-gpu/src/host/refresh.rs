@@ -1897,7 +1897,8 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
                         offset += n;
                         continue;
                     }
-                    if n <= (512 << 10) {
+                    let piece_limit = if is_mapped { 4 << 20 } else { 512 << 10 };
+                    if n <= piece_limit {
                         read_pieces(at, to, n);
                         offset += n;
                         continue;
@@ -1986,6 +1987,24 @@ pub(super) fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
             return;
         }
         if !read(at as *const u8, to, n) {
+            if !crate::soft::any(at, at + n) {
+                let whole_hole = match crate::watch::query_region_addr(at) {
+                    None => true,
+                    Some(region) => {
+                        let reg_end = region.allocation_base.saturating_add(region.region_size);
+                        let is_placeholder = region.region_type & crate::watch::REGION_PLACEHOLDER != 0;
+                        let is_uncommitted_private =
+                            region.region_type & crate::watch::REGION_PRIVATE != 0 && region.commit_size == 0;
+                        reg_end >= at.saturating_add(n) && (is_placeholder || is_uncommitted_private)
+                    }
+                };
+                if whole_hole {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+                    zero(to, n);
+                    return;
+                }
+            }
             for_pieces(at, n, 4 << 10, |at, n| {
                 let to = dst.wrapping_add(at - src as usize);
                 if !read(at as *const u8, to, n) {

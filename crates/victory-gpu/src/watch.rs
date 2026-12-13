@@ -4418,9 +4418,11 @@ fn open_fault_run_shared(g: &Guards, block: usize, max_end: usize) -> Vec<(usize
         if !aliased_map.is_empty() {
             let one = open_one_view();
             let here = blocks_to_unguard.len();
+            let total_others: usize = aliased_map.iter().map(|(_, others)| others.len()).sum();
+            let mut all_others = Vec::with_capacity(total_others);
             for (b, others) in aliased_map {
                 g.aliased.remove(b);
-                crate::soft::view_opened_blocks(&others);
+                all_others.extend_from_slice(&others);
                 for other in others {
                     if one {
                         g.clean.remove(other);
@@ -4432,6 +4434,11 @@ fn open_fault_run_shared(g: &Guards, block: usize, max_end: usize) -> Vec<(usize
                         blocks_to_unguard.push(other);
                     }
                 }
+            }
+            if !all_others.is_empty() {
+                all_others.sort_unstable();
+                all_others.dedup();
+                crate::soft::view_opened_blocks(&all_others);
             }
             #[cfg(feature = "diagnostics")]
             ALIASES[1].fetch_add(
@@ -9973,6 +9980,7 @@ pub fn title_memory_soft_remapped_batch(
     if unmapped_runs.is_empty() && views.is_empty() {
         return;
     }
+    let _prio = crate::inplace::HighPriorityGuard::enter();
     let _stall = crate::StallProbe::begin("soft_remapped_batch", unmapped_runs.len(), views.len());
     let mut sub_t0 = crate::panel_log_enabled().then(std::time::Instant::now);
     let mut t_pre_us = 0u64;

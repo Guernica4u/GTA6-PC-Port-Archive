@@ -889,30 +889,42 @@ fn dyn_release_queue() -> &'static std::sync::Arc<DynReleaseQueue> {
             pending: AtomicU64::new(0),
         });
         let q = queue.clone();
-        let _ = std::thread::Builder::new().name("victory-dyn-release".into()).spawn(move || loop {
-            let job = {
-                let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                while jobs.is_empty() {
-                    jobs = q.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
-                }
-                jobs.pop_front()
-            };
-            if let Some(job) = job {
-                match job {
-                    DynReleaseJob::Slots { mut nulled, dynamic, held } => {
-                        crate::descriptor::null_dynamic_batch(&mut nulled);
-                        crate::descriptor::release_dynamic_batch(&dynamic);
-                        if !held.0.is_empty() {
-                            crate::host::retire(held.0);
+        let _ = std::thread::Builder::new().name("victory-dyn-release".into()).spawn(move || {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                // SAFETY: raises this worker thread's own priority so it is never
+                // preempted while releasing dynamic descriptor chunks or sweeping slots.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                crate::cores::keep_on_other_cores("victory-dyn-release");
+            }
+            loop {
+                let job = {
+                    let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    while jobs.is_empty() {
+                        jobs = q.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                    }
+                    jobs.pop_front()
+                };
+                if let Some(job) = job {
+                    match job {
+                        DynReleaseJob::Slots { mut nulled, dynamic, held } => {
+                            crate::descriptor::null_dynamic_batch(&mut nulled);
+                            crate::descriptor::release_dynamic_batch(&dynamic);
+                            if !held.0.is_empty() {
+                                crate::host::retire(held.0);
+                            }
+                            recycle_flight_scratch(nulled, dynamic);
                         }
-                        recycle_flight_scratch(nulled, dynamic);
+                        DynReleaseJob::Fence(signal) => {
+                            *signal.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                            signal.1.notify_all();
+                        }
                     }
-                    DynReleaseJob::Fence(signal) => {
-                        *signal.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                        signal.1.notify_all();
-                    }
+                    q.pending.fetch_sub(1, Ordering::Release);
                 }
-                q.pending.fetch_sub(1, Ordering::Release);
             }
         });
         queue

@@ -851,6 +851,7 @@ struct PresentWorker {
 struct PresentWorkerState {
     pending: Option<Box<dyn FnOnce() + Send>>,
     busy: bool,
+    in_present: bool,
     present_gen: u64,
     bypassed_gen: u64,
 }
@@ -861,6 +862,7 @@ impl PresentWorker {
             state: Mutex::new(PresentWorkerState {
                 pending: None,
                 busy: false,
+                in_present: false,
                 present_gen: 0,
                 bypassed_gen: 0,
             }),
@@ -877,6 +879,7 @@ impl PresentWorker {
         st.present_gen = st.present_gen.wrapping_add(1);
         st.pending = Some(job);
         st.busy = true;
+        st.in_present = false;
         drop(st);
         self.has_work.notify_one();
     }
@@ -902,8 +905,13 @@ impl PresentWorker {
             return false;
         }
         let began = std::time::Instant::now();
-        let deadline = began + max_wait;
+        let normal_deadline = began + max_wait;
+        let wakeup_deadline = began + max_wait.max(std::time::Duration::from_millis(2));
         while st.busy {
+            // While `Present(N)` is still queued before `victory-present` picks it up,
+            // wait up to `wakeup_deadline` (2 ms safety cap) so Frame N+1 does not cut ahead
+            // of Frame N in DXGI queue order. Once in flight, bypass at `normal_deadline`.
+            let deadline = if st.in_present { normal_deadline } else { wakeup_deadline };
             let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 st.bypassed_gen = st.present_gen;
                 PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -911,7 +919,7 @@ impl PresentWorker {
             };
             let (guard, res) = self.idle.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
             st = guard;
-            if res.timed_out() && st.busy {
+            if res.timed_out() && st.busy && std::time::Instant::now() >= if st.in_present { normal_deadline } else { wakeup_deadline } {
                 st.bypassed_gen = st.present_gen;
                 PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 return false;
@@ -931,6 +939,7 @@ impl PresentWorker {
             fn drop(&mut self) {
                 let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.busy = false;
+                st.in_present = false;
                 drop(st);
                 self.0.idle.notify_all();
             }
@@ -946,15 +955,18 @@ fn present_worker() -> Option<&'static PresentWorker> {
     *PRESENT_WORKER.get_or_init(|| {
         let w: &'static PresentWorker = Box::leak(Box::new(PresentWorker::new()));
         match std::thread::Builder::new().name("victory-present".into()).spawn(move || {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
             // SAFETY: this thread's own priority.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             crate::cores::keep_on_other_cores("victory-present");
             loop {
                 let job = {
                     let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if let Some(job) = st.pending.take() {
+                            st.in_present = true;
                             break job;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -962,6 +974,7 @@ fn present_worker() -> Option<&'static PresentWorker> {
                         st = w.has_work.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                 };
+                w.idle.notify_all();
                 #[cfg(feature = "diagnostics")]
                 crate::diag_state::set_present(crate::diag_state::WorkerBusyState::Active);
                 w.run_one(job);
@@ -2362,7 +2375,11 @@ mod tests {
                         }
                         st = w_bg.has_work.wait(st).unwrap();
                     }
-                    st.pending.take().unwrap()
+                    st.in_present = true;
+                    let job = st.pending.take().unwrap();
+                    drop(st);
+                    w_bg.idle.notify_all();
+                    job
                 };
                 w_bg.run_one(job);
             }
@@ -2403,5 +2420,56 @@ mod tests {
         stop.store(true, Ordering::Release);
         w.has_work.notify_all();
         let _ = bg.join();
+    }
+
+    #[test]
+    fn present_worker_waits_for_queued_present_past_short_budget_before_entering_present() {
+        use super::{Ordering, PresentWorker};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let w = PresentWorker::new();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_job = ran.clone();
+
+        // Enqueue a job with no worker popping it yet (`in_present == false`).
+        w.start_fn(Box::new(move || {
+            ran_job.store(true, Ordering::Release);
+        }));
+
+        // Waiting with `max_wait = 50 us` while `!in_present` must NOT bypass at 50 us;
+        // it must wait up to `wakeup_deadline` (~2 ms safety cap) before timing out.
+        let t0 = Instant::now();
+        assert!(!w.wait_idle_timeout(Duration::from_micros(50)));
+        assert!(t0.elapsed() >= Duration::from_millis(1));
+        assert!(!ran.load(Ordering::Acquire));
+
+        // Now pop and run the queued job manually.
+        let job = {
+            let mut st = w.state.lock().unwrap();
+            st.in_present = true;
+            let job = st.pending.take().unwrap();
+            drop(st);
+            w.idle.notify_all();
+            job
+        };
+        w.run_one(job);
+        assert!(ran.load(Ordering::Acquire));
+
+        // Subsequent job finishes cleanly and clears `bypassed_gen` / `in_present`.
+        let next_ran = Arc::new(AtomicBool::new(false));
+        let next_ran_job = next_ran.clone();
+        w.start_fn(Box::new(move || {
+            next_ran_job.store(true, Ordering::Release);
+        }));
+        let job2 = {
+            let mut st = w.state.lock().unwrap();
+            st.in_present = true;
+            st.pending.take().unwrap()
+        };
+        w.run_one(job2);
+        assert!(w.wait_idle_timeout(Duration::from_millis(500)));
+        assert!(next_ran.load(Ordering::Acquire));
     }
 }

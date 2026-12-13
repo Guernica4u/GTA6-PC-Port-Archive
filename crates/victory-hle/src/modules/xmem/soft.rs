@@ -586,7 +586,7 @@ fn settle_ahead_items(items: impl IntoIterator<Item = (usize, Option<(usize, usi
     }
     asked.sort_unstable();
     asked.dedup();
-    if asked.len() > 64 {
+    if asked.len() > 16 {
         let mut queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
         let push_n = asked.len() / 2;
         for &at in &asked[asked.len() - push_n..] {
@@ -595,7 +595,7 @@ fn settle_ahead_items(items: impl IntoIterator<Item = (usize, Option<(usize, usi
         let wake = queue.sleeping > 0;
         drop(queue);
         if wake {
-            BESIDE.1.notify_one();
+            BESIDE.1.notify_all();
         }
     }
     for &at in &asked {
@@ -770,29 +770,17 @@ fn beside(unmap: &[usize], map: &[usize]) {
                         let mut queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if !queue.urgent_unmap.is_empty() {
-                                if BG_UNMAP_IN_FLIGHT.load(Ordering::SeqCst) == 0 {
-                                    let at = queue.urgent_unmap.pop_front().unwrap();
-                                    break (at, WorkKind::UrgentUnmap, Some(BgUnmapGuard::enter()));
-                                }
-                                queue.sleeping += 1;
-                                BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
-                                let (g, _) = BESIDE
-                                    .1
-                                    .wait_timeout(queue, std::time::Duration::from_micros(250))
-                                    .unwrap_or_else(|e| e.into_inner());
-                                queue = g;
-                                queue.sleeping -= 1;
-                                BESIDE_SLEEPING.fetch_sub(1, Ordering::Relaxed);
-                                continue;
+                                let at = queue.urgent_unmap.pop_front().unwrap();
+                                break (at, WorkKind::UrgentUnmap, Some(BgUnmapGuard::enter()));
                             }
                             if !queue.unmap.is_empty() {
                                 let qlen = queue.unmap.len();
                                 BESIDE_SLEEPING.fetch_add(1, Ordering::SeqCst);
                                 let bg_busy = BG_UNMAP_IN_FLIGHT.load(Ordering::SeqCst) > 0;
-                                let fg_vp = victory_gpu::watch_vp_active() && (bg_busy || qlen < 32);
+                                let fg_vp = victory_gpu::watch_vp_active() && (bg_busy || qlen < 512);
                                 let fault_pause = FAULT_IN_FLIGHT.load(Ordering::SeqCst) > 0
-                                    && (bg_busy || qlen < 64);
-                                let cap_serial = cfg!(not(test)) && bg_busy && qlen < 128;
+                                    && (bg_busy || qlen < 512);
+                                let cap_serial = cfg!(not(test)) && bg_busy && qlen < 32;
                                 if fg_vp || fault_pause || cap_serial {
                                     queue.sleeping += 1;
                                     let (g, _) = BESIDE
@@ -1172,6 +1160,7 @@ fn apply_aside_under_physical(
             send += 1;
         }
         let shard_pages: Vec<(usize, usize)> = by_shard[si..send].iter().map(|&(_, idx)| (shard, last[idx].0)).collect();
+        let shard_removed_start = soft_removed.len();
         let mut table = free_of_shard(shard, &shard_pages);
         let mut shard_leaves: Vec<(usize, Slice)> = Vec::new();
         CHANGING.set(true);
@@ -1179,6 +1168,7 @@ fn apply_aside_under_physical(
             let (at, _, ref want) = last[idx];
             let was_view = gone.binary_search_by_key(&at, |g| g.0).ok();
             let mut own = physical.holes.remove(&at) == Some(PAGE);
+            let mut removed_pushed = false;
             let old = match table.entry(at) {
                 std::collections::btree_map::Entry::Occupied(mut occ) => {
                     let same = {
@@ -1198,8 +1188,8 @@ fn apply_aside_under_physical(
                         let e = occ.get();
                         own |= e.own.load(Ordering::Acquire);
                         if e.mapped {
-                            victory_gpu::title_memory_soft_clear_bit(at);
                             soft_removed.push(at);
+                            removed_pushed = true;
                             shard_leaves.push((at, e.slice.clone()));
                             own = false;
                         }
@@ -1264,14 +1254,16 @@ fn apply_aside_under_physical(
             }
             if want.is_some() {
                 soft_added.push(at);
-            } else {
-                victory_gpu::title_memory_soft_clear_bit(at);
+            } else if !removed_pushed {
                 soft_removed.push(at);
             }
             changed.push((at, old, want.clone()));
         }
         if !table.is_empty() {
             ANY.store(true, Ordering::Release);
+        }
+        if soft_removed.len() > shard_removed_start {
+            victory_gpu::title_memory_soft_clear_bits_batch(&soft_removed[shard_removed_start..]);
         }
         CHANGING.set(false);
         drop(table);
@@ -1354,7 +1346,7 @@ fn finish_apply_aside(tail: AsideTail, panel: bool) -> (Vec<usize>, Vec<usize>, 
         *t = std::time::Instant::now();
     }
     if !need_settle.is_empty() {
-        if need_settle.len() > 64 {
+        if need_settle.len() > 16 {
             let mut queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
             let push_n = need_settle.len() / 2;
             for &at in &need_settle[need_settle.len() - push_n..] {
@@ -1363,7 +1355,7 @@ fn finish_apply_aside(tail: AsideTail, panel: bool) -> (Vec<usize>, Vec<usize>, 
             let wake = queue.sleeping > 0;
             drop(queue);
             if wake {
-                BESIDE.1.notify_one();
+                BESIDE.1.notify_all();
             }
         }
         for &at in &need_settle {
@@ -1461,8 +1453,8 @@ impl Slow {
         Slow { since: std::time::Instant::now(), said: false, what }
     }
 
-    /// Gives the other thread a turn.
-    fn turn(&mut self, at: usize) {
+    /// Logs once if waiting has exceeded 100 ms.
+    fn check(&mut self, at: usize) {
         if !self.said && self.since.elapsed().as_millis() >= 100 {
             self.said = true;
             let n = SLOW.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1474,7 +1466,59 @@ impl Slow {
                 self.what
             );
         }
+    }
+
+    /// Gives the other thread a turn.
+    fn turn(&mut self, at: usize) {
+        self.check(at);
         std::thread::yield_now();
+    }
+}
+
+static BUSY_WAIT: (std::sync::Mutex<()>, std::sync::Condvar) =
+    (std::sync::Mutex::new(()), std::sync::Condvar::new());
+static BUSY_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct BusyWaiterGuard;
+
+impl BusyWaiterGuard {
+    fn enter() -> Self {
+        BUSY_WAITERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for BusyWaiterGuard {
+    fn drop(&mut self) {
+        BUSY_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+fn notify_busy_cleared() {
+    if BUSY_WAITERS.load(Ordering::SeqCst) != 0 {
+        let _g = BUSY_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+        BUSY_WAIT.1.notify_all();
+    }
+}
+
+/// Parks the caller on [`BUSY_WAIT`] until `page`'s `Entry::busy` bit clears
+/// or 10 ms elapses, eliminating `yield_now()` + `RwLock::write()` spin thrashing.
+#[inline]
+fn wait_while_entry_busy(shard: usize, page: usize) {
+    let wg = BUSY_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+    let _waiter = BusyWaiterGuard::enter();
+    let still_busy = {
+        let table = table_shard(shard);
+        table
+            .get(&page)
+            .is_some_and(|e| !e.mapped && e.busy.load(Ordering::SeqCst))
+    };
+    if still_busy {
+        let _ = BUSY_WAIT
+            .1
+            .wait_timeout(wg, std::time::Duration::from_millis(10))
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1491,7 +1535,8 @@ fn free_of_shard(shard: usize, pages: &[(usize, usize)]) -> TableMut {
             return table;
         };
         drop(table);
-        slow.turn(busy);
+        slow.check(busy);
+        wait_while_entry_busy(shard, busy);
     }
 }
 
@@ -2634,25 +2679,32 @@ fn map_now(page: usize, write: bool) -> bool {
     let mut slow = Slow::new("the mapping of a page");
     let shard = table_shard_index(page);
     let (slice, mut own, mut mapping) = loop {
-        let mut table = table_shard_mut(shard);
-        let Some(e) = table.get_mut(&page) else {
+        let table = table_shard(shard);
+        let Some(e) = table.get(&page) else {
             return false;
         };
         if e.mapped {
             return true;
         }
         if !e.busy.load(Ordering::Acquire) {
-            e.busy.store(true, Ordering::Release);
-            e.mapping.store(true, Ordering::Release);
-            TABLES[shard].busy_count.fetch_add(1, Ordering::Release);
-            break (
-                e.slice.clone(),
-                e.own.load(Ordering::Acquire),
-                Mapping { page, done: false },
-            );
+            TABLES[shard].busy_count.fetch_add(1, Ordering::AcqRel);
+            if e.busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::Acquire)
+                .is_ok()
+            {
+                e.mapping.store(true, Ordering::Release);
+                break (
+                    e.slice.clone(),
+                    e.own.load(Ordering::Acquire),
+                    Mapping { page, done: false },
+                );
+            }
+            TABLES[shard].busy_count.fetch_sub(1, Ordering::Release);
+            continue;
         }
         drop(table);
-        slow.turn(page);
+        slow.check(page);
+        wait_while_entry_busy(shard, page);
     };
     // A view before it that could not be unmapped: once more.
     if LEAVES.load(Ordering::Acquire) != 0 && leaving().views.get(&page).is_some_and(|left| left.stays) {
@@ -2706,6 +2758,7 @@ impl Drop for ClearAddedBusy {
         if self.0.is_empty() {
             return;
         }
+        let mut cleared_any = false;
         let mut cur_shard: Option<(usize, std::sync::RwLockReadGuard<'static, BTreeMap<usize, Entry>>)> = None;
         for &at in &self.0 {
             let shard = table_shard_index(at);
@@ -2718,10 +2771,15 @@ impl Drop for ClearAddedBusy {
                 }
             };
             if let Some(e) = table.get(&at)
-                && e.busy.swap(false, Ordering::AcqRel)
+                && e.busy.swap(false, Ordering::SeqCst)
             {
                 TABLES[shard].busy_count.fetch_sub(1, Ordering::AcqRel);
+                cleared_any = true;
             }
+        }
+        drop(cur_shard);
+        if cleared_any {
+            notify_busy_cleared();
         }
     }
 }
@@ -2738,16 +2796,25 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         CHANGING.set(false);
         let shard = table_shard_index(self.page);
-        let mut table = table_shard_mut(shard);
-        if let Some(e) = table.get_mut(&self.page) {
-            e.mapping.store(false, Ordering::Release);
-            if e.busy.swap(false, Ordering::AcqRel) {
-                TABLES[shard].busy_count.fetch_sub(1, Ordering::AcqRel);
+        let cleared_busy = {
+            let mut table = table_shard_mut(shard);
+            if let Some(e) = table.get_mut(&self.page) {
+                e.mapping.store(false, Ordering::Release);
+                let was_busy = e.busy.swap(false, Ordering::SeqCst);
+                if was_busy {
+                    TABLES[shard].busy_count.fetch_sub(1, Ordering::AcqRel);
+                }
+                if self.done {
+                    e.mapped = true;
+                    e.own.store(true, Ordering::Release);
+                }
+                was_busy
+            } else {
+                false
             }
-            if self.done {
-                e.mapped = true;
-                e.own.store(true, Ordering::Release);
-            }
+        };
+        if cleared_busy {
+            notify_busy_cleared();
         }
     }
 }

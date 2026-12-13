@@ -3475,7 +3475,9 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize);
+            let taken = crate::list::thin::locked(&host.next, crate::list::thin::Cost::Dynamic)
+                .1
+                .get((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -4022,7 +4024,7 @@ impl HostHeap {
         if whole == 0 || self.free.load(Relaxed) < CHUNK * 4 {
             return None;
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         let (cursors, taken) = &mut *guard;
         if cursors[lane] == u32::MAX {
             cursors[lane] = (u64::from(self.dynamic) * lane as u64 / LANES as u64) as u32;
@@ -4044,7 +4046,7 @@ impl HostHeap {
         if out.fetch_sub(n, AcqRel) != n {
             return;
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         if (c as usize) < (self.dynamic / CHUNK) as usize {
             let given = guard.1.clear_chunk(c as usize);
             self.free.fetch_add(given, Relaxed);
@@ -4091,7 +4093,7 @@ impl HostHeap {
             crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
             return Some(first);
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         let (cursors, taken) = &mut *guard;
         // A lane starts its own part of the slots (the first at 0).
         if cursors[lane] == u32::MAX {
@@ -4256,7 +4258,7 @@ impl HostHeap {
             return false;
         }
         let slot_ranges: Vec<(u64, u64)> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = crate::list::thin::locked(&self.placed, crate::list::thin::Cost::PlacedSpans);
             slots
                 .iter()
                 .filter_map(|&slot| {
@@ -4434,7 +4436,7 @@ impl HostHeap {
         }
         join(&mut ranges);
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = crate::list::thin::locked(&self.placed, crate::list::thin::Cost::PlacedSpans);
             ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
         };
         slots.sort_unstable();
@@ -4458,7 +4460,7 @@ impl HostHeap {
             return 0;
         }
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = crate::list::thin::locked(&self.placed, crate::list::thin::Cost::PlacedSpans);
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
         slots.sort_unstable();
@@ -4496,7 +4498,7 @@ impl HostHeap {
     fn slots_written_under(&self, ranges: &[(u64, u64)], frame: u64, due: bool) -> [usize; 3] {
         use std::sync::atomic::Ordering::Relaxed;
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = crate::list::thin::locked(&self.placed, crate::list::thin::Cost::PlacedSpans);
             ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
         };
         slots.sort_unstable();
@@ -4603,7 +4605,7 @@ impl HostHeap {
             return 0;
         }
         let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = crate::list::thin::locked(&self.placed, crate::list::thin::Cost::PlacedSpans);
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
         slots.sort_unstable();
@@ -4655,7 +4657,7 @@ impl HostHeap {
             return 0;
         }
         let slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let placed = crate::list::thin::locked(&self.placed, crate::list::thin::Cost::PlacedSpans);
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
         let mut remade = 0;
@@ -5961,7 +5963,7 @@ impl HostHeap {
         } else {
             use std::sync::atomic::Ordering::Relaxed;
             bump(&SPANS_QUICK[1], 3);
-            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let mut placed = crate::list::thin::locked(&self.placed, crate::list::thin::Cost::PlacedSpans);
             let span = placed_view.and_then(|(resource, start, first, held)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
             });
@@ -6063,7 +6065,7 @@ impl HostHeap {
             bump(&SPANS_QUICK[0], 2);
         } else {
             bump(&SPANS_QUICK[1], 3);
-            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let mut placed = crate::list::thin::locked(&self.placed, crate::list::thin::Cost::PlacedSpans);
             placed.forget(index);
             self.spanned.remove(index);
         }
@@ -6099,7 +6101,7 @@ impl HostHeap {
         if (at as usize) >= end {
             return;
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         let given = guard.1.clear_range(at as usize, end);
         if given > 0 {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
@@ -6139,7 +6141,9 @@ impl HostHeap {
             return;
         }
         let whole_chunks = (self.dynamic / CHUNK) as usize;
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(windows)]
+        let _prio = crate::inplace::HighPriorityGuard::enter();
+        let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         let mut total_given = 0u32;
         for c in freed_chunks {
             if (c as usize) < whole_chunks {
@@ -6153,6 +6157,7 @@ impl HostHeap {
             self.free.fetch_add(total_given, Relaxed);
             self.too_long.store(u32::MAX, Relaxed);
         }
+        drop(guard);
     }
 
     /// Sweeps currently-free dynamic descriptor slots (`index >= self.count`)
@@ -6198,13 +6203,16 @@ impl HostHeap {
             // concurrent `dynamic()` / `take_chunk()` calls cannot allocate
             // them while we null their descriptors and swap out `self.kept`.
             let runs = {
-                let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(windows)]
+                let _prio = crate::inplace::HighPriorityGuard::enter();
+                let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
                 let (runs, claimed) = guard.1.claim_free_runs_in(win_start, win_end, |rel| {
                     !self.kept[base + rel].load(Ordering::Acquire).is_null()
                 });
                 if claimed != 0 {
                     self.free.fetch_sub(claimed, Ordering::Relaxed);
                 }
+                drop(guard);
                 runs
             };
             if runs.is_empty() {
@@ -6269,7 +6277,9 @@ impl HostHeap {
                 }
             }
             {
-                let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(windows)]
+                let _prio = crate::inplace::HighPriorityGuard::enter();
+                let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
                 let mut given = 0u32;
                 for (rel_start, run_len) in runs {
                     given = given.saturating_add(guard.1.clear_range(rel_start, rel_start + run_len));
@@ -6278,6 +6288,7 @@ impl HostHeap {
                     self.free.fetch_add(given, Ordering::Relaxed);
                     self.too_long.store(u32::MAX, Ordering::Relaxed);
                 }
+                drop(guard);
             }
             win_start = win_end;
         }
