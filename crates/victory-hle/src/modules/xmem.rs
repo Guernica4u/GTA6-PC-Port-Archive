@@ -176,6 +176,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let _stall = victory_gpu::StallProbe::begin("xmem_virt_alloc", size, kind as usize);
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -243,6 +244,9 @@ pub extern "system" fn XMemVirtualAlloc(
     let early = if low_heap {
         take_low_window(size, requirements.Alignment)
     } else {
+        if !base.is_null() && !placeholder && (kind & MEM_COMMIT != 0) {
+            victory_gpu::title_memory_allocated(base as usize, size);
+        }
         std::ptr::null_mut()
     };
     let at = if !early.is_null() {
@@ -897,8 +901,22 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
-        // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.handle) };
+        if !self.handle.is_null() {
+            // SAFETY: our handle; views keep the section alive on their own.
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+}
+
+#[cfg(test)]
+impl Section {
+    fn dummy_for_test() -> Self {
+        Self {
+            handle: std::ptr::null_mut(),
+            pages: 128,
+            window: std::sync::OnceLock::new(),
+            committed: (0..2).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        }
     }
 }
 
@@ -953,67 +971,584 @@ struct Pages {
     pages: HashMap<usize, Slice>,
 }
 
-/// Where the title sees its pages: [`Physical::views`] the other way.
-/// Locked apart from them, and only for a moment ([`PAGES`]).
-#[derive(Default)]
-struct Shown {
-    /// The addresses that show a page, by the page's section and index.
-    /// Views of more than [`SHORT`] pages are in `long`.
-    pages: HashMap<(usize, usize), Vec<usize>>,
-    /// Address, bytes, section, first page.
-    long: Vec<(usize, usize, usize, usize)>,
+/// Compact inline-2 address list for `Shown::pages` with 3-tier `Inline`/`Heap`/`Large`
+/// storage so hot shared physical pages (`> 64` views) get `O(1)` lookup & removal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SmallAddrs {
+    Inline([usize; 2], u8),
+    Heap(Vec<usize>),
+    Large(std::collections::HashSet<usize, std::hash::BuildHasherDefault<PageHash>>),
 }
 
-/// Pages of a view noted page by page in [`Shown::pages`].
-const SHORT: usize = 64;
-
-/// Taken after [`PHYSICAL`] where both are.
-static SHOWN: LazyLock<RwLock<Shown>> = LazyLock::new(Default::default);
-
-fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
-    SHOWN.write().unwrap_or_else(|e| e.into_inner())
+impl Default for SmallAddrs {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline([0; 2], 0)
+    }
 }
 
-impl Shown {
-    fn note(&mut self, base: usize, len: usize, slice: &Slice) {
-        let section = Arc::as_ptr(&slice.section) as usize;
-        if len / PAGE > SHORT {
-            self.long.push((base, len, section, slice.index));
-            return;
-        }
-        for k in 0..len / PAGE {
-            self.pages.entry((section, slice.index + k)).or_default().push(base + k * PAGE);
+enum SmallAddrsIter<'a> {
+    Slice(std::slice::Iter<'a, usize>),
+    Set(std::collections::hash_set::Iter<'a, usize>),
+}
+
+impl<'a> Iterator for SmallAddrsIter<'a> {
+    type Item = &'a usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Slice(it) => it.next(),
+            Self::Set(it) => it.next(),
         }
     }
 
-    fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
-        if len / PAGE > SHORT {
-            self.long.retain(|view| view.0 != base);
-            return;
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Slice(it) => it.size_hint(),
+            Self::Set(it) => it.size_hint(),
         }
-        let section = Arc::as_ptr(&slice.section) as usize;
-        for k in 0..len / PAGE {
-            let key = (section, slice.index + k);
-            if let Some(at) = self.pages.get_mut(&key) {
-                at.retain(|&at| at != base + k * PAGE);
-                if at.is_empty() {
-                    self.pages.remove(&key);
+    }
+}
+
+impl SmallAddrs {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(_, n) => usize::from(*n),
+            Self::Heap(v) => v.len(),
+            Self::Large(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn push(&mut self, addr: usize) {
+        match self {
+            Self::Inline(a, n) if (*n as usize) < 2 => {
+                a[*n as usize] = addr;
+                *n += 1;
+            }
+            Self::Inline(a, _) => {
+                *self = Self::Heap(vec![a[0], a[1], addr]);
+            }
+            Self::Heap(v) if v.len() < 64 => v.push(addr),
+            Self::Heap(v) => {
+                let mut set = std::collections::HashSet::with_capacity_and_hasher(
+                    v.len() + 1,
+                    std::hash::BuildHasherDefault::default(),
+                );
+                for a in v.drain(..) {
+                    set.insert(a);
+                }
+                set.insert(addr);
+                *self = Self::Large(set);
+            }
+            Self::Large(set) => {
+                set.insert(addr);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_value(&mut self, addr: usize) {
+        match self {
+            Self::Inline(a, n) => {
+                let mut i = 0usize;
+                while i < usize::from(*n) {
+                    if a[i] == addr {
+                        let last = usize::from(*n) - 1;
+                        a[i] = a[last];
+                        *n -= 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            Self::Heap(v) => {
+                let mut i = 0usize;
+                while i < v.len() {
+                    if v[i] == addr {
+                        v.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if v.len() <= 2 {
+                    let mut inline = [0usize; 2];
+                    let n = v.len();
+                    for (idx, &val) in v.iter().enumerate() {
+                        inline[idx] = val;
+                    }
+                    *self = Self::Inline(inline, n as u8);
+                }
+            }
+            Self::Large(set) => {
+                if set.remove(&addr) && set.len() <= 32 {
+                    if set.len() <= 2 {
+                        let mut inline = [0usize; 2];
+                        let mut n = 0usize;
+                        for &val in set.iter() {
+                            inline[n] = val;
+                            n += 1;
+                        }
+                        *self = Self::Inline(inline, n as u8);
+                    } else {
+                        *self = Self::Heap(set.iter().copied().collect());
+                    }
                 }
             }
         }
     }
 
-    /// Where the title sees the page at `slice`: addresses and bytes.
-    fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
-        let section = Arc::as_ptr(&slice.section) as usize;
-        let mut out: Vec<(usize, usize)> =
-            self.pages.get(&(section, slice.index)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
-        for &(base, len, of, index) in &self.long {
-            if of == section && (index..index + len / PAGE).contains(&slice.index) {
-                out.push((base + (slice.index - index) * PAGE, PAGE));
+    #[cfg(test)]
+    #[inline]
+    fn retain(&mut self, mut keep: impl FnMut(&usize) -> bool) {
+        match self {
+            Self::Inline(a, n) => {
+                let mut write = 0usize;
+                for read in 0..usize::from(*n) {
+                    if keep(&a[read]) {
+                        a[write] = a[read];
+                        write += 1;
+                    }
+                }
+                *n = write as u8;
+            }
+            Self::Heap(v) => {
+                v.retain(keep);
+                if v.len() <= 2 {
+                    let mut inline = [0usize; 2];
+                    let n = v.len();
+                    for (i, &val) in v.iter().enumerate() {
+                        inline[i] = val;
+                    }
+                    *self = Self::Inline(inline, n as u8);
+                }
+            }
+            Self::Large(set) => {
+                set.retain(keep);
+                if set.len() <= 2 {
+                    let mut inline = [0usize; 2];
+                    let mut n = 0usize;
+                    for &val in set.iter() {
+                        inline[n] = val;
+                        n += 1;
+                    }
+                    *self = Self::Inline(inline, n as u8);
+                } else if set.len() <= 32 {
+                    *self = Self::Heap(set.iter().copied().collect());
+                }
             }
         }
+    }
+
+    #[inline]
+    fn iter(&self) -> SmallAddrsIter<'_> {
+        match self {
+            Self::Inline(a, n) => SmallAddrsIter::Slice(a[..usize::from(*n)].iter()),
+            Self::Heap(v) => SmallAddrsIter::Slice(v.iter()),
+            Self::Large(set) => SmallAddrsIter::Set(set.iter()),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallAddrs {
+    type Item = &'a usize;
+    type IntoIter = SmallAddrsIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Fast integer hasher for `(section, page)` keys in [`Shown::pages`], avoiding
+/// SipHash-1-3 overhead on remapping batches.
+#[derive(Default)]
+struct PageHash(u64);
+
+impl std::hash::Hasher for PageHash {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(5).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ i.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z ^ (z >> 27)
+    }
+}
+
+/// Where the title sees its pages: [`Physical::views`] the other way.
+/// Locked apart from them, and only for a moment ([`PAGES`]).
+#[derive(Default)]
+struct Shown {
+    /// The addresses that show a page, by the page's section and index.
+    /// Views of more than [`SHORT`] pages live in [`SHOWN_LONG`].
+    pages: HashMap<(usize, usize), SmallAddrs, std::hash::BuildHasherDefault<PageHash>>,
+}
+
+/// Address, bytes, section, first page for views exceeding [`SHORT`] pages.
+static SHOWN_LONG: LazyLock<RwLock<Vec<(usize, usize, usize, usize)>>> = LazyLock::new(Default::default);
+static SHOWN_LONG_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pages of a view noted page by page in [`Shown::pages`].
+const SHORT: usize = 64;
+
+const SHOWN_SHARDS: usize = 32;
+
+#[repr(align(64))]
+#[derive(Default)]
+struct ShownShard(RwLock<Shown>);
+
+/// Taken after [`PHYSICAL`] where both are. Sharded by `(section, page_index >> 6)`
+/// so concurrent `map_now`, `scatter_aside`, `pages_shown`, and `shown_of` on distinct
+/// 64-page physical chunks do not contend on a single section shard.
+static SHOWN: LazyLock<[ShownShard; SHOWN_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| ShownShard::default()));
+
+#[inline]
+fn shown_shard(section: usize, page_index: usize) -> usize {
+    ((section >> 6) ^ (page_index >> 6)) & (SHOWN_SHARDS - 1)
+}
+
+fn collect_long_at(slice: &Slice, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
+    if !SHOWN_LONG_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let section = Arc::as_ptr(&slice.section) as usize;
+    let bytes = hi - lo;
+    let long = SHOWN_LONG.read().unwrap_or_else(|e| e.into_inner());
+    for &(base, len, of, index) in long.iter() {
+        if of == section && (index..index + len / PAGE).contains(&slice.index) {
+            out.push((base + (slice.index - index) * PAGE + lo, bytes));
+        }
+    }
+}
+
+fn with_page_shards(
+    base_index: usize,
+    pages: usize,
+    section: usize,
+    mut f: impl FnMut(&mut Shown, usize, usize),
+) {
+    if pages == 0 {
+        return;
+    }
+    let split = (64 - (base_index & 63)).min(pages);
+    {
+        let shard0 = shown_shard(section, base_index);
+        let mut shown = SHOWN[shard0].0.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut shown, 0, split);
+    }
+    if split < pages {
+        let shard1 = shown_shard(section, base_index + split);
+        let mut shown = SHOWN[shard1].0.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut shown, split, pages);
+    }
+}
+
+fn shown_note(base: usize, len: usize, slice: &Slice) {
+    let section = Arc::as_ptr(&slice.section) as usize;
+    let pages = len / PAGE;
+    if pages > SHORT {
+        let mut long = SHOWN_LONG.write().unwrap_or_else(|e| e.into_inner());
+        long.push((base, len, section, slice.index));
+        SHOWN_LONG_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+        return;
+    }
+    with_page_shards(slice.index, pages, section, |shown, start, stop| {
+        shown.note_range(base, section, slice.index, start..stop);
+    });
+}
+
+fn shown_forget(base: usize, len: usize, slice: &Slice) {
+    let pages = len / PAGE;
+    if pages > SHORT {
+        let mut long = SHOWN_LONG.write().unwrap_or_else(|e| e.into_inner());
+        long.retain(|view| view.0 != base);
+        if long.is_empty() {
+            SHOWN_LONG_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+        }
+        return;
+    }
+    let section = Arc::as_ptr(&slice.section) as usize;
+    with_page_shards(slice.index, pages, section, |shown, start, stop| {
+        shown.forget_range(base, section, slice.index, start..stop);
+    });
+}
+
+fn shown_slice_at(slice: &Slice) -> Vec<(usize, usize)> {
+    let section = Arc::as_ptr(&slice.section) as usize;
+    let shard = shown_shard(section, slice.index);
+    let mut out = {
+        let shown = SHOWN[shard].0.read().unwrap_or_else(|e| e.into_inner());
+        shown.at(slice)
+    };
+    collect_long_at(slice, 0, PAGE, &mut out);
+    out
+}
+
+/// Applies a batch of `(at, old_slice, new_slice)` `PAGE`-sized updates,
+/// radix-bucketing inline `(section, index, at, is_note)` entries per shard and
+/// probing `Shown::pages` once per unique `(section, index)` key.
+fn shown_apply_batch(changed: &[(usize, Option<Slice>, Option<Slice>)]) {
+    if changed.is_empty() {
+        return;
+    }
+    thread_local! {
+        static OPS_BUCKETS: std::cell::RefCell<Box<[Vec<(usize, usize, usize, bool)>; SHOWN_SHARDS]>> =
+            std::cell::RefCell::new(Box::new(std::array::from_fn(|_| Vec::new())));
+    }
+    OPS_BUCKETS.with_borrow_mut(|buckets| {
+        for bucket in buckets.iter_mut() {
+            bucket.clear();
+        }
+        for (at, old, new) in changed {
+            if let Some(old) = old {
+                let sec = Arc::as_ptr(&old.section) as usize;
+                buckets[shown_shard(sec, old.index)].push((sec, old.index, *at, false));
+            }
+            if let Some(new) = new {
+                let sec = Arc::as_ptr(&new.section) as usize;
+                buckets[shown_shard(sec, new.index)].push((sec, new.index, *at, true));
+            }
+        }
+        for (shard, bucket) in buckets.iter_mut().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            bucket.sort_unstable_by_key(|&(sec, idx, _, is_note)| (sec, idx, is_note));
+            {
+                let mut shown = SHOWN[shard].0.write().unwrap_or_else(|e| e.into_inner());
+                let mut i = 0;
+                while i < bucket.len() {
+                    let key = (bucket[i].0, bucket[i].1);
+                    let mut end = i + 1;
+                    while end < bucket.len() && (bucket[end].0, bucket[end].1) == key {
+                        end += 1;
+                    }
+                    use std::collections::hash_map::Entry;
+                    match shown.pages.entry(key) {
+                        Entry::Occupied(mut occ) => {
+                            let addrs = occ.get_mut();
+                            for &(_, _, at, is_note) in &bucket[i..end] {
+                                if is_note {
+                                    addrs.push(at);
+                                } else {
+                                    addrs.remove_value(at);
+                                }
+                            }
+                            if addrs.is_empty() {
+                                occ.remove();
+                            }
+                        }
+                        Entry::Vacant(vac) => {
+                            if let Some(pos) = bucket[i..end].iter().position(|op| op.3) {
+                                let addrs = vac.insert(SmallAddrs::default());
+                                for &(_, _, at, _) in &bucket[i + pos..end] {
+                                    addrs.push(at);
+                                }
+                            }
+                        }
+                    }
+                    i = end;
+                }
+            }
+            bucket.clear();
+            if bucket.capacity() > 512 {
+                bucket.shrink_to(512);
+            }
+        }
+    });
+}
+
+impl Shown {
+    fn note_range(&mut self, base: usize, section: usize, base_index: usize, range: std::ops::Range<usize>) {
+        for k in range {
+            self.pages
+                .entry((section, base_index + k))
+                .or_default()
+                .push(base + k * PAGE);
+        }
+    }
+
+    fn forget_range(&mut self, base: usize, section: usize, base_index: usize, range: std::ops::Range<usize>) {
+        use std::collections::hash_map::Entry;
+        for k in range {
+            let key = (section, base_index + k);
+            if let Entry::Occupied(mut occ) = self.pages.entry(key) {
+                occ.get_mut().remove_value(base + k * PAGE);
+                if occ.get().is_empty() {
+                    occ.remove();
+                }
+            }
+        }
+    }
+
+    /// Where the title sees the page at `slice`: addresses and bytes (from `pages` map).
+    fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        self.collect_at(slice, 0, PAGE, &mut out);
         out
+    }
+
+    fn collect_at(&self, slice: &Slice, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        let bytes = hi - lo;
+        if let Some(ats) = self.pages.get(&(section, slice.index)) {
+            for &at in ats {
+                out.push((at + lo, bytes));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod small_addrs_tests {
+    use super::*;
+
+    fn sorted_vec(addrs: &SmallAddrs) -> Vec<usize> {
+        let mut v: Vec<usize> = addrs.iter().copied().collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn small_addrs_handles_inline_heap_large_and_shrink_back() {
+        let mut addrs = SmallAddrs::default();
+        assert!(addrs.is_empty());
+        assert!(sorted_vec(&addrs).is_empty());
+
+        addrs.push(0x1000);
+        assert_eq!(sorted_vec(&addrs), vec![0x1000]);
+
+        addrs.push(0x2000);
+        assert_eq!(sorted_vec(&addrs), vec![0x1000, 0x2000]);
+        assert!(matches!(addrs, SmallAddrs::Inline(_, 2)));
+
+        addrs.push(0x3000);
+        assert_eq!(sorted_vec(&addrs), vec![0x1000, 0x2000, 0x3000]);
+        assert!(matches!(addrs, SmallAddrs::Heap(_)));
+
+        for i in 4..=64 {
+            addrs.push(i * 0x1000);
+        }
+        assert!(matches!(addrs, SmallAddrs::Heap(_)));
+        assert_eq!(addrs.len(), 64);
+
+        addrs.push(65 * 0x1000);
+        assert!(matches!(addrs, SmallAddrs::Large(_)));
+        assert_eq!(addrs.len(), 65);
+
+        // Removing down to 33 stays Large; down to 32 demotes to Heap.
+        for i in 33..=65 {
+            addrs.remove_value(i * 0x1000);
+            if i < 65 && i > 33 {
+                assert!(matches!(addrs, SmallAddrs::Large(_)));
+            }
+        }
+        assert_eq!(addrs.len(), 32);
+        assert!(matches!(addrs, SmallAddrs::Heap(_)));
+
+        // Retaining down to 2 shrinks back to inline representation.
+        addrs.retain(|&a| a == 0x2000 || a == 0xa000);
+        assert_eq!(sorted_vec(&addrs), vec![0x2000, 0xa000]);
+        assert!(matches!(addrs, SmallAddrs::Inline(_, 2)));
+
+        addrs.remove_value(0x2000);
+        assert_eq!(sorted_vec(&addrs), vec![0xa000]);
+        assert!(matches!(addrs, SmallAddrs::Inline(_, 1)));
+
+        addrs.retain(|_| false);
+        assert!(addrs.is_empty());
+        assert!(matches!(addrs, SmallAddrs::Inline(_, 0)));
+    }
+
+    #[test]
+    fn shown_batch_and_multishard_views_round_trip() {
+        let section = Arc::new(Section::dummy_for_test());
+        // Range of 4 pages crossing the 64-page shard boundary (indices 62..66).
+        let base_slice = Slice {
+            section: section.clone(),
+            index: 62,
+        };
+        let multi_addr = 0x5000_0000usize;
+        shown_note(multi_addr, 4 * PAGE, &base_slice);
+        for k in 0..4 {
+            let s = Slice {
+                section: section.clone(),
+                index: 62 + k,
+            };
+            let found = shown_slice_at(&s);
+            assert!(found.contains(&(multi_addr + k * PAGE, PAGE)));
+        }
+
+        let s62 = Slice { section: section.clone(), index: 62 };
+        let s65 = Slice { section: section.clone(), index: 65 };
+        let addr_a = 0x6000_0000usize;
+        let addr_b = 0x6001_0000usize;
+        shown_apply_batch(&[
+            (addr_a, None, Some(s62.clone())),
+            (addr_b, None, Some(s65.clone())),
+        ]);
+        assert!(shown_slice_at(&s62).contains(&(addr_a, PAGE)));
+        assert!(shown_slice_at(&s65).contains(&(addr_b, PAGE)));
+
+        shown_apply_batch(&[
+            (addr_a, Some(s62.clone()), None),
+            (addr_b, Some(s65.clone()), None),
+        ]);
+        shown_forget(multi_addr, 4 * PAGE, &base_slice);
+        assert!(!shown_slice_at(&s62).contains(&(addr_a, PAGE)));
+        assert!(!shown_slice_at(&s62).contains(&(multi_addr, PAGE)));
+        assert!(!shown_slice_at(&s65).contains(&(multi_addr + 3 * PAGE, PAGE)));
+
+        // Repeated same-key batch updates (64 aliases inserted then removed/replaced in one call).
+        let same_key_addrs: Vec<usize> = (0..64).map(|k| 0x7000_0000usize + k * PAGE).collect();
+        let batch_add: Vec<(usize, Option<Slice>, Option<Slice>)> = same_key_addrs
+            .iter()
+            .map(|&a| (a, None, Some(s62.clone())))
+            .collect();
+        shown_apply_batch(&batch_add);
+        let found = shown_slice_at(&s62);
+        assert_eq!(found.len(), 64);
+
+        let batch_replace: Vec<(usize, Option<Slice>, Option<Slice>)> = same_key_addrs
+            .iter()
+            .enumerate()
+            .map(|(k, &a)| (a, Some(s62.clone()), if k < 32 { Some(s65.clone()) } else { None }))
+            .collect();
+        shown_apply_batch(&batch_replace);
+        assert!(shown_slice_at(&s62).is_empty());
+        assert_eq!(shown_slice_at(&s65).len(), 32);
+
+        let batch_clear: Vec<(usize, Option<Slice>, Option<Slice>)> = same_key_addrs[..32]
+            .iter()
+            .map(|&a| (a, Some(s65.clone()), None))
+            .collect();
+        shown_apply_batch(&batch_clear);
+        assert!(shown_slice_at(&s65).is_empty());
     }
 }
 
@@ -1166,6 +1701,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
+    let _stall = victory_gpu::StallProbe::begin("xmem_alloc_phys", 0, 0);
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -1232,6 +1768,7 @@ const FRAMES: usize = PAGE >> 12;
 
 /// Pages still mapped stay readable through their views until unmapped.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
+    let _stall = victory_gpu::StallProbe::begin("xmem_free_phys", n, 0);
     if pages.is_null() {
         return 0;
     }
@@ -1354,8 +1891,7 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
         let table = page_table();
         numbers.iter().filter_map(|n| table.pages.get(n)).cloned().collect()
     };
-    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
-    let mut at: Vec<(usize, usize)> = slices.iter().flat_map(|slice| shown.at(slice)).collect();
+    let mut at: Vec<(usize, usize)> = slices.iter().flat_map(shown_slice_at).collect();
     at.sort_unstable();
     at
 }
@@ -1471,16 +2007,58 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 /// [`shown_at`] of bytes `[offset, offset + len)` of `slices`, `offset` in
 /// the first.
 fn shown_of(slices: &[Option<Slice>], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    if slices.len() == 1 {
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        if let Some(slice) = &slices[0] {
+            let hi = (offset + len).min(PAGE);
+            let shard = shown_shard(Arc::as_ptr(&slice.section) as usize, slice.index);
+            {
+                let shown = SHOWN[shard].0.read().unwrap_or_else(|e| e.into_inner());
+                shown.collect_at(slice, offset, hi, &mut pieces);
+            }
+            collect_long_at(slice, offset, hi, &mut pieces);
+        }
+        return pieces;
+    }
     let end = offset + len;
+    let mut by_shard: Vec<(usize, usize, usize, &Slice)> = Vec::new();
+    for (i, slice) in slices.iter().enumerate() {
+        let Some(slice) = slice else { continue };
+        let shard = shown_shard(Arc::as_ptr(&slice.section) as usize, slice.index);
+        let lo = if i == 0 { offset } else { 0 };
+        let hi = (end - i * PAGE).min(PAGE);
+        by_shard.push((shard, lo, hi, slice));
+    }
+    by_shard.sort_unstable_by_key(|&(shard, ..)| shard);
     let mut pieces: Vec<(usize, usize)> = Vec::new();
-    {
-        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
-        for (i, slice) in slices.iter().enumerate() {
-            let Some(slice) = slice else { continue };
-            // The bytes of this page that the write covers.
-            let lo = if i == 0 { offset } else { 0 };
-            let hi = (end - i * PAGE).min(PAGE);
-            pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
+    let mut i = 0;
+    while i < by_shard.len() {
+        let shard = by_shard[i].0;
+        let mut stop = i + 1;
+        while stop < by_shard.len() && by_shard[stop].0 == shard {
+            stop += 1;
+        }
+        let shown = SHOWN[shard].0.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, lo, hi, slice) in &by_shard[i..stop] {
+            shown.collect_at(slice, lo, hi, &mut pieces);
+        }
+        i = stop;
+    }
+    if SHOWN_LONG_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        let long = SHOWN_LONG.read().unwrap_or_else(|e| e.into_inner());
+        if !long.is_empty() {
+            for (i, slice) in slices.iter().enumerate() {
+                let Some(slice) = slice else { continue };
+                let section = Arc::as_ptr(&slice.section) as usize;
+                let lo = if i == 0 { offset } else { 0 };
+                let hi = (end - i * PAGE).min(PAGE);
+                let bytes = hi - lo;
+                for &(base, len, of, index) in long.iter() {
+                    if of == section && (index..index + len / PAGE).contains(&slice.index) {
+                        pieces.push((base + (slice.index - index) * PAGE + lo, bytes));
+                    }
+                }
+            }
         }
     }
     pieces.sort_unstable();
@@ -1553,9 +2131,14 @@ pub(crate) fn coming_for_address(at: usize, len: usize) -> soft::ComingGuard {
     soft::coming_for_address(at, len)
 }
 
-/// [`soft::behind`], for a destination of DirectStorage's.
-pub(crate) fn pages_behind(at: usize, len: usize) -> Option<soft::Behind> {
-    if legacy::on() { None } else { soft::behind(at, len) }
+/// [`soft::behind_for_dstorage`], accepting both unmapped and already-mapped
+/// soft-table pages to avoid `kernel_writing` unguard churn on DMA/file writes.
+pub(crate) fn pages_behind_for_dstorage(at: usize, len: usize) -> Option<soft::Behind> {
+    if legacy::on() {
+        None
+    } else {
+        soft::behind_for_dstorage(at, len)
+    }
 }
 
 /// What the title's mapping calls cost since the last asking, for the
@@ -1787,6 +2370,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    let _stall = victory_gpu::StallProbe::begin("xmem_map_phys", n, usize::from(pages.is_null()));
     lift_thread();
     // The table of streamed pages off: the maps of 11:55 (docs/streaming-paths.md).
     if legacy::on() {
@@ -2504,11 +3088,30 @@ fn timed_us(started: std::time::Instant) -> u64 {
     started.elapsed().as_micros() as u64
 }
 
+struct WaitsLogSnapshot {
+    secs: f64,
+    n: [u64; 4],
+    c: [u64; 14],
+    texback: [u64; 4],
+    over: [u64; 3],
+    same_maps: u64,
+    folds: [u64; 3],
+    flight: [u64; 4],
+    runs: [u64; 3],
+    calls: [u64; 4],
+}
+
 /// Says what [`TITLE_WAITS`] counted, every five seconds or so (called by the
-/// copier after each copy).
+/// copier after each copy). Snaps counters synchronously and emits heavy
+/// `soft::line()` formatting on a dedicated background thread so streaming
+/// remaps never stall on 256 table shard locks or `OpenThread` queries.
 fn title_waits_line() {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    static LOGGER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<WaitsLogSnapshot>>> =
+        std::sync::OnceLock::new();
+    let Ok(mut last) = LAST.try_lock() else {
+        return;
+    };
     let now = std::time::Instant::now();
     let Some(since) = *last else {
         *last = Some(now);
@@ -2519,23 +3122,61 @@ fn title_waits_line() {
         return;
     }
     *last = Some(now);
-    let n: [u64; 4] = std::array::from_fn(|i| TITLE_WAITS[i].swap(0, Ordering::Relaxed));
-    let c: [u64; 14] = std::array::from_fn(|i| COPIER[i].swap(0, Ordering::Relaxed));
-    let [waiting, aside, superseded, tickets] = victory_gpu::texback_waiting();
+    drop(last);
+    let snap = WaitsLogSnapshot {
+        secs,
+        n: std::array::from_fn(|i| TITLE_WAITS[i].swap(0, Ordering::Relaxed)),
+        c: std::array::from_fn(|i| COPIER[i].swap(0, Ordering::Relaxed)),
+        texback: victory_gpu::texback_waiting(),
+        over: std::array::from_fn(|i| OVER_WAITS[i].swap(0, Ordering::Relaxed)),
+        same_maps: SAME_MAPS.swap(0, Ordering::Relaxed),
+        folds: std::array::from_fn(|i| FOLDS[i].swap(0, Ordering::Relaxed)),
+        flight: std::array::from_fn(|i| IN_FLIGHT[i].swap(0, Ordering::Relaxed)),
+        runs: std::array::from_fn(|i| RUNS[i].swap(0, Ordering::Relaxed)),
+        calls: [0, 2, 4, 6].map(|i| CALLS[i].swap(0, Ordering::Relaxed)),
+    };
+    let tx = LOGGER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WaitsLogSnapshot>(1);
+        std::thread::Builder::new()
+            .name("victory-xmem-log".into())
+            .spawn(move || {
+                while let Ok(s) = rx.recv() {
+                    emit_waits_log(s);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(tx) = tx {
+        let _ = tx.try_send(snap);
+    }
+}
+
+fn emit_waits_log(snap: WaitsLogSnapshot) {
+    let WaitsLogSnapshot {
+        secs,
+        n,
+        c,
+        texback: [waiting, aside, superseded, tickets],
+        over,
+        same_maps,
+        folds,
+        flight,
+        runs,
+        calls,
+    } = snap;
     let ms = |us: u64| us as f64 / 1000.0;
-    let over: [u64; 3] = std::array::from_fn(|i| OVER_WAITS[i].swap(0, Ordering::Relaxed));
     tracing::info!(
         "the title's maps per second: {:.1} went on beside copies not done yet, {:.1} waited for a copy of their pages, {:.1} ms (VICTORY_ALIAS_WAIT_OVER); \
          maps of what a page shows already left as they were {:.1} (VICTORY_MAP_SAME)",
         over[0] as f64 / secs,
         over[1] as f64 / secs,
         ms(over[2]) / secs,
-        SAME_MAPS.swap(0, Ordering::Relaxed) as f64 / secs
+        same_maps as f64 / secs
     );
     if let Some(line) = soft::line(secs) {
         tracing::info!("{line}");
     }
-    let folds: [u64; 3] = std::array::from_fn(|i| FOLDS[i].swap(0, Ordering::Relaxed));
     tracing::info!(
         "page-mapping copies beside the title per second: {:.1} folded into the one before them, {:.0} pages that needed no change of their own (VICTORY_ALIAS_FOLD); \
          {:.1} copies done ahead of earlier ones for a status entry waiting for them (VICTORY_ALIAS_PRECISE)",
@@ -2543,7 +3184,6 @@ fn title_waits_line() {
         folds[1] as f64 / secs,
         folds[2] as f64 / secs
     );
-    let flight: [u64; 4] = std::array::from_fn(|i| IN_FLIGHT[i].swap(0, Ordering::Relaxed));
     tracing::info!(
         "page-mapping copies beside the title, the page lock let go for the system calls (VICTORY_ALIAS_OUTSIDE) per second: {:.1} groups, \
          the copier holding the lock {:.1} ms for them; the title's lookups that went on beside a group in flight {:.1}, that waited for it {:.1}",
@@ -2552,8 +3192,6 @@ fn title_waits_line() {
         flight[0] as f64 / secs,
         flight[1] as f64 / secs
     );
-    let runs: [u64; 3] = std::array::from_fn(|i| RUNS[i].swap(0, Ordering::Relaxed));
-    let calls: [u64; 4] = [0, 2, 4, 6].map(|i| CALLS[i].swap(0, Ordering::Relaxed));
     let pages = c[1].max(1) as f64;
     tracing::info!(
         "page-mapping system calls of ours per second (VICTORY_MAP_RUNS): {:.0} unmappings, {:.0} cuts and joins of placeholders, {:.0} mappings, {:.0} commits, \
@@ -2931,7 +3569,7 @@ fn map_run(physical: &mut Physical, run: Vec<Op>) -> Result<(), Vec<Op>> {
             continue;
         }
         if let Some((size, shown)) = physical.views.remove(&at) {
-            shown_mut().forget(at, size, &shown);
+            shown_forget(at, size, &shown);
         }
         victory_gpu::title_memory_unmapping(at, size);
         // SAFETY: a view we mapped; it becomes a placeholder again.
@@ -2972,7 +3610,7 @@ fn map_run(physical: &mut Physical, run: Vec<Op>) -> Result<(), Vec<Op>> {
         return Err(run);
     }
     // As in `map`.
-    shown_mut().note(base, len, &slice);
+    shown_note(base, len, &slice);
     victory_gpu::title_memory_remapped(base, len);
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
@@ -3075,7 +3713,7 @@ fn prepare(physical: &mut Physical, ops: Vec<Op>) -> Vec<Op> {
         match there {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
-                    shown_mut().forget(op.at, size, &slice);
+                    shown_forget(op.at, size, &slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
@@ -3107,7 +3745,7 @@ fn prepare(physical: &mut Physical, ops: Vec<Op>) -> Vec<Op> {
 fn tell(done: &[(Op, bool)]) {
     for (op, done) in done {
         if let (Some(slice), true) = (&op.slice, *done) {
-            shown_mut().note(op.at, PAGE, slice);
+            shown_note(op.at, PAGE, slice);
             victory_gpu::title_memory_remapped(op.at, PAGE);
             victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
         }
@@ -3152,7 +3790,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.
-    shown_mut().note(base, len, &slice);
+    shown_note(base, len, &slice);
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
@@ -3333,7 +3971,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
-        shown_mut().forget(at, size, &slice);
+        shown_forget(at, size, &slice);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
             victory_gpu::title_memory_splitting(at, size);
@@ -3451,6 +4089,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    let _stall = victory_gpu::StallProbe::begin("xmem_virt_free", size, kind as usize);
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Not under a page-mapping copy still to be done ([`map_aliases_later`]).
     wait_aliases();

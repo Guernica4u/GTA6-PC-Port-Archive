@@ -9,6 +9,8 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 mod behind;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use behind::{set_stood_empty_hook, sleep_high_res_us, stood_empty_status};
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -486,13 +488,13 @@ pub(crate) fn behind_stood_ms(frames: f64, reset: bool) -> (f64, f64) {
     }
 }
 
-/// Monotonic cumulative `(stood_empty_us, stood_lists_us)` wait totals for `SLOW_PRESENT`.
+/// Monotonic cumulative `(empty, lists, fence, value, other)` wait totals in microseconds for `SLOW_PRESENT`.
 #[cfg(windows)]
-pub(crate) fn behind_stood_totals_us() -> [u64; 2] {
+pub(crate) fn behind_stood_totals_us() -> [u64; 5] {
     if behind::on() {
         behind::stood_totals_us()
     } else {
-        [0, 0]
+        [0; 5]
     }
 }
 

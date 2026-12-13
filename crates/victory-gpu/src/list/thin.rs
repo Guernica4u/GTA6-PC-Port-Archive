@@ -181,15 +181,18 @@ impl Front {
         let recording = target;
         let recording = &recording;
         if schedule {
+            if timing_stats() {
             recording.queued_at.store(micros_now(), Relaxed);
+        }
             if urgent_on() && recording.submitted_at.load(Relaxed) != 0 {
-                let _ready = held(&READY);
-                held(&URGENT).push_back(recording.clone());
+                let mut ready = held(&READY);
+                ready.urgent.push_back(recording.clone());
                 URGENT_LEN.fetch_add(1, Relaxed);
-                notify_urgent();
+                notify_urgent_locked(&mut ready);
             } else {
-                held(&READY).push_back(recording.clone());
-                READY_WORK.notify_one();
+                let mut ready = held(&READY);
+                ready.list.push_back(recording.clone());
+                notify_ready_after(ready);
             }
         }
     }
@@ -303,7 +306,11 @@ impl Recording {
                     if check && seq > 0 && ahead.marks.len() < 4096 {
                         ahead.marks.push_back((seq, ahead.shadow.digest()));
                     }
-                    if split && seq > self.taken.load(Relaxed) && self.kind == 0 && !self.has_external.load(Acquire) {
+                    if split
+                        && seq > self.taken.load(Relaxed)
+                        && split_kind_eligible(self.kind)
+                        && !self.has_external.load(Acquire)
+                    {
                         let taken = self.taken.load(Relaxed);
                         while ahead.snaps.front().is_some_and(|s| s.0 < taken) || ahead.snaps.len() >= 256 {
                             ahead.snaps.pop_front();
@@ -398,15 +405,42 @@ fn follow_words(stream: &[u64], shadow: &mut crate::draw::checkpoint::TitleShado
     }
 }
 
-/// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
-/// Recordings the title submitted that wait to be translated, in the order
-/// it submitted them: taken before any in [`READY`] (`VICTORY_THIN_URGENT`,
-/// on; `0`: in the order their words came, as before). The submitting thread
-/// stands at the first of them; a list still being recorded can wait. (Kept
-/// under [`READY`]'s lock.)
-static URGENT: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
-/// Lock-free count of recordings currently waiting in [`URGENT`], checked
+struct ReadyQueue {
+    list: VecDeque<Arc<Recording>>,
+    /// Recordings the title submitted that wait to be translated before any in
+    /// `list` (`VICTORY_THIN_URGENT`, on).
+    urgent: VecDeque<Arc<Recording>>,
+    ready_sleeping: usize,
+    urgent_sleeping: usize,
+    urgent_pending_wake: usize,
+}
+
+impl ReadyQueue {
+    const fn new() -> Self {
+        Self {
+            list: VecDeque::new(),
+            urgent: VecDeque::new(),
+            ready_sleeping: 0,
+            urgent_sleeping: 0,
+            urgent_pending_wake: 0,
+        }
+    }
+}
+
+/// Drops `ready` and notifies a normal translator worker only when at least one
+/// is sleeping on `READY_WORK`, avoiding wasted kernel alerts on every hand-over.
+fn notify_ready_after(ready: std::sync::MutexGuard<'_, ReadyQueue>) {
+    let wake = ready.ready_sleeping > 0;
+    drop(ready);
+    if wake {
+        READY_WORK.notify_one();
+    }
+}
+
+/// Recordings with words to translate (`list` and submitted `urgent`), plus
+/// urgent-worker sleep accounting under one lock paired with `READY_WORK`/`URGENT_WORK`.
+static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
+/// Lock-free count of recordings currently waiting in [`ReadyQueue::urgent`], checked
 /// between chunks so unsubmitted recordings yield immediately to submitted ones.
 static URGENT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -414,36 +448,42 @@ fn urgent_on() -> bool {
     crate::toggled!("VICTORY_THIN_URGENT")
 }
 
-/// Pops one recording from [`URGENT`] if any is waiting (non-blocking helper
+/// Pops one recording from `READY.urgent` if any is waiting (non-blocking helper
 /// used by workers and by [`Recording::wait`] so `victory-submit` helps
 /// translate blocking urgent lists instead of sleeping idle).
 fn try_pop_urgent() -> Option<Arc<Recording>> {
     if URGENT_LEN.load(Relaxed) == 0 {
         return None;
     }
-    let _ready = held(&READY);
-    let r = held(&URGENT).pop_front()?;
+    let mut ready = held(&READY);
+    let r = ready.urgent.pop_front()?;
     URGENT_LEN.fetch_sub(1, Relaxed);
     Some(r)
 }
 
 /// Helps translate one waiting recording belonging to `targets` (if any is
-/// still queued in `URGENT` or `READY`, avoiding pulling an unrelated later
+/// still queued in `READY.urgent` or `READY.list`, avoiding pulling an unrelated later
 /// recording while the blocking head list is already actively translating on a
 /// worker). Yields between chunks as soon as `stop()` returns true.
 pub(crate) fn help_one_matching(targets: &[Arc<Recording>], stop: &dyn Fn() -> bool) -> bool {
     if TRANSLATOR.get() || targets.is_empty() {
         return false;
     }
+    struct FastCoreGuard(bool);
+    impl Drop for FastCoreGuard {
+        fn drop(&mut self) {
+            ON_FAST_CORE.set(self.0);
+        }
+    }
+    let _fast_guard = FastCoreGuard(ON_FAST_CORE.replace(true));
     let picked = {
         let mut ready = held(&READY);
-        let mut urgent = held(&URGENT);
-        if let Some(pos) = urgent.iter().position(|r| r.matches_any(targets)) {
-            let r = urgent.remove(pos).unwrap();
+        if let Some(pos) = ready.urgent.iter().position(|r| r.matches_any(targets)) {
+            let r = ready.urgent.remove(pos).unwrap();
             URGENT_LEN.fetch_sub(1, Relaxed);
             Some(r)
-        } else if let Some(pos) = ready.iter().position(|r| r.matches_any(targets)) {
-            ready.remove(pos)
+        } else if let Some(pos) = ready.list.iter().position(|r| r.matches_any(targets)) {
+            ready.list.remove(pos)
         } else {
             None
         }
@@ -456,6 +496,8 @@ pub(crate) fn help_one_matching(targets: &[Arc<Recording>], stop: &dyn Fn() -> b
         crate::host::fail(format_args!("victory-submit panicked helping translate a blocking list"));
     }
     crate::host::flush_retired_local();
+    crate::draw::flush_counts_local();
+    crate::list::flush_draws_local();
     true
 }
 
@@ -466,13 +508,13 @@ fn hurry(recording: &Arc<Recording>) {
         return;
     }
     let mut ready = held(&READY);
-    if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, recording))
-        && let Some(r) = ready.remove(at)
+    if let Some(at) = ready.list.iter().position(|r| Arc::ptr_eq(r, recording))
+        && let Some(r) = ready.list.remove(at)
     {
-        held(&URGENT).push_back(r);
+        ready.urgent.push_back(r);
         URGENT_LEN.fetch_add(1, Relaxed);
         HURRIED.fetch_add(1, Relaxed);
-        notify_urgent();
+        notify_urgent_locked(&mut ready);
     }
 }
 
@@ -482,8 +524,6 @@ static HURRIED: AtomicU64 = AtomicU64::new(0);
 std::thread_local! {
     /// This thread translates lists (one of [`start`]'s).
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// True on the dedicated fast-core URGENT-only translator threads.
-    static FAST_URGENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Its number from 1 among them ([`lane`]); 0 on every other thread.
     static LANE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -564,7 +604,7 @@ std::thread_local! {
 /// [`Timed`] for `cost`.
 #[inline]
 pub(crate) fn timed(cost: Cost) -> Timed {
-    Timed(TRANSLATOR.get().then(|| (cost, std::time::Instant::now())))
+    Timed((TRANSLATOR.get() && timing_stats()).then(|| (cost, std::time::Instant::now())))
 }
 
 /// Whether this thread translates lists.
@@ -715,15 +755,131 @@ static READY_WORK: Condvar = Condvar::new();
 /// waste wakeups on urgent-only threads and `URGENT` pushes always wake an idle
 /// fast-core thread immediately.
 static URGENT_WORK: Condvar = Condvar::new();
-/// Number of fast-core `URGENT`-only workers currently sleeping on `URGENT_WORK`.
-static URGENT_IDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Active `victory-submit` waiters currently blocked or helping on `STOOD_LISTS`.
+static SUBMIT_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Idle fast-core `victory-list-urgent-*` translators currently asleep without a pending wakeup.
+static URGENT_AVAIL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Wakes a fast-core urgent worker if one is idle; otherwise wakes both queues
-/// so any idle normal worker immediately helps drain `URGENT`.
-/// Call while holding `READY`.
-fn notify_urgent() {
-    URGENT_WORK.notify_one();
-    if URGENT_IDLE.load(Relaxed) == 0 {
+thread_local! {
+    /// True on fast-core `victory-list-urgent-*` translators and during `victory-submit`'s
+    /// `help_one_matching()` assistance so submitted stragglers are never handed off away from CCD0.
+    static ON_FAST_CORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Pointers to `(&recording.submitted_at, root.submitted_at)` while translating a chunk.
+    static CURRENT_SUBMITTED_PTRS: std::cell::Cell<(
+        *const std::sync::atomic::AtomicU64,
+        *const std::sync::atomic::AtomicU64,
+    )> = const { std::cell::Cell::new((std::ptr::null(), std::ptr::null())) };
+}
+
+/// Whether the current thread is translating an already-submitted thin recording
+/// (including live mid-chunk submission of the recording or its root).
+#[inline]
+pub(crate) fn current_submitted() -> bool {
+    let (rec_ptr, root_ptr) = CURRENT_SUBMITTED_PTRS.get();
+    // SAFETY: `SubmittedTlsGuard` keeps `rec_ptr` (and any non-null `root_ptr`)
+    // valid for the entire scope while `CURRENT_SUBMITTED_PTRS` holds them.
+    unsafe {
+        (!rec_ptr.is_null() && (*rec_ptr).load(Relaxed) != 0)
+            || (!root_ptr.is_null() && (*root_ptr).load(Relaxed) != 0)
+    }
+}
+
+/// Whether any urgent (submitted) thin command list is waiting for translation.
+#[inline]
+pub(crate) fn urgent_waiting() -> bool {
+    URGENT_LEN.load(Relaxed) > 0
+}
+
+struct SubmittedTlsGuard(
+    (
+        *const std::sync::atomic::AtomicU64,
+        *const std::sync::atomic::AtomicU64,
+    ),
+);
+
+impl SubmittedTlsGuard {
+    #[inline]
+    fn enter(
+        rec_ptr: *const std::sync::atomic::AtomicU64,
+        root_ptr: *const std::sync::atomic::AtomicU64,
+    ) -> Self {
+        let prev = CURRENT_SUBMITTED_PTRS.replace((rec_ptr, root_ptr));
+        Self(prev)
+    }
+}
+
+impl Drop for SubmittedTlsGuard {
+    #[inline]
+    fn drop(&mut self) {
+        CURRENT_SUBMITTED_PTRS.set(self.0);
+    }
+}
+
+/// RAII marker held by `queue/behind` while waiting on `STOOD_LISTS` so slow-core
+/// translators yield remaining chunks of submitted recordings to CCD0 workers.
+pub(crate) struct SubmitWaitGuard;
+
+impl SubmitWaitGuard {
+    pub(crate) fn new() -> Self {
+        SUBMIT_WAITING.fetch_add(1, Relaxed);
+        Self
+    }
+}
+
+impl Drop for SubmitWaitGuard {
+    fn drop(&mut self) {
+        SUBMIT_WAITING.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Whether `victory-submit` is currently waiting on submitted thin lists.
+#[inline]
+pub(crate) fn submit_waiting() -> bool {
+    SUBMIT_WAITING.load(Relaxed) > 0
+}
+
+fn urgent_wake_decision(urgent_len: usize, sleeping: usize, pending_wake: usize) -> (bool, bool) {
+    let avail = sleeping.saturating_sub(pending_wake);
+    (urgent_len > 0 && avail > 0, urgent_len > avail)
+}
+
+fn sync_urgent_avail(ready: &ReadyQueue) {
+    URGENT_AVAIL.store(
+        ready.urgent_sleeping.saturating_sub(ready.urgent_pending_wake),
+        Relaxed,
+    );
+}
+
+fn should_yield_to_fast_core(
+    _ran_any: bool,
+    _urgent: bool,
+    _on_fast_core: bool,
+    _submitted_at: u64,
+    _submit_waiting: usize,
+    _urgent_avail: usize,
+    _remaining_chunks: usize,
+) -> bool {
+    // Mid-recording CCD1 -> CCD0 handoff thrashed L3 caches and exposed warm
+    // lists to CCD0 `HIGHEST` title worker preemption; let CCD0 urgent workers
+    // pick only unstarted submitted lists from `READY.urgent`.
+    false
+}
+
+/// Wakes a fast-core urgent worker if one is idle without an unconsumed wakeup,
+/// and also wakes normal workers whenever queued urgent work exceeds available
+/// sleeping fast-core workers. Caller holds `READY`.
+fn notify_urgent_locked(ready: &mut ReadyQueue) {
+    let (wake_urgent, wake_ready) = urgent_wake_decision(
+        URGENT_LEN.load(Relaxed),
+        ready.urgent_sleeping,
+        ready.urgent_pending_wake,
+    );
+    if wake_urgent {
+        ready.urgent_pending_wake += 1;
+        sync_urgent_avail(ready);
+        URGENT_WORK.notify_one();
+    }
+    if wake_ready && ready.ready_sleeping > 0 {
         READY_WORK.notify_one();
     }
 }
@@ -765,6 +921,11 @@ pub(crate) fn reset_line() {
 }
 /// The clock of [`Recording::submitted_at`].
 static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
+#[inline]
+fn timing_stats() -> bool {
+    victory_core::logging::stats_enabled() || crate::panel_log_enabled()
+}
 
 fn micros_now() -> u64 {
     (EPOCH.elapsed().as_micros() as u64).max(1)
@@ -833,6 +994,12 @@ pub(crate) struct Recording {
     /// Set once `Front::close` has appended `CLOSE` and no further ops (in
     /// particular `EXTERNAL` ops) can arrive on this recording.
     front_closed: AtomicBool,
+    /// Per-list `RESET` and `CLOSE` microseconds when `VICTORY_PANEL_LOG=1`.
+    reset_us: AtomicU64,
+    close_us: AtomicU64,
+    /// Slowest single op `(op_code, us)` observed while `VICTORY_PANEL_LOG=1` is active.
+    max_op: AtomicU32,
+    max_op_us: AtomicU64,
 }
 
 /// Since the last line, of the recordings translated to their end: the one
@@ -868,40 +1035,67 @@ static LONG_LISTS: AtomicU64 = AtomicU64::new(0);
 const DEEP: u64 = 4;
 /// Pieces queued behind a translating thread from which a second takes
 /// some (`VICTORY_THIN_SPLIT`).
-const SPLIT_MIN: u64 = 4;
+const SPLIT_MIN: u64 = 12;
+/// Lower split threshold once the title has already submitted the list.
+const SPLIT_MIN_SUBMITTED: u64 = 4;
+/// Minimum leading pieces kept by a single split part (`split_keep` floor).
+const SPLIT_KEEP_MIN: u64 = 4;
 /// Since the last line: recordings split, pieces moved to second threads,
 /// second parts begun with a state not the title's, splits not made for
 /// want of where to begin.
 static SPLITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// How many queued pieces past the current one a recording keeps before
-/// splitting the remainder onto a child recording. Divides evenly across
-/// `max_parts - part` (floored at `SPLIT_MIN`, capped at `left / 2`) so long
-/// lists split into balanced pieces instead of leaving part 0 with half the
-/// entire list.
+/// Minimum leading pieces kept by a multi-way adaptive split (`max_parts > 2`).
+const SPLIT_KEEP_ADAPTIVE_MIN: u64 = 12;
+
+/// Whether command list `kind` (direct `0` or compute `2`) is eligible for thin-list splitting.
 #[inline]
-fn split_keep(left: u64, part: u32, max_parts: u32) -> u64 {
-    let remaining_parts = u64::from(max_parts.saturating_sub(part)).max(2);
-    (left / remaining_parts).max(SPLIT_MIN).min(left / 2)
+const fn split_kind_eligible(kind: u32) -> bool {
+    matches!(kind, 0 | 2)
 }
 
-/// The most parts a recording is split into (`VICTORY_THIN_SPLIT_PARTS`,
-/// default 8 on >= 16-thread CPUs else 4; each later part can be split again
-/// while it has [`SPLIT_MIN`] pieces behind its thread).
-fn split_parts() -> u32 {
-    static PARTS: OnceLock<u32> = OnceLock::new();
+#[inline]
+fn split_keep_with_min(left: u64, part: u32, max_parts: u32, min_keep: u64) -> u64 {
+    let remaining_parts = u64::from(max_parts.saturating_sub(part)).max(2);
+    (left / remaining_parts).max(min_keep).min(left / 2)
+}
+
+/// How many queued pieces past the current one a recording keeps before
+/// splitting the remainder onto a child recording. Divides evenly across
+/// `max_parts - part` (floored at `SPLIT_KEEP_MIN`, capped at `left / 2`) so long
+/// lists split into balanced pieces instead of leaving part 0 with half the
+/// entire list.
+#[cfg(test)]
+#[inline]
+fn split_keep(left: u64, part: u32, max_parts: u32) -> u64 {
+    split_keep_with_min(left, part, max_parts, SPLIT_KEEP_MIN)
+}
+
+#[inline]
+fn adaptive_split_parts(left: u64) -> u32 {
+    if left >= 48 {
+        4
+    } else if left >= 32 {
+        3
+    } else {
+        2
+    }
+}
+
+fn split_parts_override() -> Option<u32> {
+    static PARTS: OnceLock<Option<u32>> = OnceLock::new();
     *PARTS.get_or_init(|| {
-        let default = if std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get) >= 16 {
-            8u32
-        } else {
-            4u32
-        };
         std::env::var("VICTORY_THIN_SPLIT_PARTS")
             .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(default)
-            .clamp(2, 16)
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|n| n.clamp(2, 16))
     })
+}
+
+/// The most parts a recording is split into for summary reporting (`VICTORY_THIN_SPLIT_PARTS`,
+/// or adaptive cap `4` when unset).
+fn split_parts() -> u32 {
+    split_parts_override().unwrap_or(4)
 }
 const LONG_LIST_US: u64 = 8_000;
 /// Since the last line: submitted recordings that waited for a thread
@@ -963,6 +1157,10 @@ impl Recording {
             prep_claimed: AtomicBool::new(false),
             has_external: AtomicBool::new(false),
             front_closed: AtomicBool::new(false),
+            reset_us: AtomicU64::new(0),
+            close_us: AtomicU64::new(0),
+            max_op: AtomicU32::new(0),
+            max_op_us: AtomicU64::new(0),
         }
     }
 
@@ -1006,6 +1204,9 @@ impl Recording {
     /// A thread took it to translate: how long it stood waiting for one
     /// after it was submitted ([`QUEUED`]).
     fn picked(&self) {
+        if !timing_stats() {
+            return;
+        }
         let submitted = self.submitted_at.load(Relaxed);
         if submitted == 0 {
             return;
@@ -1019,6 +1220,9 @@ impl Recording {
 
     /// Translated to its end: noted for [`LONGEST`].
     fn finished(&self) {
+        if !timing_stats() {
+            return;
+        }
         let busy = self.busy.load(Relaxed);
         if busy > LONG_LIST_US {
             LONG_LISTS.fetch_add(1, Relaxed);
@@ -1078,35 +1282,69 @@ impl Recording {
             return;
         }
         let part = self.part.load(Relaxed);
-        if part + 1 >= split_parts() {
+        let (max_parts, min_keep) = match split_parts_override() {
+            Some(p) => (p, SPLIT_KEEP_MIN),
+            None => {
+                let p = adaptive_split_parts(left);
+                (p, if p > 2 { SPLIT_KEEP_ADAPTIVE_MIN } else { SPLIT_KEEP_MIN })
+            }
+        };
+        if part + 1 >= max_parts {
             return;
         }
-        // Only split once the title has finished recording into this list
-        // (`front_closed`, stored after pushing the final `CLOSE` chunk) and
-        // recorded no `EXTERNAL` (e.g. DXR BLAS/TLAS build/copy) ops, which
-        // mutate global state and TLAS descriptors in strict recording order.
+        // Only split once HWRT lists finish closing (`front_closed`, stored
+        // after `CLOSE`), or for non-HWRT lists whenever no `EXTERNAL` op
+        // was recorded, since `EXTERNAL` ops mutate global/TLAS state in order.
         let Some(root) = self.root() else { return };
-        if !root.front_closed.load(Acquire) || root.has_external.load(Acquire) {
+        if (crate::hwrt::requested() && !root.front_closed.load(Acquire)) || root.has_external.load(Acquire) {
             return;
         }
-        let from = split_keep(left, part, split_parts()) as usize;
+        let from = split_keep_with_min(left, part, max_parts, min_keep) as usize;
         if from == 0 {
             return;
         }
-        let shadow = {
-            let inner = held(&self.inner);
+        let (kept, keep_front) = {
+            let mut inner = held(&self.inner);
             if inner.child.is_some() || inner.waiting_for_back || from >= inner.chunks.len() {
                 return;
             }
+            let tail = inner.chunks.split_off(from);
+            let kept = std::mem::take(&mut inner.kept);
+            let keep_front = std::mem::replace(&mut inner.chunks, tail);
+            (kept, keep_front)
+        };
+        struct RestoreChunks<'a> {
+            inner: &'a Mutex<Inner>,
+            saved: Option<(Vec<Vec<u64>>, VecDeque<Vec<u64>>)>,
+        }
+        impl<'a> RestoreChunks<'a> {
+            fn disarm(&mut self) -> (Vec<Vec<u64>>, VecDeque<Vec<u64>>) {
+                self.saved.take().expect("chunks already taken")
+            }
+        }
+        impl Drop for RestoreChunks<'_> {
+            fn drop(&mut self) {
+                if let Some((kept, mut keep_front)) = self.saved.take() {
+                    let mut inner = held(self.inner);
+                    let tail = std::mem::take(&mut inner.chunks);
+                    keep_front.extend(tail);
+                    inner.chunks = keep_front;
+                    inner.kept = kept;
+                }
+            }
+        }
+        let mut restore = RestoreChunks { inner: &self.inner, saved: Some((kept, keep_front)) };
+        let shadow = {
+            let (kept, keep_front) = restore.saved.as_ref().expect("saved above");
             let mut shadow = self
                 .start_shadow
                 .get()
                 .map_or_else(crate::draw::checkpoint::TitleShadow::default, |s| (**s).clone());
-            for kept_chunk in &inner.kept {
+            for kept_chunk in kept {
                 follow_words(kept_chunk, &mut shadow);
             }
             follow_words(current_chunk, &mut shadow);
-            for kept_future in inner.chunks.iter().take(from) {
+            for kept_future in keep_front {
                 follow_words(kept_future, &mut shadow);
             }
             shadow
@@ -1127,39 +1365,52 @@ impl Recording {
             return;
         }
         *held(&child.records) = records;
-        child.submitted_at.store(self.submitted_at.load(Relaxed), Relaxed);
         self.segments_left.store(2, Release);
         let moved = {
             let mut inner = held(&self.inner);
             let mut later = held(&child.inner);
-            if inner.waiting_for_back || from >= inner.chunks.len() {
+            if inner.waiting_for_back || inner.chunks.is_empty() {
                 drop(later);
                 drop(inner);
+                drop(restore);
                 self.segments_left.store(0, Release);
                 return;
             }
-            later.chunks = inner.chunks.split_off(from);
+            let (kept, keep_front) = restore.disarm();
+            later.chunks = std::mem::replace(&mut inner.chunks, keep_front);
+            inner.kept = kept;
             later.scheduled = true;
             let moved = later.chunks.len() as u64;
             drop(later);
             inner.child = Some(child.clone());
             moved
         };
+        let sub = self.submitted_at.load(Acquire).max(root.submitted_at.load(Acquire));
+        if sub != 0 {
+            child.submitted_at.store(sub, Release);
+        }
         if self.abandoned.load(Acquire) {
             child.abandoned.store(true, Release);
         }
         SPLITS[0].fetch_add(1, Relaxed);
         SPLITS[1].fetch_add(moved, Relaxed);
         SPLITS[4].fetch_max(u64::from(part) + 2, Relaxed);
-        child.queued_at.store(micros_now(), Relaxed);
-        if urgent_on() && child.submitted_at.load(Relaxed) != 0 {
-            let _ready = held(&READY);
-            held(&URGENT).push_back(child);
+        if timing_stats() {
+            child.queued_at.store(micros_now(), Relaxed);
+        }
+        if urgent_on() && sub != 0 {
+            let mut ready = held(&READY);
+            ready.urgent.push_back(child);
             URGENT_LEN.fetch_add(1, Relaxed);
-            notify_urgent();
+            notify_urgent_locked(&mut ready);
+            drop(ready);
+            if submit_waiting() {
+                crate::queue::line_moved();
+            }
         } else {
-            held(&READY).push_back(child);
-            READY_WORK.notify_one();
+            let mut ready = held(&READY);
+            ready.list.push_back(child);
+            notify_ready_after(ready);
         }
     }
 
@@ -1193,6 +1444,8 @@ impl Recording {
                     crate::host::fail(format_args!("a thread helping translate urgent lists panicked"));
                 }
                 crate::host::flush_retired_local();
+                crate::draw::flush_counts_local();
+                crate::list::flush_draws_local();
                 continue;
             }
             let inner = held(&self.inner);
@@ -1218,20 +1471,46 @@ impl Recording {
     /// `URGENT` or `READY` so a worker immediately picks them up).
     fn run_until(self: &Arc<Self>, stop: &dyn Fn() -> bool) {
         let mut ran_any = false;
+        let mut prev_chunk: Option<Vec<u64>> = None;
         loop {
             let (chunk, back, seq, left) = {
                 let mut inner = held(&self.inner);
+                if let Some(prev) = prev_chunk.take() {
+                    inner.kept.push(prev);
+                }
                 if ran_any && stop() && !inner.chunks.is_empty() {
                     let is_urgent = urgent_on() && self.submitted_at.load(Relaxed) != 0;
                     drop(inner);
                     if is_urgent {
-                        let _ready = held(&READY);
-                        held(&URGENT).push_front(self.clone());
+                        let mut ready = held(&READY);
+                        ready.urgent.push_front(self.clone());
                         URGENT_LEN.fetch_add(1, Relaxed);
-                        notify_urgent();
+                        notify_urgent_locked(&mut ready);
                     } else {
-                        held(&READY).push_back(self.clone());
-                        READY_WORK.notify_one();
+                        let mut ready = held(&READY);
+                        ready.list.push_back(self.clone());
+                        notify_ready_after(ready);
+                    }
+                    return;
+                }
+                if should_yield_to_fast_core(
+                    ran_any,
+                    urgent_on(),
+                    ON_FAST_CORE.get(),
+                    self.submitted_at.load(Relaxed),
+                    SUBMIT_WAITING.load(Relaxed),
+                    URGENT_AVAIL.load(Relaxed),
+                    inner.chunks.len(),
+                ) {
+                    drop(inner);
+                    {
+                        let mut ready = held(&READY);
+                        ready.urgent.push_front(self.clone());
+                        URGENT_LEN.fetch_add(1, Relaxed);
+                        notify_urgent_locked(&mut ready);
+                    }
+                    if SUBMIT_WAITING.load(Relaxed) > 0 {
+                        crate::queue::line_moved();
                     }
                     return;
                 }
@@ -1240,27 +1519,9 @@ impl Recording {
                     && !inner.chunks.is_empty()
                 {
                     drop(inner);
-                    held(&READY).push_back(self.clone());
-                    READY_WORK.notify_one();
-                    return;
-                }
-                // If a normal worker began translating a list before submission
-                // and a dedicated fast-core URGENT worker is currently idle,
-                // hand off remaining chunks so the blocking list finishes on a
-                // fast core.
-                if ran_any
-                    && !FAST_URGENT.get()
-                    && urgent_on()
-                    && self.submitted_at.load(Relaxed) != 0
-                    && URGENT_IDLE.load(Relaxed) > 0
-                    && URGENT_LEN.load(Relaxed) == 0
-                    && !inner.chunks.is_empty()
-                {
-                    drop(inner);
-                    let _ready = held(&READY);
-                    held(&URGENT).push_front(self.clone());
-                    URGENT_LEN.fetch_add(1, Relaxed);
-                    notify_urgent();
+                    let mut ready = held(&READY);
+                    ready.list.push_back(self.clone());
+                    notify_ready_after(ready);
                     return;
                 }
                 // Pieces queued behind the one taken now.
@@ -1296,30 +1557,69 @@ impl Recording {
                 self.check(seq, back);
             }
             #[cfg(windows)]
-            if left >= SPLIT_MIN && crate::live::THIN_SPLIT.get() && self.kind == 0 {
-                self.split(seq, left, &chunk);
+            let root = self.root();
+            #[cfg(windows)]
+            let is_submitted = self.submitted_at.load(Relaxed) != 0
+                || root.as_ref().is_some_and(|r| r.submitted_at.load(Relaxed) != 0);
+            #[cfg(windows)]
+            if crate::live::THIN_SPLIT.get() && split_kind_eligible(self.kind) {
+                let sub_started = is_submitted || self.submitted_at.load(Relaxed) != 0;
+                let split_min = if sub_started { SPLIT_MIN_SUBMITTED } else { SPLIT_MIN };
+                if left >= split_min {
+                    self.split(seq, left, &chunk);
+                }
             }
-            let began = std::time::Instant::now();
-            if self.began.load(Relaxed) == 0 {
+            let measure = timing_stats();
+            let began = measure.then(std::time::Instant::now);
+            if measure && self.began.load(Relaxed) == 0 {
                 self.began.store(micros_now(), Relaxed);
             }
             let waited = WAITED.get();
-            let (calls, closed, work, work_ns) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            #[cfg(windows)]
+            let _submitted_guard = SubmittedTlsGuard::enter(
+                &self.submitted_at as *const std::sync::atomic::AtomicU64,
+                root.as_ref()
+                    .map_or(std::ptr::null(), |r| &r.submitted_at as *const std::sync::atomic::AtomicU64),
+            );
+            let (calls, closed, work, work_ns, reset_us, close_us, max_op, max_op_us) =
+                translate_with(back, &chunk, || self.abandoned.load(Acquire), crate::panel_log_enabled());
+            if reset_us != 0 {
+                self.reset_us.fetch_add(reset_us, Relaxed);
+            }
+            if close_us != 0 {
+                self.close_us.fetch_add(close_us, Relaxed);
+            }
+            if max_op_us != 0 {
+                let mut prev = self.max_op_us.load(Relaxed);
+                while max_op_us > prev {
+                    match self.max_op_us.compare_exchange_weak(prev, max_op_us, Relaxed, Relaxed) {
+                        Ok(_) => {
+                            self.max_op.store(max_op, Relaxed);
+                            break;
+                        }
+                        Err(actual) => prev = actual,
+                    }
+                }
+            }
             self.work.fetch_add(work, Relaxed);
             self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
-            let elapsed_ns = began.elapsed().as_nanos() as u64;
-            if TRANSLATOR.get() {
-                flush_chunk_phases(elapsed_ns, work_ns);
+            if let Some(began) = began {
+                let elapsed_ns = began.elapsed().as_nanos() as u64;
+                if TRANSLATOR.get() {
+                    flush_chunk_phases(elapsed_ns, work_ns);
+                }
+                let us = elapsed_ns / 1000;
+                STATS[1].fetch_add(us, Relaxed);
+                self.busy.fetch_add(us, Relaxed);
             }
-            let us = elapsed_ns / 1000;
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(us, Relaxed);
-            self.busy.fetch_add(us, Relaxed);
             self.calls.fetch_add(calls, Relaxed);
-            let mut inner = held(&self.inner);
-            inner.kept.push(chunk);
             if closed {
+                let mut inner = held(&self.inner);
+                inner.kept.push(chunk);
                 self.whole(inner);
+            } else {
+                prev_chunk = Some(chunk);
             }
         }
     }
@@ -1379,11 +1679,54 @@ impl Recording {
                 STATS[2].fetch_add(1, Relaxed);
                 self.finished();
                 let at = self.submitted_at.load(Relaxed);
-                if at != 0 {
+                let late_us = if at != 0 && timing_stats() {
                     let late = micros_now().saturating_sub(at);
                     LATE[0].fetch_add(1, Relaxed);
                     LATE[1].fetch_add(late, Relaxed);
                     LATE[2].fetch_max(late, Relaxed);
+                    late
+                } else {
+                    0
+                };
+                if crate::panel_log_enabled() {
+                    let busy_us = self.busy.load(Relaxed);
+                    let work = self.work.load(Relaxed);
+                    if busy_us >= 3_000 {
+                        #[cfg(windows)]
+                        // SAFETY: plain GetCurrentThreadId query.
+                        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+                        #[cfg(not(windows))]
+                        let tid = 0u32;
+                        tracing::warn!(
+                            op = "thin_list_busy",
+                            frame = crate::frame::current(),
+                            ms = format_args!("{:.2}", busy_us as f64 / 1000.0),
+                            tid,
+                            arg1 = work,
+                            arg2 = late_us,
+                            "STALL_CALL"
+                        );
+                        if work <= 16 && busy_us >= 5_000 {
+                            let reset_us = self.reset_us.load(Relaxed);
+                            let close_us = self.close_us.load(Relaxed);
+                            let ops_us = busy_us.saturating_sub(reset_us + close_us);
+                            tracing::warn!(
+                                frame = crate::frame::current(),
+                                tid,
+                                kind = self.kind,
+                                work,
+                                calls = self.calls.load(Relaxed),
+                                busy_us,
+                                reset_us,
+                                close_us,
+                                ops_us,
+                                waited_us = self.waited.load(Relaxed),
+                                max_op = self.max_op.load(Relaxed),
+                                max_op_us = self.max_op_us.load(Relaxed),
+                                "THIN_CONVOY_SUB"
+                            );
+                        }
+                    }
                 }
                 crate::queue::line_moved();
             }
@@ -1473,6 +1816,11 @@ fn start() {
         std::thread::available_parallelism().map_or(8, |n| n.get()),
     );
     let threads = match crate::cores::list_other_cpus() {
+        Some(cap) if cap >= 8 && requested > cap - 2 => {
+            let capped = cap - 2;
+            tracing::info!(requested, cap, capped, "capping list translators with CCD1 headroom (VICTORY_LIST_OTHER=1)");
+            capped
+        }
         Some(cap) if requested > cap => {
             tracing::info!(requested, cap, "capping list translators to non-fast CPU set count (VICTORY_LIST_OTHER=1)");
             cap
@@ -1489,15 +1837,23 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        // Submitted ones first ([`URGENT`], under the same lock).
-                        if let Some(r) = held(&URGENT).pop_front() {
+                        // Submitted ones first (`READY.urgent`), yielding to woken CCD0 workers
+                        // only while `victory-submit` is blocked waiting on urgent work.
+                        let yield_to_fast = SUBMIT_WAITING.load(Relaxed) > 0
+                            && ready.urgent_pending_wake > 0
+                            && URGENT_LEN.load(Relaxed) <= ready.urgent_pending_wake;
+                        if !yield_to_fast
+                            && let Some(r) = ready.urgent.pop_front()
+                        {
                             URGENT_LEN.fetch_sub(1, Relaxed);
                             break r;
                         }
-                        match ready.pop_front() {
+                        match ready.list.pop_front() {
                             Some(r) => break r,
                             None => {
-                                let (r, waited) = READY_WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
+                                ready.ready_sleeping += 1;
+                                let (mut r, waited) = READY_WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
+                                r.ready_sleeping = r.ready_sleeping.saturating_sub(1);
                                 ready = r;
                                 // Nothing to do for a while: the copies this
                                 // thread holds (`crate::shadow::let_go_held`)
@@ -1506,6 +1862,8 @@ fn start() {
                                     drop(ready);
                                     crate::shadow::let_go_held();
                                     crate::host::flush_retired_local();
+                                    crate::draw::flush_counts_local();
+                                    crate::list::flush_draws_local();
                                     ready = held(&READY);
                                 }
                             }
@@ -1517,6 +1875,8 @@ fn start() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
                 crate::host::flush_retired_local();
+                crate::draw::flush_counts_local();
+                crate::list::flush_draws_local();
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
@@ -1525,32 +1885,46 @@ fn start() {
     }
     // On dual-CCD systems where normal translators are capped to non-fast cores
     // (`VICTORY_LIST_OTHER=1`), spawn 2 dedicated fast-core URGENT-only workers
-    // so submitted blocking lists never stall waiting for busy CCD1 workers.
-    let urgent_fast = if crate::cores::list_other_cpus().is_some() { 2 } else { 0 };
+    // so submitted blocking lists never stall waiting for busy CCD1 workers
+    // without competing excessively against the title's 8 `HIGHEST` job threads.
+    let urgent_fast = urgent_fast_for(
+        std::env::var("VICTORY_THIN_URGENT_FAST").ok().as_deref(),
+        crate::cores::list_other_cpus().is_some(),
+    );
     for u in 0..urgent_fast {
         let lane_idx = threads + u + 1;
         let worker = move || {
-            crate::cores::keep_helper_on_fast_cores("urgent list translator");
+            crate::cores::keep_helper_on_fast_cores("victory-list-urgent");
             crate::queue::no_drain_here();
+            ON_FAST_CORE.set(true);
             TRANSLATOR.set(true);
-            FAST_URGENT.set(true);
             LANE.set(lane_idx);
             loop {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        if let Some(r) = held(&URGENT).pop_front() {
+                        if let Some(r) = ready.urgent.pop_front() {
                             URGENT_LEN.fetch_sub(1, Relaxed);
+                            let wake = URGENT_LEN.load(Relaxed) > 0 && ready.ready_sleeping > 0;
+                            drop(ready);
+                            if wake {
+                                READY_WORK.notify_one();
+                            }
                             break r;
                         }
-                        URGENT_IDLE.fetch_add(1, Relaxed);
-                        let (r, waited) = URGENT_WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
-                        URGENT_IDLE.fetch_sub(1, Relaxed);
+                        ready.urgent_sleeping += 1;
+                        sync_urgent_avail(&ready);
+                        let (mut r, waited) = URGENT_WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
+                        r.urgent_sleeping = r.urgent_sleeping.saturating_sub(1);
+                        r.urgent_pending_wake = r.urgent_pending_wake.saturating_sub(1);
+                        sync_urgent_avail(&r);
                         ready = r;
                         if waited.timed_out() {
                             drop(ready);
                             crate::shadow::let_go_held();
                             crate::host::flush_retired_local();
+                            crate::draw::flush_counts_local();
+                            crate::list::flush_draws_local();
                             ready = held(&READY);
                         }
                     }
@@ -1560,6 +1934,8 @@ fn start() {
                     crate::host::fail(format_args!("an urgent thread that translates lists panicked"));
                 }
                 crate::host::flush_retired_local();
+                crate::draw::flush_counts_local();
+                crate::list::flush_draws_local();
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("victory-list-urgent-{u}")).spawn(worker) {
@@ -1567,6 +1943,15 @@ fn start() {
         }
     }
     tracing::info!(threads, urgent_fast, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+}
+
+fn urgent_fast_for(setting: Option<&str>, has_other: bool) -> usize {
+    if !has_other {
+        return 0;
+    }
+    setting
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(2, |n| n.min(4))
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -1578,12 +1963,13 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .filter_map(|&l| {
             // SAFETY: the title passes its lists, which nobody records into now.
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
+            let mark = if timing_stats() { micros_now() } else { 1 };
             if let Some(r) = &front.recording
                 && !r.done()
             {
-                r.submitted_at.store(micros_now(), Relaxed);
+                r.submitted_at.store(mark, Release);
                 for later in r.later_parts() {
-                    later.submitted_at.store(micros_now(), Relaxed);
+                    later.submitted_at.store(mark, Release);
                 }
             }
             front.close();
@@ -2107,11 +2493,28 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+#[inline]
+fn note_max_op(op_t0: Option<std::time::Instant>, op: u64, max_op: &mut u32, max_op_us: &mut u64) {
+    if let Some(t0) = op_t0 {
+        let us = t0.elapsed().as_micros() as u64;
+        if us > *max_op_us {
+            *max_op_us = us;
+            *max_op = op as u32;
+        }
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, whether the last one
 /// closed it, how many of them drew or dispatched, and nanoseconds spent in
 /// those work ops. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64, u64) {
+fn translate_with(
+    list: This,
+    stream: &[u64],
+    left: impl Fn() -> bool,
+    probe: bool,
+) -> (u64, bool, u64, u64, u64, u64, u32, u64) {
     let (mut i, mut calls, mut closed, mut work, mut work_ns) = (0, 0, false, 0, 0u64);
+    let (mut reset_us, mut close_us, mut max_op, mut max_op_us) = (0u64, 0u64, 0u32, 0u64);
     let mut skip = left();
     let measure = TRANSLATOR.get() && timing_phases();
     #[cfg(windows)]
@@ -2138,7 +2541,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
             // (A recording let go of drops it unrun.)
             if !skip {
+                let op_t0 = probe.then(std::time::Instant::now);
                 super::run_external(list, work);
+                note_max_op(op_t0, op, &mut max_op, &mut max_op_us);
             }
             continue;
         }
@@ -2147,16 +2552,19 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
         }
         let is_work = WORK_OPS.contains(&op);
         work += u64::from(is_work);
+        let op_t0 = probe.then(std::time::Instant::now);
         let work_t0 = (measure && is_work).then(std::time::Instant::now);
         if run_plain(op, list, w) {
             if let Some(t0) = work_t0 {
                 work_ns = work_ns.wrapping_add(t0.elapsed().as_nanos() as u64);
             }
+            note_max_op(op_t0, op, &mut max_op, &mut max_op_us);
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
+                let t0 = probe.then(std::time::Instant::now);
                 #[cfg(windows)]
                 drop(state_hold.take());
                 // (Only whether there is an allocator is looked at.)
@@ -2166,12 +2574,19 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
                 {
                     state_hold = super::StateHold::acquire(list);
                 }
+                if let Some(t0) = t0 {
+                    reset_us = reset_us.wrapping_add(t0.elapsed().as_micros() as u64);
+                }
             }
             CLOSE => {
+                let t0 = probe.then(std::time::Instant::now);
                 #[cfg(windows)]
                 drop(state_hold.take());
                 super::close(list);
                 closed = true;
+                if let Some(t0) = t0 {
+                    close_us = close_us.wrapping_add(t0.elapsed().as_micros() as u64);
+                }
             }
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
@@ -2252,7 +2667,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
         if let Some(t0) = work_t0 {
             work_ns = work_ns.wrapping_add(t0.elapsed().as_nanos() as u64);
         }
+        note_max_op(op_t0, op, &mut max_op, &mut max_op_us);
     }
+    (calls, closed, work, work_ns, reset_us, close_us, max_op, max_op_us)
+}
+
+#[cfg(test)]
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64, u64) {
+    let (calls, closed, work, work_ns, _, _, _, _) = translate_with(list, stream, left, false);
     (calls, closed, work, work_ns)
 }
 
@@ -2592,9 +3014,92 @@ mod tests {
         assert_eq!(split_keep(61, 1, 8), 8);
         assert_eq!(split_keep(52, 2, 8), 8);
         assert_eq!(split_keep(16, 6, 8), 8);
-        // Smaller queues still split cleanly in half without dropping below SPLIT_MIN when room exists.
+        // Smaller queues still split cleanly in half without dropping below SPLIT_KEEP_MIN when room exists.
         assert_eq!(split_keep(10, 0, 8), 4);
         assert_eq!(split_keep(6, 0, 8), 3);
         assert_eq!(split_keep(4, 0, 8), 2);
+        // 2-part and 4-part splits distribute giant direct lists evenly across workers.
+        assert_eq!(split_keep(20, 0, 2), 10);
+        assert_eq!(split_keep(40, 0, 2), 20);
+        assert_eq!(split_keep(20, 0, 4), 5);
+        assert_eq!(split_keep(600, 0, 4), 150);
+    }
+
+    #[test]
+    fn urgent_fast_defaults_off_and_honors_override() {
+        assert_eq!(urgent_fast_for(None, true), 2);
+        assert_eq!(urgent_fast_for(Some("0"), true), 0);
+        assert_eq!(urgent_fast_for(Some("1"), true), 1);
+        assert_eq!(urgent_fast_for(Some("2"), false), 0);
+        assert_eq!(urgent_fast_for(Some("9"), true), 4);
+    }
+
+    #[test]
+    fn urgent_wakeup_tracks_pending_wakes_and_avoids_lost_wakeups() {
+        assert_eq!(urgent_wake_decision(0, 2, 0), (false, false));
+        assert_eq!(urgent_wake_decision(1, 2, 0), (true, false));
+        assert_eq!(urgent_wake_decision(2, 2, 1), (true, true));
+        assert_eq!(urgent_wake_decision(3, 2, 2), (false, true));
+        assert_eq!(urgent_wake_decision(1, 0, 0), (false, true));
+    }
+
+    #[test]
+    fn ccd1_straggler_yield_condition_gates_cleanly() {
+        assert!(!should_yield_to_fast_core(true, true, false, 123, 1, 1, 2));
+        assert!(!should_yield_to_fast_core(false, true, false, 123, 1, 1, 2));
+        assert!(!should_yield_to_fast_core(true, false, false, 123, 1, 1, 2));
+        assert!(!should_yield_to_fast_core(true, true, true, 123, 1, 1, 2));
+        assert!(!should_yield_to_fast_core(true, true, false, 0, 1, 1, 2));
+        assert!(!should_yield_to_fast_core(true, true, false, 123, 0, 1, 2));
+        assert!(!should_yield_to_fast_core(true, true, false, 123, 0, 1, 4));
+        assert!(!should_yield_to_fast_core(true, true, false, 123, 0, 0, 4));
+        assert!(!should_yield_to_fast_core(true, true, false, 123, 1, 0, 2));
+        assert!(!should_yield_to_fast_core(true, true, false, 123, 1, 1, 1));
+    }
+
+    #[test]
+    fn adaptive_split_parts_and_floor_scale_with_list_length() {
+        assert_eq!(adaptive_split_parts(10), 2);
+        assert_eq!(adaptive_split_parts(31), 2);
+        assert_eq!(adaptive_split_parts(32), 3);
+        assert_eq!(adaptive_split_parts(36), 3);
+        assert_eq!(adaptive_split_parts(47), 3);
+        assert_eq!(adaptive_split_parts(48), 4);
+        assert_eq!(adaptive_split_parts(60), 4);
+
+        // Adaptive max_parts > 2 floors kept chunks at 12 (`SPLIT_KEEP_ADAPTIVE_MIN`).
+        assert_eq!(split_keep_with_min(32, 0, 3, SPLIT_KEEP_ADAPTIVE_MIN), 12);
+        assert_eq!(split_keep_with_min(36, 0, 3, SPLIT_KEEP_ADAPTIVE_MIN), 12);
+        assert_eq!(split_keep_with_min(60, 0, 4, SPLIT_KEEP_ADAPTIVE_MIN), 15);
+    }
+
+    #[test]
+    fn compute_lists_are_eligible_for_splitting() {
+        assert!(split_kind_eligible(0));
+        assert!(split_kind_eligible(2));
+        assert!(!split_kind_eligible(3));
+    }
+
+    #[test]
+    fn current_submitted_reflects_live_atomic_updates_and_resets_on_drop() {
+        use std::sync::atomic::AtomicU64;
+
+        let rec_submitted = AtomicU64::new(0);
+        let root_submitted = AtomicU64::new(0);
+        assert!(!current_submitted());
+        {
+            let _guard = SubmittedTlsGuard::enter(
+                &rec_submitted as *const AtomicU64,
+                &root_submitted as *const AtomicU64,
+            );
+            assert!(!current_submitted());
+            root_submitted.store(42, Relaxed);
+            assert!(current_submitted());
+            root_submitted.store(0, Relaxed);
+            assert!(!current_submitted());
+            rec_submitted.store(7, Relaxed);
+            assert!(current_submitted());
+        }
+        assert!(!current_submitted());
     }
 }

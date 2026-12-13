@@ -10,6 +10,7 @@
 //! slowest PSOs per frame.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -17,7 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 /// Maximum timestamp queries per command list (`MAX_QUERIES - 1` spans).
-const MAX_QUERIES: u32 = 512;
+const MAX_QUERIES: u32 = 2048;
 
 /// Reject obviously bogus intervals (clock wrap or multi-second stalls).
 const MAX_SPAN_NS: u64 = 500_000_000;
@@ -67,11 +68,17 @@ struct SpanState {
     submitted: bool,
 }
 
+const TIMER_POOL_MAX: usize = 768;
+static TIMER_POOL: Mutex<Vec<std::sync::Arc<ListTimer>>> = Mutex::new(Vec::new());
+
 /// Per-`HostList` GPU timestamp heap + persistently mapped readback buffer.
 pub(crate) struct ListTimer {
     heap: ID3D12QueryHeap,
     readback: ID3D12Resource,
     mapped: usize,
+    dispatches: AtomicU32,
+    indirects: AtomicU32,
+    barriers: AtomicU32,
     state: Mutex<SpanState>,
 }
 
@@ -92,6 +99,32 @@ impl Drop for ListTimer {
 }
 
 impl ListTimer {
+    pub(crate) fn take_or_new(device: &ID3D12Device) -> Option<std::sync::Arc<Self>> {
+        if let Some(timer) = TIMER_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(timer);
+        }
+        Self::new(device).map(std::sync::Arc::new)
+    }
+
+    pub(crate) fn recycle(timer: std::sync::Arc<Self>) {
+        if std::sync::Arc::strong_count(&timer) != 1 {
+            return;
+        }
+        timer.dispatches.store(0, Ordering::Relaxed);
+        timer.indirects.store(0, Ordering::Relaxed);
+        timer.barriers.store(0, Ordering::Relaxed);
+        {
+            let mut state = timer.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.labels.clear();
+            state.resolved_queries = 0;
+            state.submitted = false;
+        }
+        let mut pool = TIMER_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < TIMER_POOL_MAX {
+            pool.push(timer);
+        }
+    }
+
     pub(crate) fn new(device: &ID3D12Device) -> Option<Self> {
         let mut heap: Option<ID3D12QueryHeap> = None;
         let mut readback: Option<ID3D12Resource> = None;
@@ -140,6 +173,9 @@ impl ListTimer {
                 heap,
                 readback,
                 mapped: ptr as usize,
+                dispatches: AtomicU32::new(0),
+                indirects: AtomicU32::new(0),
+                barriers: AtomicU32::new(0),
                 state: Mutex::new(SpanState {
                     labels: Vec::with_capacity(32),
                     resolved_queries: 0,
@@ -147,6 +183,21 @@ impl ListTimer {
                 }),
             })
         }
+    }
+
+    #[inline]
+    pub(crate) fn note_dispatch(&self) {
+        self.dispatches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn note_indirect(&self) {
+        self.indirects.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn note_barrier(&self) {
+        self.barriers.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Starts a new coalesced GPU timestamp span if `label` differs from the
@@ -191,7 +242,11 @@ impl ListTimer {
 
     /// Harvests completed GPU timestamps after the list has finished executing
     /// on the GPU (called from `HostList::reset` or `Drop`) and resets span state.
-    pub(crate) fn harvest(&self, freq: u64) {
+    pub(crate) fn harvest(&self, freq: u64, is_compute: bool, barrier_diag: (u32, u32, u32)) {
+        let dispatches = self.dispatches.swap(0, Ordering::Relaxed);
+        let indirects = self.indirects.swap(0, Ordering::Relaxed);
+        let barriers = self.barriers.swap(0, Ordering::Relaxed);
+        let (buf_b, glob_b, leg_b) = barrier_diag;
         let (labels, resolved, submitted) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let labels = std::mem::take(&mut state.labels);
@@ -206,9 +261,78 @@ impl ListTimer {
         // SAFETY: GPU execution for this list has completed before `reset`/`Drop`,
         // and `mapped` is persistently mapped for `MAX_QUERIES` `u64` entries.
         let stamps = unsafe { std::slice::from_raw_parts(self.mapped as *const u64, count) };
+        let spans = labels.len().min(count.saturating_sub(1));
+        if stamps[count - 1] > stamps[0] {
+            let list_ns = ticks_to_ns(stamps[count - 1] - stamps[0], freq);
+            if (4_000_000..=MAX_SPAN_NS).contains(&list_ns) {
+                let mut total_span_ns: u64 = 0;
+                let mut by_label: HashMap<&str, (u64, u32, u64)> = HashMap::new();
+                for i in 0..spans {
+                    if stamps[i + 1] < stamps[i] {
+                        continue;
+                    }
+                    let ns = ticks_to_ns(stamps[i + 1] - stamps[i], freq);
+                    if ns <= MAX_SPAN_NS {
+                        total_span_ns = total_span_ns.saturating_add(ns);
+                        let label = if spans == 1 && labels[0] == "list_head" {
+                            "list_no_draw"
+                        } else {
+                            labels[i].as_str()
+                        };
+                        let entry = by_label.entry(label).or_insert((0, 0, 0));
+                        entry.0 = entry.0.saturating_add(ns);
+                        entry.1 += 1;
+                        entry.2 = entry.2.max(ns);
+                    }
+                }
+                let mut sorted: Vec<(&str, u64, u32, u64)> = by_label
+                    .into_iter()
+                    .map(|(label, (sum_ns, count, max_ns))| (label, sum_ns, count, max_ns))
+                    .collect();
+                sorted.sort_unstable_by_key(|s| std::cmp::Reverse(s.1));
+                let mut by_label_str = String::new();
+                for (idx, (label, sum_ns, count, max_ns)) in sorted.into_iter().take(6).enumerate() {
+                    if idx > 0 {
+                        by_label_str.push_str(", ");
+                    }
+                    use std::fmt::Write;
+                    let _ = write!(
+                        by_label_str,
+                        "{label}:{:.2}ms({count}x,max={:.2}ms)",
+                        sum_ns as f64 / 1e6,
+                        max_ns as f64 / 1e6,
+                    );
+                }
+                let mut seq_str = String::new();
+                for (idx, l) in labels.iter().take(12).enumerate() {
+                    if idx > 0 {
+                        seq_str.push_str(" -> ");
+                    }
+                    let label = if spans == 1 && l == "list_head" {
+                        "list_no_draw"
+                    } else {
+                        l.as_str()
+                    };
+                    seq_str.push_str(label);
+                }
+                tracing::warn!(
+                    frame = crate::frame::current(),
+                    list_ms = format_args!("{:.2}", list_ns as f64 / 1e6),
+                    span_sum_ms = format_args!("{:.2}", total_span_ns as f64 / 1e6),
+                    spans,
+                    compute = is_compute,
+                    dispatches,
+                    indirects,
+                    barriers,
+                    buf_b,
+                    glob_b,
+                    leg_b,
+                    "GPU_SLOW_LIST by_label=[{by_label_str}] seq=[{seq_str}]"
+                );
+            }
+        }
         let mut agg = AGG.lock().unwrap_or_else(|e| e.into_inner());
         let agg = agg.get_or_insert_with(Aggregator::new);
-        let spans = labels.len().min(count.saturating_sub(1));
         if stamps[count - 1] > stamps[0]
             && ticks_to_ns(stamps[count - 1] - stamps[0], freq) <= MAX_SPAN_NS
             && agg.intervals.len() < 32_768
@@ -301,62 +425,14 @@ pub(crate) fn line(frames: f64) {
         agg.last_report = Instant::now();
         snap
     };
-    let (frames_acc, lists, total_ns, cats, by_pso, mut intervals, freq) = snapshot;
+    let (frames_acc, lists, total_ns, cats, by_pso, intervals, freq) = snapshot;
     let to_ms = |ns: u64| (ns as f64) / (frames_acc * 1_000_000.0);
     let head_ms = by_pso.get("list_head").map_or(0.0, |v| to_ms(v.0));
     let no_draw_ms = by_pso.get("list_no_draw").map_or(0.0, |v| to_ms(v.0));
     let present_ms = by_pso.get("present_compose").map_or(0.0, |v| to_ms(v.0))
         + by_pso.get("present_copy").map_or(0.0, |v| to_ms(v.0));
-    let mut gap_pairs: HashMap<(String, String), (u64, u64)> = HashMap::new();
-    let mut gap_buckets_ns = [0u64; 4];
-    let mut gap_buckets_cnt = [0u64; 4];
-    let (wall_ms, union_ms, gap_ms) = if intervals.len() >= 2 && freq > 0 {
-        intervals.sort_unstable_by_key(|(s, _, _, _)| *s);
-        let min_s = intervals[0].0;
-        let mut max_e = intervals[0].1;
-        let mut cur_s = intervals[0].0;
-        let mut cur_e = intervals[0].1;
-        let mut cur_last = intervals[0].3.clone();
-        let mut union_ticks = 0u64;
-        for (s, e, first_l, last_l) in intervals.into_iter().skip(1) {
-            if s <= cur_e {
-                if e >= cur_e {
-                    cur_e = e;
-                    cur_last = last_l;
-                }
-            } else {
-                let g_ns = ticks_to_ns(s.saturating_sub(cur_e), freq);
-                if g_ns > 0 && g_ns <= MAX_SPAN_NS {
-                    let b = if g_ns < 20_000 {
-                        0
-                    } else if g_ns < 100_000 {
-                        1
-                    } else if g_ns < 500_000 {
-                        2
-                    } else {
-                        3
-                    };
-                    gap_buckets_ns[b] += g_ns;
-                    gap_buckets_cnt[b] += 1;
-                    let entry = gap_pairs.entry((cur_last.clone(), first_l)).or_insert((0, 0));
-                    entry.0 += g_ns;
-                    entry.1 += 1;
-                }
-                union_ticks += cur_e.saturating_sub(cur_s);
-                cur_s = s;
-                cur_e = e;
-                cur_last = last_l;
-            }
-            max_e = max_e.max(e);
-        }
-        union_ticks += cur_e.saturating_sub(cur_s);
-        let wall_ticks = max_e.saturating_sub(min_s);
-        let w = to_ms(ticks_to_ns(wall_ticks, freq));
-        let u = to_ms(ticks_to_ns(union_ticks, freq));
-        (w, u, (w - u).max(0.0))
-    } else {
-        (0.0, 0.0, 0.0)
-    };
+    let (wall_ms, union_ms, gap_ms, gap_buckets_ns, gap_buckets_cnt, gap_pairs) =
+        summarize_timeline(intervals, freq, frames_acc);
     tracing::info!(
         "gpu timings per frame (VICTORY_GPU_TIMINGS=1, {:.1} lists/f): total {:.2} ms | compute {:.2}, mesh {:.2}, vertex {:.2}, clamp {:.2}, epilogue {:.2}, other {:.2} ms | wall {:.2}, union {:.2}, outside {:.2} (head {:.2}, no_draw {:.2}, present {:.2})",
         lists as f64 / frames_acc,
@@ -426,9 +502,72 @@ pub(crate) fn line(frames: f64) {
     tracing::info!("gpu timings top {top_n} PSOs (ms/frame): {top}");
 }
 
+#[allow(clippy::type_complexity)]
+fn summarize_timeline(
+    mut intervals: Vec<(u64, u64, String, String)>,
+    freq: u64,
+    frames_acc: f64,
+) -> (
+    f64,
+    f64,
+    f64,
+    [u64; 4],
+    [u64; 4],
+    HashMap<(String, String), (u64, u64)>,
+) {
+    let mut gap_pairs: HashMap<(String, String), (u64, u64)> = HashMap::new();
+    let mut gap_buckets_ns = [0u64; 4];
+    let mut gap_buckets_cnt = [0u64; 4];
+    if intervals.len() < 2 || freq == 0 || frames_acc <= 0.0 {
+        return (0.0, 0.0, 0.0, gap_buckets_ns, gap_buckets_cnt, gap_pairs);
+    }
+    intervals.sort_unstable_by_key(|(s, _, _, _)| *s);
+    let mut cur_s = intervals[0].0;
+    let mut cur_e = intervals[0].1;
+    let mut cur_last = intervals[0].3.clone();
+    let mut union_ticks = 0u64;
+    let mut in_window_gaps_ns = 0u64;
+    for (s, e, first_l, last_l) in intervals.into_iter().skip(1) {
+        if s <= cur_e {
+            if e >= cur_e {
+                cur_e = e;
+                cur_last = last_l;
+            }
+        } else {
+            let g_ns = ticks_to_ns(s.saturating_sub(cur_e), freq);
+            if g_ns > 0 && g_ns <= MAX_SPAN_NS {
+                in_window_gaps_ns = in_window_gaps_ns.saturating_add(g_ns);
+                let b = if g_ns < 20_000 {
+                    0
+                } else if g_ns < 100_000 {
+                    1
+                } else if g_ns < 500_000 {
+                    2
+                } else {
+                    3
+                };
+                gap_buckets_ns[b] += g_ns;
+                gap_buckets_cnt[b] += 1;
+                let entry = gap_pairs.entry((cur_last.clone(), first_l)).or_insert((0, 0));
+                entry.0 += g_ns;
+                entry.1 += 1;
+            }
+            union_ticks += cur_e.saturating_sub(cur_s);
+            cur_s = s;
+            cur_e = e;
+            cur_last = last_l;
+        }
+    }
+    union_ticks += cur_e.saturating_sub(cur_s);
+    let to_ms = |ns: u64| (ns as f64) / (frames_acc * 1_000_000.0);
+    let u = to_ms(ticks_to_ns(union_ticks, freq));
+    let gap_ms = to_ms(in_window_gaps_ns);
+    (u + gap_ms, u, gap_ms, gap_buckets_ns, gap_buckets_cnt, gap_pairs)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Cat, categorize, ticks_to_ns};
+    use super::{Cat, categorize, summarize_timeline, ticks_to_ns};
 
     #[test]
     fn categorize_and_convert_ticks_accurately() {
@@ -445,5 +584,24 @@ mod tests {
         assert_eq!(ticks_to_ns(25_000_000_000, 1_000_000_000), 25_000_000_000);
         assert_eq!(ticks_to_ns(0, 100_000_000), 0);
         assert_eq!(ticks_to_ns(100, 0), 0);
+    }
+
+    #[test]
+    fn stale_multi_second_gap_does_not_inflate_wall_or_outside() {
+        // 1 GHz clock, 100 frames: stale present interval at t=0..1ms, then
+        // 10-second gap (> MAX_SPAN_NS=500ms), then active frame work with a 0.2ms real gap.
+        let g = 1_000_000_000u64;
+        let intervals = vec![
+            (0, 1_000_000, "present_copy".to_string(), "present_copy".to_string()),
+            (10_000_000_000, 10_010_000_000, "a".to_string(), "a".to_string()),
+            (10_010_200_000, 10_015_200_000, "b".to_string(), "b".to_string()),
+        ];
+        let (wall_ms, union_ms, outside_ms, buckets, counts, _) = summarize_timeline(intervals, g, 100.0);
+        // Active union = 1ms + 10ms + 5ms = 16ms across 100f => 0.16ms/f; real gap = 0.2ms => 0.002ms/f.
+        assert!((union_ms - 0.16).abs() < 1e-6, "union={union_ms}");
+        assert!((outside_ms - 0.002).abs() < 1e-6, "outside={outside_ms}");
+        assert!((wall_ms - (union_ms + outside_ms)).abs() < 1e-6, "wall={wall_ms}");
+        assert_eq!(counts[2], 1);
+        assert_eq!(buckets[2], 200_000);
     }
 }

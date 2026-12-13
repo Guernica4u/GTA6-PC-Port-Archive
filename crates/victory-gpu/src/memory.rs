@@ -1394,9 +1394,16 @@ impl Memory {
         }
         self.stats.faults += pages.len() as u64;
         // Each is an access that read 0 or was dropped.
+        let low_zero = made == 0 && pages.iter().all(|&p| p.saturating_mul(PAGE) < (4 << 30));
+        static SAID_LOW_ZERO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if said < 40 || said.is_multiple_of(100) {
+        let should_log = if low_zero {
+            !SAID_LOW_ZERO.swap(true, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            said < 40 || said.is_multiple_of(100)
+        };
+        if should_log {
             let some: Vec<String> = pages
                 .iter()
                 .step_by(pages.len().div_ceil(12))
@@ -1792,7 +1799,14 @@ pub fn ready_ahead(ranges: &[(u64, u64)]) -> usize {
     if !crate::toggled!("VICTORY_BVH_REHYDRATE_PREPARE") {
         return 0;
     }
-    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = match MEMORY.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _stall = crate::StallProbe::begin("memory_lock_wait", 0, 0);
+            MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    };
     if guard.is_none() {
         *guard = Memory::new();
     }
@@ -1806,10 +1820,12 @@ pub fn ready_ahead(ranges: &[(u64, u64)]) -> usize {
         if address == 0 || len == 0 || first > end {
             continue;
         }
-        while m.free.len() < spare_pages()
-            && m.pages.len() + m.free.len() < most_pages()
-            && m.another()
-        {}
+        while m.free.len() < spare_pages() && m.pages.len() + m.free.len() < most_pages() {
+            let _stall = crate::StallProbe::begin("memory_another", m.arenas.len(), 0);
+            if !m.another() {
+                break;
+            }
+        }
         let fresh: Vec<u64> = (first..=end).filter(|&p| m.copy_of(p).is_none()).collect();
         m.ready(address, (end + 1) * PAGE - address);
         for page in fresh {
@@ -1839,7 +1855,14 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
-    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = match MEMORY.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _stall = crate::StallProbe::begin("memory_lock_wait", 0, 0);
+            MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    };
     if guard.is_none() {
         *guard = Memory::new();
     }
@@ -1854,7 +1877,12 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < spare_pages() && m.pages.len() + m.free.len() < most_pages() && m.another() {}
+    while builds && m.free.len() < spare_pages() && m.pages.len() + m.free.len() < most_pages() {
+        let _stall = crate::StallProbe::begin("memory_another", m.arenas.len(), 0);
+        if !m.another() {
+            break;
+        }
+    }
     m.stats.uses[usize::from(builds)] += 1;
     #[cfg(feature = "diagnostics")]
     if let Some(program) = list.program_now() {

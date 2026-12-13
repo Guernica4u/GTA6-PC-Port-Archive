@@ -107,11 +107,9 @@ pub(crate) const PUSH_SCOPED_TLS_ALLOC_PROLOGUE: &[u8] = &[
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
-#[inline(always)]
-pub(crate) fn lcm_u64(a: u64, b: u64) -> u64 {
-    if a.is_power_of_two() && b.is_power_of_two() {
-        return a.max(b);
-    }
+#[cold]
+#[inline(never)]
+fn lcm_u64_slow(a: u64, b: u64) -> u64 {
     let (mut x, mut y) = if a >= b { (a, b) } else { (b, a) };
     while y != 0 {
         let r = x % y;
@@ -122,12 +120,39 @@ pub(crate) fn lcm_u64(a: u64, b: u64) -> u64 {
 }
 
 #[inline(always)]
+pub(crate) fn lcm_u64(a: u64, b: u64) -> u64 {
+    if a.is_power_of_two() && b.is_power_of_two() {
+        return a.max(b);
+    }
+    lcm_u64_slow(a, b)
+}
+
+#[cold]
+#[inline(never)]
+fn align_down_rel_slow(offset: u64, sum: u64, align: u64) -> u64 {
+    offset.wrapping_sub(sum % align)
+}
+
+#[inline(always)]
 pub(crate) fn align_down_rel_inner(offset: u64, base_off: u64, align: u64) -> u64 {
     let sum = base_off.wrapping_add(offset);
     if align.is_power_of_two() {
         offset.wrapping_sub(sum & align.wrapping_sub(1))
     } else {
-        offset.wrapping_sub(sum % align)
+        align_down_rel_slow(offset, sum, align)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn align_up_rel_slow(offset: u64, sum: u64, align: u64) -> u64 {
+    let rem = sum % align;
+    if rem == 0 {
+        offset
+    } else {
+        let am1 = align.wrapping_sub(1);
+        let adj_sum = sum.wrapping_add(am1);
+        offset.wrapping_add(am1).wrapping_sub(adj_sum % align)
     }
 }
 
@@ -143,14 +168,7 @@ pub(crate) fn align_up_rel_inner(offset: u64, base_off: u64, align: u64) -> u64 
             offset.wrapping_add(align - rem)
         }
     } else {
-        let rem = sum % align;
-        if rem == 0 {
-            offset
-        } else {
-            let am1 = align.wrapping_sub(1);
-            let adj_sum = sum.wrapping_add(am1);
-            offset.wrapping_add(am1).wrapping_sub(adj_sum % align)
-        }
+        align_up_rel_slow(offset, sum, align)
     }
 }
 
@@ -218,7 +236,10 @@ unsafe fn alloc_lcm_bump_core(
             let new_state = ((lo as i64) as u64) | (aligned << 32);
             match state_atomic.compare_exchange_weak(state, new_state, Acquire, Relaxed) {
                 Ok(_) => return Some((aligned as u32 as u64).wrapping_add(pool_base)),
-                Err(actual) => state = actual,
+                Err(actual) => {
+                    core::hint::spin_loop();
+                    state = actual;
+                }
             }
         }
     } else {
@@ -233,7 +254,10 @@ unsafe fn alloc_lcm_bump_core(
             let new_state = (state & 0xffff_ffff_0000_0000) | ((next_lo as i64) as u64);
             match state_atomic.compare_exchange_weak(state, new_state, Acquire, Relaxed) {
                 Ok(_) => return Some((aligned as u32 as u64).wrapping_add(pool_base)),
-                Err(actual) => state = actual,
+                Err(actual) => {
+                    core::hint::spin_loop();
+                    state = actual;
+                }
             }
         }
     }

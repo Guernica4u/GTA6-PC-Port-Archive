@@ -316,7 +316,8 @@ impl Ripe {
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
-        self.ahead == 0 || block.made <= self.finished
+        (self.ahead == 0 || block.made <= self.finished)
+            && crate::host::residency_completed(block.residency_val)
     }
 }
 
@@ -396,6 +397,8 @@ struct Block<B> {
     used_to: u64,
     /// The newest submission begun when it was made ([`Ripe`]).
     made: u64,
+    /// `EnqueueMakeResident` fence value (`0` if already synchronously resident).
+    residency_val: u64,
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
@@ -598,30 +601,21 @@ impl<B: Clone> Pool<B> {
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
-    /// The same from a block that is ripe, if one has room; `make` makes one
-    /// ahead too, when few are empty.
-    ///
-    /// Blocks retired to stay within the spares go into `retired` instead of
-    /// being dropped: the caller drops them once the pool's lock is released
-    /// (see [`Pool::reclaim`]).
-    fn take_ripe(
+    /// Selects a cuttable slice from a ripe block (or oldest completed-residency
+    /// unripe block when `ripe.ahead > 0`), without triggering synchronous growth.
+    fn pick_existing_cut(
         &mut self,
         len: u64,
         align: u64,
         now: u64,
         ripe: Ripe,
-        mut make: impl FnMut() -> Option<B>,
         retired: &mut Vec<B>,
-    ) -> Option<(Piece, B, bool)> {
-        // With blocks made ahead, what would be an allocation of its own (and
-        // new when the card first reads it) lies in one of those too.
+    ) -> Option<(usize, u64)> {
         if len == 0 || len > if ripe.ahead > 0 { self.size } else { self.size / 2 } {
             return None;
         }
         *retired = self.rested(now);
         let mut found = if self.fullest {
-            // The fullest first: sparse blocks drain, and go once empty;
-            // small pieces to blocks of small ones first, empty blocks last.
             let small = len <= SMALL;
             let mut order: Vec<(bool, bool, std::cmp::Reverse<u64>, usize)> = self
                 .blocks
@@ -643,12 +637,72 @@ impl<B: Clone> Pool<B> {
             })
         };
         if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            // The oldest unripe block whose async residency has landed.
+            let mut unripe: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref()?;
+                    crate::host::residency_completed(b.residency_val).then_some((b.made, i))
+                })
+                .collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.cut(i, len, align)?)));
         }
+        found
+    }
+
+    /// Takes from an already-present ripe (or residency-ready unripe) block without
+    /// growing synchronously; sets `wants_ahead` if empty headroom dipped below `ripe.ahead`.
+    fn take_existing_ripe(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        retired: &mut Vec<B>,
+    ) -> Option<(Piece, B, bool)> {
+        let (i, start) = self.pick_existing_cut(len, align, now, ripe, retired)?;
+        if ripe.ahead > 0 {
+            if !ripe.is(self.blocks[i].as_ref()?) {
+                let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(target: victory_core::logging::STATS_TARGET, "textures cut from blocks made while lists ran that still run: {n}");
+                }
+            }
+            if self.empty_blocks() < ripe.ahead && self.grow_aside {
+                self.wants_ahead = true;
+            }
+        }
+        let block = self.blocks[i].as_mut()?;
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + len);
+        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+    }
+
+    /// The same from a block that is ripe, if one has room; `make` makes one
+    /// ahead too, when few are empty.
+    ///
+    /// Blocks retired to stay within the spares go into `retired` instead of
+    /// being dropped: the caller drops them once the pool's lock is released
+    /// (see [`Pool::reclaim`]).
+    #[cfg(test)]
+    fn take_ripe(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        mut make: impl FnMut() -> Option<B>,
+        retired: &mut Vec<B>,
+    ) -> Option<(Piece, B, bool)> {
+        // With blocks made ahead, what would be an allocation of its own (and
+        // new when the card first reads it) lies in one of those too.
+        if len == 0 || len > if ripe.ahead > 0 { self.size } else { self.size / 2 } {
+            return None;
+        }
+        let found = self.pick_existing_cut(len, align, now, ripe, retired);
         let (i, start) = match found {
             Some(found) => found,
             None => {
@@ -683,6 +737,7 @@ impl<B: Clone> Pool<B> {
     /// A new block from `make`, unless one was refused less than 500 ms ago
     /// (codec-d/cool_fox 08e4574d: a refused 64 MiB block is not asked for
     /// again for each small texture; the blocks there are still used).
+    #[cfg(test)]
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
         if now < self.retry_growth_at {
             return None;
@@ -695,6 +750,10 @@ impl<B: Clone> Pool<B> {
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
+        self.add_async(memory, made, 0)
+    }
+
+    fn add_async(&mut self, memory: B, made: u64, residency_val: u64) -> usize {
         let i = match self.blocks.iter().position(Option::is_none) {
             Some(i) => i,
             None => {
@@ -707,6 +766,7 @@ impl<B: Clone> Pool<B> {
             free: Ranges::new(self.size),
             used_to: 0,
             made,
+            residency_val,
             since: crate::host::now_ms(),
             held: 0,
             hint: self.size,
@@ -1350,19 +1410,25 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece, tight: u64, small: boo
     }
 }
 
-/// Allocates a resident, mapped heap of `size` bytes for placed textures.
-fn make_texture_block(
+/// Allocates a heap of `size` bytes for placed textures. When `async_residency`
+/// is true (`victory-ripener`), uses non-blocking `EnqueueMakeResident`; otherwise
+/// makes it synchronously resident and mapped before returning.
+fn make_texture_block_inner(
     device: &ID3D12Device,
     size: u64,
     slot: &'static std::sync::OnceLock<usize>,
     category: &'static str,
     label: &'static str,
-) -> Option<ID3D12Heap> {
+    async_residency: bool,
+    caller: &'static std::panic::Location<'static>,
+) -> Option<(ID3D12Heap, u64)> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
+            | crate::host::not_resident()
+            | crate::host::not_zeroed_flag(device),
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
@@ -1370,29 +1436,85 @@ fn make_texture_block(
         crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, size_mb = size >> 20, "no block of texture memory");
     }
-    if let Some(h) = &heap
-        && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-    {
-        tracing::warn!(error = %e, size_mb = size >> 20, "a block of texture memory is not resident");
-        return None;
-    }
-    if let Some(h) = &heap {
-        crate::ledger::note(h, crate::ledger::slot_in(slot, category, true), size, || label.into());
-    }
-    heap
+    let heap = heap?;
+    let val = if async_residency {
+        match crate::host::enqueue_resident(device, &heap) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, size_mb = size >> 20, "a block of texture memory could not enqueue residency");
+                return None;
+            }
+        }
+    } else {
+        if let Err(e) = crate::host::resident_at(device, &heap, caller).and_then(|()| crate::host::mapped_at(device, caller)) {
+            tracing::warn!(error = %e, size_mb = size >> 20, "a block of texture memory is not resident");
+            return None;
+        }
+        0
+    };
+    crate::ledger::note(&heap, crate::ledger::slot_in(slot, category, true), size, || label.into());
+    Some((heap, val))
 }
 
 /// A new block of texture memory, resident and mapped into the card's address
 /// space; `None` if the host refused.
+#[track_caller]
 fn texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
     static SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    make_texture_block(device, block(), &SLOT, "blocks of textures", "a block of textures")
+    make_texture_block_inner(
+        device,
+        block(),
+        &SLOT,
+        "blocks of textures",
+        "a block of textures",
+        false,
+        std::panic::Location::caller(),
+    )
+    .map(|(h, _)| h)
+}
+
+/// Async-resident 32 MiB texture block for [`ripener`].
+fn texture_block_async(device: &ID3D12Device) -> Option<(ID3D12Heap, u64)> {
+    static SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    make_texture_block_inner(
+        device,
+        block(),
+        &SLOT,
+        "blocks of textures",
+        "a block of textures",
+        true,
+        std::panic::Location::caller(),
+    )
 }
 
 /// A new 16 MiB block dedicated to 4 KiB-aligned small textures.
+#[track_caller]
 fn small_texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
     static SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    make_texture_block(device, SMALL_BLOCK, &SLOT, "blocks of small textures", "a block of small textures")
+    make_texture_block_inner(
+        device,
+        SMALL_BLOCK,
+        &SLOT,
+        "blocks of small textures",
+        "a block of small textures",
+        false,
+        std::panic::Location::caller(),
+    )
+    .map(|(h, _)| h)
+}
+
+/// Async-resident 16 MiB small-texture block for [`ripener`].
+fn small_texture_block_async(device: &ID3D12Device) -> Option<(ID3D12Heap, u64)> {
+    static SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    make_texture_block_inner(
+        device,
+        SMALL_BLOCK,
+        &SLOT,
+        "blocks of small textures",
+        "a block of small textures",
+        true,
+        std::panic::Location::caller(),
+    )
 }
 
 /// Whether blocks of textures made ahead are made by a thread of their own
@@ -1446,21 +1568,22 @@ fn ripener(device: ID3D12Device) {
         }
         loop {
             let ripe = Ripe::now();
+            let made_at = ripe.started;
             {
                 let mut pool = lock(&TEXTURES);
                 ensure_large_pool_size(&mut pool);
-                if pool.empty_blocks() >= ripe.ahead || now() < pool.retry_growth_at {
+                if pool.empty_blocks() >= ripe.ahead.saturating_add(1) || now() < pool.retry_growth_at {
                     break;
                 }
             }
-            let block = texture_block(&device);
+            let block = texture_block_async(&device);
             let mut pool = lock(&TEXTURES);
             ensure_large_pool_size(&mut pool);
             match block {
                 // (Made after the submissions begun by now: ripe once they
-                // are done, as for the taker's.)
-                Some(block) => {
-                    pool.add(block, Ripe::now().started);
+                // are done and async residency lands.)
+                Some((block, val)) => {
+                    pool.add_async(block, made_at, val);
                     drop(pool);
                     let n = RIPENED.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_power_of_two() {
@@ -1476,18 +1599,20 @@ fn ripener(device: ID3D12Device) {
         // Ripen dedicated 16 MiB small-texture blocks off the critical
         // translator/texture-pass threads as well.
         loop {
-            let small_ahead = Ripe::now().ahead.min(1);
+            let ripe = Ripe::now();
+            let small_ahead = ripe.ahead.min(2);
+            let made_at = ripe.started;
             {
                 let pool = lock(&SMALL_TEXTURES);
                 if pool.empty_blocks() >= small_ahead || now() < pool.retry_growth_at {
                     break;
                 }
             }
-            let block = small_texture_block(&device);
+            let block = small_texture_block_async(&device);
             let mut pool = lock(&SMALL_TEXTURES);
             match block {
-                Some(block) => {
-                    pool.add(block, Ripe::now().started);
+                Some((block, val)) => {
+                    pool.add_async(block, made_at, val);
                 }
                 None => {
                     pool.retry_growth_at = now().saturating_add(500);
@@ -1501,11 +1626,123 @@ fn ripener(device: ID3D12Device) {
 /// Blocks of textures the ripener made.
 static RIPENED: AtomicU64 = AtomicU64::new(0);
 
+static GROW_SMALL: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+static GROW_LARGE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+struct PoolGrowGuard(&'static (Mutex<bool>, std::sync::Condvar));
+
+impl Drop for PoolGrowGuard {
+    fn drop(&mut self) {
+        *self.0 .0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0 .1.notify_all();
+    }
+}
+
+/// Takes a texture placement from `pool_lock`, performing any fallback block
+/// allocation **outside** the pool mutex under single-flight `grow_lock` so
+/// concurrent consumers hitting ripe blocks never serialize on `MakeResident`.
+fn take_texture_from_pool(
+    pool_lock: &'static Mutex<Pool<ID3D12Heap>>,
+    grow_lock: &'static (Mutex<bool>, std::sync::Condvar),
+    is_large_pool: bool,
+    len: u64,
+    align: u64,
+    make_sync: impl Fn() -> Option<ID3D12Heap>,
+    device: &ID3D12Device,
+) -> Option<(Piece, ID3D12Heap, bool)> {
+    let small_ahead_cap = (!is_large_pool).then_some(2);
+    loop {
+        let mut retired = Vec::new();
+        let (hit, want_ripen, abort_growth) = {
+            let mut pool = lock(pool_lock);
+            if is_large_pool {
+                ensure_large_pool_size(&mut pool);
+            }
+            pool.grow_aside = ripener_on();
+            pool.fullest = fullest_first();
+            let base = Ripe::now();
+            let ripe = match small_ahead_cap {
+                Some(cap) => Ripe { ahead: base.ahead.min(cap), ..base },
+                None => base,
+            };
+            let hit = pool.take_existing_ripe(len, align, now(), ripe, &mut retired);
+            let want_ripen = std::mem::take(&mut pool.wants_ahead);
+            let max_one = if ripe.ahead > 0 { pool.size } else { pool.size / 2 };
+            let abort_growth = hit.is_none() && (len == 0 || len > max_one || now() < pool.retry_growth_at);
+            (hit, want_ripen, abort_growth)
+        };
+        drop_heaps_later(retired);
+        if want_ripen {
+            ripen(device);
+        }
+        if let Some(taken) = hit {
+            return Some(taken);
+        }
+        if abort_growth {
+            return None;
+        }
+        let mut growing = grow_lock.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *growing {
+            let _waited = grow_lock.1.wait(growing).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        *growing = true;
+        drop(growing);
+        let _reset = PoolGrowGuard(grow_lock);
+        // Re-check once under lock after claiming growth in case ripener or a prior grower added room.
+        {
+            let mut retired = Vec::new();
+            let hit = {
+                let mut pool = lock(pool_lock);
+                if is_large_pool {
+                    ensure_large_pool_size(&mut pool);
+                }
+                let base = Ripe::now();
+                let ripe = match small_ahead_cap {
+                    Some(cap) => Ripe { ahead: base.ahead.min(cap), ..base },
+                    None => base,
+                };
+                let hit = pool.take_existing_ripe(len, align, now(), ripe, &mut retired);
+                if hit.is_some() && std::mem::take(&mut pool.wants_ahead) {
+                    drop(pool);
+                    ripen(device);
+                }
+                hit
+            };
+            drop_heaps_later(retired);
+            if let Some(taken) = hit {
+                return Some(taken);
+            }
+        }
+        let made_at = Ripe::now().started;
+        let block = make_sync();
+        let mut pool = lock(pool_lock);
+        if is_large_pool {
+            ensure_large_pool_size(&mut pool);
+        }
+        let Some(block) = block else {
+            pool.retry_growth_at = now().saturating_add(500);
+            return None;
+        };
+        let i = pool.add(block, made_at);
+        let taken = pool.take_from_block(i, len, align);
+        let base = Ripe::now();
+        let ahead = small_ahead_cap.map_or(base.ahead, |cap| base.ahead.min(cap));
+        let need_more = ahead > 0 && ripener_on() && pool.empty_blocks() < ahead;
+        drop(pool);
+        if need_more {
+            ripen(device);
+        }
+        return taken;
+    }
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
 /// # Safety
 /// `desc` is a valid description.
+#[track_caller]
 pub(crate) unsafe fn texture(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
@@ -1535,36 +1772,25 @@ pub(crate) unsafe fn texture(
         small_heap_on() && try_small && d.Alignment == u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let taken = if use_small_pool {
-        // Declared first so retired blocks drop after the pool guard.
-        let mut retired = Vec::new();
-        let mut pool = lock(&SMALL_TEXTURES);
-        pool.grow_aside = ripener_on();
-        pool.fullest = fullest_first();
-        let ripe = Ripe::now();
-        let small_ripe = Ripe { ahead: ripe.ahead.min(1), ..ripe };
-        let taken = pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), small_ripe, || small_texture_block(device), &mut retired);
-        let want_ripen = std::mem::take(&mut pool.wants_ahead);
-        drop(pool);
-        drop_heaps_later(retired);
-        if want_ripen {
-            ripen(device);
-        }
-        taken
+        take_texture_from_pool(
+            &SMALL_TEXTURES,
+            &GROW_SMALL,
+            false,
+            info.SizeInBytes,
+            info.Alignment.max(1),
+            || small_texture_block(device),
+            device,
+        )
     } else {
-        // Declared first so retired blocks drop after the pool guard.
-        let mut retired = Vec::new();
-        let mut pool = lock(&TEXTURES);
-        ensure_large_pool_size(&mut pool);
-        pool.grow_aside = ripener_on();
-        pool.fullest = fullest_first();
-        let taken = pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || texture_block(device), &mut retired);
-        let want_ripen = std::mem::take(&mut pool.wants_ahead);
-        drop(pool);
-        drop_heaps_later(retired);
-        if want_ripen {
-            ripen(device);
-        }
-        taken
+        take_texture_from_pool(
+            &TEXTURES,
+            &GROW_LARGE,
+            true,
+            info.SizeInBytes,
+            info.Alignment.max(1),
+            || texture_block(device),
+            device,
+        )
     };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = taken?;

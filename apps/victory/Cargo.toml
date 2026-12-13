@@ -68,6 +68,7 @@ diagnostics = [
     "victory-core/diagnostics",
     "victory-hle/diagnostics",
     "victory-loader/diagnostics",
+    "victory-recomp/diagnostics",
     "victory-shader/diagnostics",
 ]
 

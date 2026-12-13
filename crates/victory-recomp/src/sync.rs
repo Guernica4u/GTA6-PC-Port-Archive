@@ -16,7 +16,7 @@
 //!   streaming residency bits cause zero cross-core atomic RFOs.
 
 use std::sync::atomic::{
-    AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
@@ -27,6 +27,9 @@ use super::{FunctionTarget, RecompStatus, STATS};
 
 pub const CRIT_SECTION_LOCK_RVA: usize = 0x000_4b40;
 pub const CRIT_SECTION_UNLOCK_RVA: usize = 0x4d9_dab0;
+pub const CRIT_SECTION_LOCK_IF_INIT_RVA: usize = 0x001_9ba0;
+pub const CRIT_SECTION_UNLOCK_IF_INIT_RVA: usize = 0x4de_b500;
+pub const CRIT_SECTION_TRY_LOCK_RVA: usize = 0x54f_50f0;
 pub const MPMC_PRIORITY_POP_RVA: usize = 0x4d9_d9f0;
 pub const MPMC_PRIORITY_PUSH_RVA: usize = 0x4da_41a0;
 pub const MPMC_DRAIN_QUEUE_RVA: usize = 0x4d9_d900;
@@ -55,6 +58,10 @@ const TLS_RWLOCK_TID_OFFSET: usize = 0x1438;
 const TLS_RWLOCK_INIT_OFFSET: usize = 0x1440;
 const TLS_GFX_THREAD_IDX_OFFSET: usize = 0x1294;
 const UNLOCKED_STATE: u64 = 0xffff_ffff_0000_0000;
+const CS_LOCKED_BIT: u64 = 1;
+const CS_WAITER_INC: u64 = 2;
+const CS_WAITERS_MASK: u64 = 0xffff_fffe;
+const CS_IF_INIT_SPIN_LIMIT: u32 = 256;
 
 /// First 18 bytes of `+0x4b40` (stops right before `mov rax, gs:[0x58]` at
 /// `+0x4b52` so verification passes identically both before and after
@@ -67,6 +74,25 @@ pub(crate) const CRIT_SECTION_LOCK_PROLOGUE: &[u8] = &[
 pub(crate) const CRIT_SECTION_UNLOCK_PROLOGUE: &[u8] = &[
     0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a, 0x49, 0xb8, 0x00, 0x00,
     0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x44, 0x8d, 0x48, 0xff, 0x48, 0x89,
+];
+
+/// First 17 bytes of `+0x001_9ba0` (`SYNC_LockCriticalSectionIfInit`, stops
+/// right before `mov rdx, gs:[0x58]`).
+pub(crate) const CRIT_SECTION_LOCK_IF_INIT_PROLOGUE: &[u8] = &[
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x01,
+    0x48, 0x85, 0xc0, 0x74, 0x6c,
+];
+
+/// First 24 bytes of `+0x4de_b500` (`SYNC_UnlockCriticalSectionIfInit`).
+pub(crate) const CRIT_SECTION_UNLOCK_IF_INIT_PROLOGUE: &[u8] = &[
+    0x48, 0x8b, 0x01, 0x48, 0x85, 0xc0, 0x74, 0x2f, 0xff, 0x49, 0x10, 0x75,
+    0x2a, 0x49, 0xb8, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x44,
+];
+
+/// First 10 bytes of `+0x54f_50f0` (`SYNC_TryLockCriticalSection`, stops right
+/// before `mov rax, gs:[0x58]`).
+pub(crate) const CRIT_SECTION_TRY_LOCK_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x31,
 ];
 
 pub(crate) const MPMC_PRIORITY_POP_PROLOGUE: &[u8] = &[
@@ -133,6 +159,28 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static INIT_TLS_TID_ADDR: AtomicUsize = AtomicUsize::new(0);
 static CRIT_SECTION_WAIT_ADDR: AtomicUsize = AtomicUsize::new(0);
 static STREAMING_MGR_SLOT: AtomicUsize = AtomicUsize::new(0);
+static CS_FUTEX_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "diagnostics")]
+static CS_FUTEX_BARGES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static CS_FUTEX_WAITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static CS_FUTEX_WAKES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg_attr(not(any(windows, feature = "diagnostics")), allow(dead_code))]
+pub(crate) fn cs_futex_active() -> bool {
+    CS_FUTEX_ACTIVE.load(Relaxed)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn cs_futex_stats() -> (u64, u64, u64) {
+    (
+        CS_FUTEX_BARGES.load(Relaxed),
+        CS_FUTEX_WAITS.load(Relaxed),
+        CS_FUTEX_WAKES.load(Relaxed),
+    )
+}
 
 // ---------------------------------------------------------------------------
 // 1. `vic_CriticalSectionLock` (`+0x4b40`).
@@ -154,48 +202,58 @@ pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
     }
 }
 
-/// Core TTAS recursive mutex lock shared by the live entry point and unit tests.
-///
-/// Matches `FUN_140004b40` bit-for-bit on layout and semantics:
-/// - `[lock + 0x00]`: `AtomicU64` (`owner_tid << 32 | waiters_or_owned`; unlocked = `0xffff_ffff_0000_0000`)
-/// - `[lock + 0x10]`: `u32` recursion depth
-/// - `[lock + 0x1c]`: `u32` spin budget
 #[inline(always)]
-unsafe fn critical_section_lock_inner(
+unsafe fn load_init_tls_tid() -> InitTlsTidFn {
+    // SAFETY: initialized once in `init_base` before title threads run.
+    unsafe { std::mem::transmute(INIT_TLS_TID_ADDR.load(Relaxed)) }
+}
+
+#[inline(always)]
+unsafe fn load_crit_wait() -> CritSectionWaitFn {
+    // SAFETY: initialized once in `init_base` before title threads run.
+    unsafe { std::mem::transmute(CRIT_SECTION_WAIT_ADDR.load(Relaxed)) }
+}
+
+#[inline(always)]
+unsafe fn load_crit_wake() -> CritSectionWakeFn {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: `IMAGE_BASE` is initialized before detours are installed.
+    unsafe { std::mem::transmute(base + CRIT_SECTION_WAKE_RVA) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn init_tid_slow(tid_slot: *mut u32, get_init_tid: impl FnOnce() -> InitTlsTidFn) -> u32 {
+    let init_tid = get_init_tid();
+    // SAFETY: caller ensures `tid_slot` and `init_tid` are valid.
+    let tid = unsafe { init_tid() };
+    unsafe { tid_slot.write(tid) };
+    tid
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn critical_section_lock_slow(
     lock: *mut u8,
-    tid_slot: *mut u32,
-    init_tid: InitTlsTidFn,
-    slow_wait: CritSectionWaitFn,
+    tid: u32,
+    desired: u64,
+    state_atomic: &AtomicU64,
+    mut state: u64,
+    get_slow_wait: impl FnOnce() -> CritSectionWaitFn,
 ) {
-    // SAFETY: caller ensures `lock` and `tid_slot` are valid for the title.
+    // SAFETY: caller ensures `lock` is valid for `[+0x00..+0x20)`.
     let mut spin_budget = unsafe { (lock.add(0x1c) as *const u32).read() };
-    let state_atomic = unsafe { &*(lock as *const AtomicU64) };
-    let mut state = state_atomic.load(Relaxed);
-
-    let mut tid = unsafe { tid_slot.read() };
-    if tid == u32::MAX {
-        tid = unsafe { init_tid() };
-        unsafe { tid_slot.write(tid) };
-    }
-
-    // Reentrant fast path: current thread already owns the lock.
-    if (state >> 32) as u32 == tid {
-        let depth = unsafe { lock.add(0x10) as *mut u32 };
-        unsafe { depth.write(depth.read().wrapping_add(1)) };
-        return;
-    }
-
-    let desired = ((tid as u64) << 32) | 1;
 
     // TTAS spin loop: test with a shared-cache-line read before issuing LOCK CMPXCHG,
     // and execute inline `PAUSE` instead of calling out-of-line `+0x4f4b620`.
     if spin_budget != 0 {
         loop {
             if state == UNLOCKED_STATE
-                && state_atomic.compare_exchange_weak(UNLOCKED_STATE, desired, Acquire, Relaxed).is_ok() {
-                    unsafe { (lock.add(0x10) as *mut u32).write(1) };
-                    return;
-                }
+                && state_atomic.compare_exchange_weak(UNLOCKED_STATE, desired, Acquire, Relaxed).is_ok()
+            {
+                unsafe { (lock.add(0x10) as *mut u32).write(1) };
+                return;
+            }
             core::hint::spin_loop();
             spin_budget -= 1;
             if spin_budget == 0 {
@@ -206,6 +264,7 @@ unsafe fn critical_section_lock_inner(
         state = state_atomic.load(Relaxed);
     }
 
+    let slow_wait = get_slow_wait();
     // Contended fallback: CAS when unlocked, otherwise yield to the title's wait helper.
     loop {
         if state == UNLOCKED_STATE {
@@ -227,14 +286,333 @@ unsafe fn critical_section_lock_inner(
     }
 }
 
+/// Core TTAS recursive mutex lock shared by the live entry point and unit tests.
+///
+/// Matches `FUN_140004b40` bit-for-bit on layout and semantics:
+/// - `[lock + 0x00]`: `AtomicU64` (`owner_tid << 32 | waiters_or_owned`; unlocked = `0xffff_ffff_0000_0000`)
+/// - `[lock + 0x10]`: `u32` recursion depth
+/// - `[lock + 0x1c]`: `u32` spin budget
+#[inline(always)]
+unsafe fn critical_section_lock_inner(
+    lock: *mut u8,
+    tid_slot: *mut u32,
+    get_init_tid: impl FnOnce() -> InitTlsTidFn,
+    get_slow_wait: impl FnOnce() -> CritSectionWaitFn,
+) {
+    // SAFETY: caller ensures `lock` and `tid_slot` are valid for the title.
+    let state_atomic = unsafe { &*(lock as *const AtomicU64) };
+    let state = state_atomic.load(Relaxed);
+
+    let mut tid = unsafe { tid_slot.read() };
+    if tid == u32::MAX {
+        tid = unsafe { init_tid_slow(tid_slot, get_init_tid) };
+    }
+
+    // Reentrant fast path: current thread already owns the lock.
+    if (state >> 32) as u32 == tid {
+        let depth = unsafe { lock.add(0x10) as *mut u32 };
+        unsafe { depth.write(depth.read().wrapping_add(1)) };
+        return;
+    }
+
+    let desired = ((tid as u64) << 32) | 1;
+    let observed = if state == UNLOCKED_STATE {
+        match state_atomic.compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed) {
+            Ok(_) => {
+                unsafe { (lock.add(0x10) as *mut u32).write(1) };
+                return;
+            }
+            Err(actual) => actual,
+        }
+    } else {
+        state
+    };
+
+    unsafe { critical_section_lock_slow(lock, tid, desired, state_atomic, observed, get_slow_wait) };
+}
+
+#[cfg(windows)]
+#[inline(always)]
+unsafe fn futex_wait_u64(lock: *mut u8, mut expected: u64) {
+    // SAFETY: `lock` is an 8-byte-aligned live `sysCriticalSectionToken` state word
+    // and `expected` is a stack-local 8-byte compare value.
+    unsafe {
+        windows_sys::Win32::System::Threading::WaitOnAddress(
+            lock.cast(),
+            (&mut expected as *mut u64).cast(),
+            std::mem::size_of::<u64>(),
+            windows_sys::Win32::System::Threading::INFINITE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+#[inline(always)]
+unsafe fn futex_wait_u64(_lock: *mut u8, _expected: u64) {
+    std::thread::yield_now();
+}
+
+#[cfg(windows)]
+#[inline(always)]
+unsafe fn futex_wake_one(lock: *mut u8) {
+    // SAFETY: `WakeByAddressSingle` treats `lock` as an opaque key and never dereferences it.
+    unsafe {
+        windows_sys::Win32::System::Threading::WakeByAddressSingle(lock.cast());
+    }
+}
+
+#[cfg(not(windows))]
+#[inline(always)]
+unsafe fn futex_wake_one(_lock: *mut u8) {}
+
+#[cold]
+#[inline(never)]
+unsafe fn critical_section_lock_futex_slow(
+    lock: *mut u8,
+    tid: u32,
+    state_atomic: &AtomicU64,
+    mut state: u64,
+    spin_limit: u32,
+    mut wait_fn: impl FnMut(*mut u8, u64),
+) {
+    let owner_hi = (tid as u64) << 32;
+    let mut pauses = 0u32;
+    let mut step = 1u32;
+    loop {
+        // Barging acquire: take lock whenever LOCKED_BIT == 0, even if waiters > 0,
+        // preserving the exact waiter count in bits 31..1.
+        if (state & CS_LOCKED_BIT) == 0 {
+            let desired = owner_hi | (state & CS_WAITERS_MASK) | CS_LOCKED_BIT;
+            match state_atomic.compare_exchange_weak(state, desired, Acquire, Relaxed) {
+                Ok(_) => {
+                    // SAFETY: exclusive ownership was just acquired via CAS; `[lock + 0x10]` is depth.
+                    unsafe { (lock.add(0x10) as *mut u32).write(1) };
+                    #[cfg(feature = "diagnostics")]
+                    if (state & CS_WAITERS_MASK) != 0 {
+                        CS_FUTEX_BARGES.fetch_add(1, Relaxed);
+                    }
+                    return;
+                }
+                Err(actual) => {
+                    state = actual;
+                    continue;
+                }
+            }
+        }
+        // Adaptive TTAS spin with progressive 1->2->4->8 PAUSE backoff to stay gentle on SMT siblings.
+        if pauses < spin_limit {
+            for _ in 0..step {
+                core::hint::spin_loop();
+            }
+            pauses = pauses.saturating_add(step);
+            if step < 8 {
+                step <<= 1;
+            }
+            state = state_atomic.load(Relaxed);
+            continue;
+        }
+        // Register as a sleeping waiter ONLY while LOCKED_BIT == 1 (serialized on `state_atomic`).
+        let waiting = state.wrapping_add(CS_WAITER_INC);
+        match state_atomic.compare_exchange_weak(state, waiting, AcqRel, Relaxed) {
+            Ok(_) => {
+                #[cfg(feature = "diagnostics")]
+                CS_FUTEX_WAITS.fetch_add(1, Relaxed);
+                wait_fn(lock, waiting);
+                // Unregister immediately on wakeup; bits 31..1 >= 1 so fetch_sub cannot touch bit 0 or owner_hi.
+                state = state_atomic
+                    .fetch_sub(CS_WAITER_INC, AcqRel)
+                    .wrapping_sub(CS_WAITER_INC);
+                pauses = 0;
+                step = 1;
+            }
+            Err(actual) => {
+                state = actual;
+            }
+        }
+    }
+}
+
+/// Barging `WaitOnAddress` recursive mutex lock sharing RAGE's 32-byte layout:
+/// - `[lock + 0x00]`: `AtomicU64` (`owner_tid << 32 | waiters_in_bits_31_1 | locked_bit_0`;
+///   unlocked without waiters = `0xffff_ffff_0000_0000`)
+/// - `[lock + 0x10]`: `u32` recursion depth
+#[inline(always)]
+unsafe fn critical_section_lock_futex_inner(
+    lock: *mut u8,
+    tid_slot: *mut u32,
+    spin_limit: impl FnOnce() -> u32,
+    get_init_tid: impl FnOnce() -> InitTlsTidFn,
+    wait_fn: impl FnMut(*mut u8, u64),
+) {
+    // SAFETY: caller ensures `lock` and `tid_slot` are valid for `[+0x00..+0x14)`.
+    let state_atomic = unsafe { &*(lock as *const AtomicU64) };
+    let state = state_atomic.load(Relaxed);
+
+    // SAFETY: `tid_slot` is this thread's TLS slot.
+    let mut tid = unsafe { tid_slot.read() };
+    if tid == u32::MAX {
+        // SAFETY: `tid_slot` is valid and `get_init_tid` returns the initializer.
+        tid = unsafe { init_tid_slow(tid_slot, get_init_tid) };
+    }
+
+    if (state >> 32) as u32 == tid {
+        // SAFETY: current thread already owns `lock`.
+        unsafe {
+            let depth = lock.add(0x10) as *mut u32;
+            depth.write(depth.read().wrapping_add(1));
+        }
+        return;
+    }
+
+    let owner_hi = (tid as u64) << 32;
+    let observed = if (state & CS_LOCKED_BIT) == 0 {
+        let desired = owner_hi | (state & CS_WAITERS_MASK) | CS_LOCKED_BIT;
+        match state_atomic.compare_exchange(state, desired, Acquire, Relaxed) {
+            Ok(_) => {
+                // SAFETY: exclusive ownership acquired via CAS; `[lock + 0x10]` is recursion depth.
+                unsafe { (lock.add(0x10) as *mut u32).write(1) };
+                return;
+            }
+            Err(actual) => actual,
+        }
+    } else {
+        state
+    };
+
+    // SAFETY: delegated to caller; `lock` is valid for `[+0x00..+0x20)`.
+    unsafe { critical_section_lock_futex_slow(lock, tid, state_atomic, observed, spin_limit(), wait_fn) };
+}
+
+#[inline(always)]
+unsafe fn critical_section_lock_if_init_inner(
+    lock: *mut u8,
+    tid_slot: *mut u32,
+    futex_mode: bool,
+    spin_limit: u32,
+    get_init_tid: impl FnOnce() -> InitTlsTidFn,
+    get_slow_wait: impl FnOnce() -> CritSectionWaitFn,
+    wait_fn: impl FnMut(*mut u8, u64),
+) {
+    // SAFETY: `sub_140019BA0` checks `[lock + 0x00] == 0` before touching TLS or other fields.
+    if unsafe { (&*(lock as *const AtomicU64)).load(Relaxed) } == 0 {
+        return;
+    }
+    if futex_mode {
+        // SAFETY: caller ensures `lock` (`[+0x00..+0x14)`) and `tid_slot` are valid.
+        unsafe { critical_section_lock_futex_inner(lock, tid_slot, || spin_limit, get_init_tid, wait_fn) };
+    } else {
+        // SAFETY: caller ensures `lock` and `tid_slot` are valid for the legacy fallback.
+        unsafe { critical_section_lock_inner(lock, tid_slot, get_init_tid, get_slow_wait) };
+    }
+}
+
+#[inline(always)]
+unsafe fn critical_section_try_lock_inner(
+    lock: *mut u8,
+    tid_slot: *mut u32,
+    futex_mode: bool,
+    get_init_tid: impl FnOnce() -> InitTlsTidFn,
+) -> u8 {
+    // SAFETY: caller ensures `lock` and `tid_slot` are valid.
+    let state_atomic = unsafe { &*(lock as *const AtomicU64) };
+    let state = state_atomic.load(Relaxed);
+
+    // SAFETY: `tid_slot` is this thread's TLS slot.
+    let mut tid = unsafe { tid_slot.read() };
+    if tid == u32::MAX {
+        // SAFETY: `tid_slot` is valid and `get_init_tid` returns the initializer.
+        tid = unsafe { init_tid_slow(tid_slot, get_init_tid) };
+    }
+
+    if (state >> 32) as u32 == tid {
+        // SAFETY: current thread already owns `lock`.
+        unsafe {
+            let depth = lock.add(0x10) as *mut u32;
+            depth.write(depth.read().wrapping_add(1));
+        }
+        return 1;
+    }
+
+    let owner_hi = (tid as u64) << 32;
+    if futex_mode {
+        if (state & CS_LOCKED_BIT) == 0 {
+            let desired = owner_hi | (state & CS_WAITERS_MASK) | CS_LOCKED_BIT;
+            if state_atomic.compare_exchange(state, desired, Acquire, Relaxed).is_ok() {
+                // SAFETY: exclusive ownership acquired via CAS.
+                unsafe { (lock.add(0x10) as *mut u32).write(1) };
+                #[cfg(feature = "diagnostics")]
+                if (state & CS_WAITERS_MASK) != 0 {
+                    CS_FUTEX_BARGES.fetch_add(1, Relaxed);
+                }
+                return 1;
+            }
+        }
+    } else if state == UNLOCKED_STATE {
+        let desired = owner_hi | CS_LOCKED_BIT;
+        if state_atomic
+            .compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed)
+            .is_ok()
+        {
+            // SAFETY: exclusive ownership acquired via CAS.
+            unsafe { (lock.add(0x10) as *mut u32).write(1) };
+            return 1;
+        }
+    }
+    0
+}
+
 pub extern "win64" fn recomp_critical_section_lock(lock: *mut u8) {
     // SAFETY: globals initialized once at install before any title thread runs.
     unsafe {
         let tls = current_title_tls_block();
         let tid_slot = tls.add(TLS_TID_OFFSET) as *mut u32;
-        let init_tid: InitTlsTidFn = std::mem::transmute(INIT_TLS_TID_ADDR.load(Relaxed));
-        let slow_wait: CritSectionWaitFn = std::mem::transmute(CRIT_SECTION_WAIT_ADDR.load(Relaxed));
-        critical_section_lock_inner(lock, tid_slot, init_tid, slow_wait);
+        if CS_FUTEX_ACTIVE.load(Relaxed) {
+            critical_section_lock_futex_inner(
+                lock,
+                tid_slot,
+                || {
+                    // SAFETY: inside `recomp_critical_section_lock` slow path, `lock` is a 32-byte `sysCriticalSectionToken`.
+                    let raw_budget = (lock.add(0x1c) as *const u32).read();
+                    raw_budget.clamp(256, 2000)
+                },
+                || load_init_tls_tid(),
+                |ptr, exp| {
+                    // SAFETY: `ptr` points to the live aligned `u64` state word.
+                    futex_wait_u64(ptr, exp);
+                },
+            );
+        } else {
+            critical_section_lock_inner(lock, tid_slot, || load_init_tls_tid(), || load_crit_wait());
+        }
+    }
+}
+
+pub extern "win64" fn recomp_critical_section_lock_if_init(lock: *mut u8) {
+    // SAFETY: early zero check happens inside `critical_section_lock_if_init_inner` before touching TLS.
+    unsafe {
+        let tls = current_title_tls_block();
+        let tid_slot = tls.add(TLS_TID_OFFSET) as *mut u32;
+        critical_section_lock_if_init_inner(
+            lock,
+            tid_slot,
+            CS_FUTEX_ACTIVE.load(Relaxed),
+            CS_IF_INIT_SPIN_LIMIT,
+            || load_init_tls_tid(),
+            || load_crit_wait(),
+            |ptr, exp| {
+                // SAFETY: `ptr` points to the live aligned `u64` state word.
+                futex_wait_u64(ptr, exp);
+            },
+        );
+    }
+}
+
+pub extern "win64" fn recomp_critical_section_try_lock(lock: *mut u8) -> u8 {
+    // SAFETY: globals initialized once at install before any title thread runs.
+    unsafe {
+        let tls = current_title_tls_block();
+        let tid_slot = tls.add(TLS_TID_OFFSET) as *mut u32;
+        critical_section_try_lock_inner(lock, tid_slot, CS_FUTEX_ACTIVE.load(Relaxed), || load_init_tls_tid())
     }
 }
 
@@ -430,8 +808,39 @@ pub extern "win64" fn recomp_mpmc_drain_queue(q: *mut u8) {
 
 type CritSectionWakeFn = unsafe extern "win64" fn(*mut u8);
 
+#[cold]
+#[inline(never)]
+unsafe fn critical_section_wake_slow(lock: *mut u8, get_wake: impl FnOnce() -> CritSectionWakeFn) {
+    let wake = get_wake();
+    unsafe { wake(lock) };
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn critical_section_unlock_slow(
+    lock: *mut u8,
+    state_atomic: &AtomicU64,
+    mut state: u64,
+    get_wake: impl FnOnce() -> CritSectionWakeFn,
+) {
+    loop {
+        let desired = UNLOCKED_STATE | u64::from((state as u32).wrapping_sub(1));
+        match state_atomic.compare_exchange_weak(state, desired, Release, Relaxed) {
+            Ok(_) => break,
+            Err(actual) => {
+                state = actual;
+                core::hint::spin_loop();
+            }
+        }
+    }
+    if (state as u32) & 0xffff_fffe != 0 {
+        let wake = get_wake();
+        unsafe { wake(lock) };
+    }
+}
+
 #[inline(always)]
-unsafe fn critical_section_unlock_inner(lock: *mut u8, wake: CritSectionWakeFn) {
+unsafe fn critical_section_unlock_inner(lock: *mut u8, get_wake: impl FnOnce() -> CritSectionWakeFn) {
     // SAFETY: mirrors `+0x4d9dab0` bit-for-bit.
     unsafe {
         let depth_ptr = lock.add(0x10) as *mut u32;
@@ -441,29 +850,130 @@ unsafe fn critical_section_unlock_inner(lock: *mut u8, wake: CritSectionWakeFn) 
             return;
         }
         let state_atomic = &*(lock as *const AtomicU64);
-        let mut state = state_atomic.load(Relaxed);
-        loop {
-            let desired = UNLOCKED_STATE | u64::from((state as u32).wrapping_sub(1));
-            match state_atomic.compare_exchange_weak(state, desired, Release, Relaxed) {
-                Ok(_) => break,
-                Err(actual) => {
-                    state = actual;
-                    core::hint::spin_loop();
+        let state = state_atomic.load(Relaxed);
+        let desired = UNLOCKED_STATE | u64::from((state as u32).wrapping_sub(1));
+        match state_atomic.compare_exchange(state, desired, Release, Relaxed) {
+            Ok(_) => {
+                if (state as u32) & 0xffff_fffe != 0 {
+                    critical_section_wake_slow(lock, get_wake);
                 }
             }
-        }
-        if (state as u32) & 0xffff_fffe != 0 {
-            wake(lock);
+            Err(actual) => {
+                critical_section_unlock_slow(lock, state_atomic, actual, get_wake);
+            }
         }
     }
 }
 
-pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
-    let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: `IMAGE_BASE` is initialized before detours are installed.
+#[cold]
+#[inline(never)]
+unsafe fn critical_section_futex_wake_slow(lock: *mut u8, mut wake_fn: impl FnMut(*mut u8)) {
+    #[cfg(feature = "diagnostics")]
+    CS_FUTEX_WAKES.fetch_add(1, Relaxed);
+    wake_fn(lock);
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn critical_section_unlock_futex_slow(
+    lock: *mut u8,
+    state_atomic: &AtomicU64,
+    mut state: u64,
+    wake_fn: impl FnMut(*mut u8),
+) {
+    loop {
+        let waiters = state & CS_WAITERS_MASK;
+        let desired = UNLOCKED_STATE | waiters;
+        match state_atomic.compare_exchange_weak(state, desired, AcqRel, Relaxed) {
+            Ok(_) => {
+                if waiters != 0 {
+                    // SAFETY: `wake_fn` uses `lock` only as an opaque futex address.
+                    unsafe { critical_section_futex_wake_slow(lock, wake_fn) };
+                }
+                return;
+            }
+            Err(actual) => {
+                state = actual;
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn critical_section_unlock_futex_inner(lock: *mut u8, wake_fn: impl FnMut(*mut u8)) {
+    // SAFETY: caller holds exclusive ownership of `lock`.
     unsafe {
-        let wake: CritSectionWakeFn = std::mem::transmute(base + CRIT_SECTION_WAKE_RVA);
-        critical_section_unlock_inner(lock, wake);
+        let depth_ptr = lock.add(0x10) as *mut u32;
+        let next_depth = depth_ptr.read().wrapping_sub(1);
+        depth_ptr.write(next_depth);
+        if next_depth != 0 {
+            return;
+        }
+        let state_atomic = &*(lock as *const AtomicU64);
+        let state = state_atomic.load(Relaxed);
+        let waiters = state & CS_WAITERS_MASK;
+        let desired = UNLOCKED_STATE | waiters;
+        match state_atomic.compare_exchange(state, desired, AcqRel, Relaxed) {
+            Ok(_) => {
+                if waiters != 0 {
+                    critical_section_futex_wake_slow(lock, wake_fn);
+                }
+            }
+            Err(actual) => {
+                critical_section_unlock_futex_slow(lock, state_atomic, actual, wake_fn);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn critical_section_unlock_if_init_inner(
+    lock: *mut u8,
+    futex_mode: bool,
+    get_wake: impl FnOnce() -> CritSectionWakeFn,
+    wake_fn: impl FnMut(*mut u8),
+) {
+    // SAFETY: `sub_144DEB500` checks `[lock + 0x00] == 0` before decrementing `[lock + 0x10]`.
+    if unsafe { (&*(lock as *const AtomicU64)).load(Relaxed) } == 0 {
+        return;
+    }
+    if futex_mode {
+        // SAFETY: caller owns initialized `lock`.
+        unsafe { critical_section_unlock_futex_inner(lock, wake_fn) };
+    } else {
+        // SAFETY: caller owns initialized `lock`.
+        unsafe { critical_section_unlock_inner(lock, get_wake) };
+    }
+}
+
+pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
+    if CS_FUTEX_ACTIVE.load(Relaxed) {
+        // SAFETY: `lock` is a valid initialized `sysCriticalSectionToken`.
+        unsafe {
+            critical_section_unlock_futex_inner(lock, |ptr| {
+                // SAFETY: `ptr` is the aligned futex state word key.
+                futex_wake_one(ptr);
+            });
+        }
+    } else {
+        // SAFETY: `IMAGE_BASE` is initialized before detours are installed.
+        unsafe { critical_section_unlock_inner(lock, || load_crit_wake()) };
+    }
+}
+
+pub extern "win64" fn recomp_critical_section_unlock_if_init(lock: *mut u8) {
+    // SAFETY: null check runs inside `critical_section_unlock_if_init_inner` before dereferencing `[lock + 0x10]`.
+    unsafe {
+        critical_section_unlock_if_init_inner(
+            lock,
+            CS_FUTEX_ACTIVE.load(Relaxed),
+            || load_crit_wake(),
+            |ptr| {
+                // SAFETY: `ptr` is the aligned futex state word key.
+                futex_wake_one(ptr);
+            },
+        );
     }
 }
 
@@ -846,10 +1356,18 @@ pub(crate) fn init_base(base: usize) {
 }
 
 #[cfg(windows)]
+fn cs_futex_requested() -> bool {
+    std::env::var("VICTORY_RECOMP_CS_FUTEX")
+        .ok()
+        .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+#[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     init_base(base);
+    CS_FUTEX_ACTIVE.store(false, Release);
 
-    let targets = [
+    let cs_targets = [
         FunctionTarget {
             name: "vic_CriticalSectionLock",
             offset: CRIT_SECTION_LOCK_RVA,
@@ -862,6 +1380,27 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             prologue: CRIT_SECTION_UNLOCK_PROLOGUE,
             replacement: recomp_critical_section_unlock as *const () as usize,
         },
+        FunctionTarget {
+            name: "SYNC_LockCriticalSectionIfInit",
+            offset: CRIT_SECTION_LOCK_IF_INIT_RVA,
+            prologue: CRIT_SECTION_LOCK_IF_INIT_PROLOGUE,
+            replacement: recomp_critical_section_lock_if_init as *const () as usize,
+        },
+        FunctionTarget {
+            name: "SYNC_UnlockCriticalSectionIfInit",
+            offset: CRIT_SECTION_UNLOCK_IF_INIT_RVA,
+            prologue: CRIT_SECTION_UNLOCK_IF_INIT_PROLOGUE,
+            replacement: recomp_critical_section_unlock_if_init as *const () as usize,
+        },
+        FunctionTarget {
+            name: "SYNC_TryLockCriticalSection",
+            offset: CRIT_SECTION_TRY_LOCK_RVA,
+            prologue: CRIT_SECTION_TRY_LOCK_PROLOGUE,
+            replacement: recomp_critical_section_try_lock as *const () as usize,
+        },
+    ];
+
+    let other_targets = [
         FunctionTarget {
             name: "vic_MpmcPriorityPop",
             offset: MPMC_PRIORITY_POP_RVA,
@@ -930,12 +1469,23 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
         },
     ];
 
+    // SAFETY: delegated to caller; verifies all 5 CS targets before activating futex protocol.
+    let all_cs_verified = cs_targets
+        .iter()
+        .all(|t| unsafe { super::verify_target(base, size, t) } == RecompStatus::Done);
+    let want_futex = cs_futex_requested();
+
     let mut replaced = 0usize;
-    for t in &targets {
+    let mut cs_installed = 0usize;
+    for (is_cs, t) in cs_targets.iter().map(|t| (true, t)).chain(other_targets.iter().map(|t| (false, t))) {
+        // SAFETY: delegated to caller (`base..base+size` mapped, no title thread executing yet).
         let status = unsafe { super::install_detour(base, size, pool, t) };
         match status {
             RecompStatus::Done => {
                 replaced += 1;
+                if is_cs {
+                    cs_installed += 1;
+                }
                 tracing::info!(
                     func = t.name,
                     offset = format_args!("{:#x}", t.offset),
@@ -958,6 +1508,9 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
                 );
             }
         }
+    }
+    if want_futex && all_cs_verified && cs_installed == cs_targets.len() {
+        CS_FUTEX_ACTIVE.store(true, Release);
     }
     let _ = &STATS;
     replaced
@@ -998,7 +1551,7 @@ mod tests {
             (lock.add(0x1c) as *mut u32).write(4);
 
             // First acquire: initializes lazy TID and acquires via TTAS CAS.
-            critical_section_lock_inner(lock, &mut tid_slot, fake_init_tid, fake_slow_wait);
+            critical_section_lock_inner(lock, &mut tid_slot, || fake_init_tid, || fake_slow_wait);
             assert_eq!(tid_slot, 0x42);
             assert_eq!(INIT_CALLS.load(Relaxed), 1);
             assert_eq!(WAIT_CALLS.load(Relaxed), 0);
@@ -1006,14 +1559,14 @@ mod tests {
             assert_eq!((lock.add(0x10) as *const u32).read(), 1);
 
             // Reentrant acquire: increments recursion depth without CAS or wait.
-            critical_section_lock_inner(lock, &mut tid_slot, fake_init_tid, fake_slow_wait);
+            critical_section_lock_inner(lock, &mut tid_slot, || fake_init_tid, || fake_slow_wait);
             assert_eq!((lock.add(0x10) as *const u32).read(), 2);
             assert_eq!(WAIT_CALLS.load(Relaxed), 0);
 
             // Held by another thread (TID 0x99): exhausts spin budget and calls slow_wait.
             (lock as *mut u64).write((0x99u64 << 32) | 1);
             (lock.add(0x10) as *mut u32).write(1);
-            critical_section_lock_inner(lock, &mut tid_slot, fake_init_tid, fake_slow_wait);
+            critical_section_lock_inner(lock, &mut tid_slot, || fake_init_tid, || fake_slow_wait);
             assert_eq!(WAIT_CALLS.load(Relaxed), 1);
             assert_eq!((lock as *const u64).read(), (0x42u64 << 32) | 1);
             assert_eq!((lock.add(0x10) as *const u32).read(), 1);
@@ -1107,6 +1660,242 @@ mod tests {
             assert_eq!(seqs[0], 4);
             assert_eq!(seqs[1], 5);
             assert_eq!(DRAINED.load(Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn critical_section_futex_uncontended_reentrant_trylock_and_null_guard() {
+        INIT_CALLS.store(0, Relaxed);
+        let mut lock_words = [0u64; 5];
+        let lock = lock_words.as_mut_ptr() as *mut u8;
+        let mut tid_slot: u32 = u32::MAX;
+        let mut waits = 0u32;
+        let mut wakes = 0u32;
+
+        unsafe {
+            // Null-guarded zero state returns immediately without reading or initializing TLS TID.
+            critical_section_lock_if_init_inner(
+                lock,
+                &mut tid_slot,
+                true,
+                CS_IF_INIT_SPIN_LIMIT,
+                || fake_init_tid,
+                || fake_slow_wait,
+                |_, _| waits += 1,
+            );
+            assert_eq!(tid_slot, u32::MAX);
+            assert_eq!(INIT_CALLS.load(Relaxed), 0);
+            assert_eq!(waits, 0);
+            assert_eq!((lock as *const u64).read(), 0);
+            critical_section_unlock_if_init_inner(lock, true, || load_crit_wake(), |_| wakes += 1);
+            assert_eq!(wakes, 0);
+            assert_eq!((lock as *const u64).read(), 0);
+
+            // Initialize as RAGE constructor does (`0xffff_ffff_0000_0000`).
+            (lock as *mut u64).write(UNLOCKED_STATE);
+            (lock.add(0x1c) as *mut u32).write(1000);
+
+            // Uncontended acquire initializes TID and sets LOCKED_BIT + depth=1.
+            critical_section_lock_futex_inner(
+                lock,
+                &mut tid_slot,
+                || 1000,
+                || fake_init_tid,
+                |_, _| waits += 1,
+            );
+            assert_eq!(tid_slot, 0x42);
+            assert_eq!(INIT_CALLS.load(Relaxed), 1);
+            assert_eq!((lock as *const u64).read(), (0x42u64 << 32) | CS_LOCKED_BIT);
+            assert_eq!((lock.add(0x10) as *const u32).read(), 1);
+
+            // Reentrant acquire & reentrant try_lock bump depth.
+            critical_section_lock_if_init_inner(
+                lock,
+                &mut tid_slot,
+                true,
+                CS_IF_INIT_SPIN_LIMIT,
+                || fake_init_tid,
+                || fake_slow_wait,
+                |_, _| waits += 1,
+            );
+            assert_eq!(critical_section_try_lock_inner(lock, &mut tid_slot, true, || fake_init_tid), 1);
+            assert_eq!((lock.add(0x10) as *const u32).read(), 3);
+
+            // Nested unlocks return cleanly to UNLOCKED_STATE with zero wakes.
+            critical_section_unlock_if_init_inner(lock, true, || load_crit_wake(), |_| wakes += 1);
+            assert_eq!((lock.add(0x10) as *const u32).read(), 2);
+            critical_section_unlock_futex_inner(lock, |_| wakes += 1);
+            assert_eq!((lock.add(0x10) as *const u32).read(), 1);
+            critical_section_unlock_futex_inner(lock, |_| wakes += 1);
+            assert_eq!((lock.add(0x10) as *const u32).read(), 0);
+            assert_eq!((lock as *const u64).read(), UNLOCKED_STATE);
+            assert_eq!(waits, 0);
+            assert_eq!(wakes, 0);
+
+            // try_lock fails when held by another thread, and succeeds when unlocked even with waiters > 0.
+            (lock as *mut u64).write((0x99u64 << 32) | (2 * CS_WAITER_INC) | CS_LOCKED_BIT);
+            assert_eq!(critical_section_try_lock_inner(lock, &mut tid_slot, true, || fake_init_tid), 0);
+
+            (lock as *mut u64).write(UNLOCKED_STATE | (2 * CS_WAITER_INC));
+            assert_eq!(critical_section_try_lock_inner(lock, &mut tid_slot, true, || fake_init_tid), 1);
+            assert_eq!((lock as *const u64).read(), (0x42u64 << 32) | (2 * CS_WAITER_INC) | CS_LOCKED_BIT);
+            assert_eq!((lock.add(0x10) as *const u32).read(), 1);
+            critical_section_unlock_futex_inner(lock, |_| wakes += 1);
+            assert_eq!((lock as *const u64).read(), UNLOCKED_STATE | (2 * CS_WAITER_INC));
+            assert_eq!(wakes, 1);
+        }
+    }
+
+    #[test]
+    fn critical_section_futex_barges_past_waiters_preserving_count_and_waking() {
+        let mut lock_words = [0u64; 5];
+        let lock = lock_words.as_mut_ptr() as *mut u8;
+        let mut tid_slot: u32 = 0x55;
+        let mut waits = 0u32;
+        let mut wakes = 0u32;
+
+        unsafe {
+            (lock as *mut u64).write(UNLOCKED_STATE | (2 * CS_WAITER_INC));
+            critical_section_lock_futex_inner(
+                lock,
+                &mut tid_slot,
+                || 256,
+                || fake_init_tid,
+                |_, _| waits += 1,
+            );
+            assert_eq!(waits, 0);
+            assert_eq!((lock as *const u64).read(), (0x55u64 << 32) | (2 * CS_WAITER_INC) | CS_LOCKED_BIT);
+            assert_eq!((lock.add(0x10) as *const u32).read(), 1);
+
+            critical_section_unlock_futex_inner(lock, |_| wakes += 1);
+            assert_eq!(wakes, 1);
+            assert_eq!((lock as *const u64).read(), UNLOCKED_STATE | (2 * CS_WAITER_INC));
+            assert_eq!((lock.add(0x10) as *const u32).read(), 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn critical_section_futex_multithreaded_stress_16_threads() {
+        use std::cell::UnsafeCell;
+        use std::sync::Arc;
+
+        struct SharedState {
+            lock_words: UnsafeCell<[u64; 5]>,
+            counter: UnsafeCell<u64>,
+            active: AtomicU32,
+        }
+
+        // SAFETY: `lock_words` accesses are atomic on `[+0x00]` or mutually excluded under the lock;
+        // `counter` is accessed exclusively while holding the lock.
+        unsafe impl Send for SharedState {}
+        // SAFETY: as above.
+        unsafe impl Sync for SharedState {}
+
+        const THREADS: usize = 16;
+        const ITERS: usize = 15_000;
+
+        for spin_budget in [1000u32, 0u32] {
+            let shared = Arc::new(SharedState {
+                lock_words: UnsafeCell::new([UNLOCKED_STATE, 0, 0, ((spin_budget as u64) << 32), 0]),
+                counter: UnsafeCell::new(0),
+                active: AtomicU32::new(0),
+            });
+
+            std::thread::scope(|s| {
+                for t_idx in 0..THREADS {
+                    let st = Arc::clone(&shared);
+                    s.spawn(move || {
+                        let lock = st.lock_words.get() as *mut u8;
+                        let mut tid_slot: u32 = (t_idx + 1) as u32;
+                        for iter in 0..ITERS {
+                            // SAFETY: each thread uses a unique non-u32::MAX `tid_slot` and valid `lock`.
+                            unsafe {
+                                let nested = match (iter + t_idx) % 4 {
+                                    0 | 2 => {
+                                        critical_section_lock_futex_inner(
+                                            lock,
+                                            &mut tid_slot,
+                                            || spin_budget,
+                                            || fake_init_tid,
+                                            |ptr, exp| futex_wait_u64(ptr, exp),
+                                        );
+                                        false
+                                    }
+                                    1 => {
+                                        critical_section_lock_if_init_inner(
+                                            lock,
+                                            &mut tid_slot,
+                                            true,
+                                            spin_budget,
+                                            || fake_init_tid,
+                                            || fake_slow_wait,
+                                            |ptr, exp| futex_wait_u64(ptr, exp),
+                                        );
+                                        assert_eq!(st.active.load(Acquire), 0);
+                                        critical_section_lock_futex_inner(
+                                            lock,
+                                            &mut tid_slot,
+                                            || spin_budget,
+                                            || fake_init_tid,
+                                            |ptr, exp| futex_wait_u64(ptr, exp),
+                                        );
+                                        assert_eq!((lock.add(0x10) as *const u32).read(), 2);
+                                        true
+                                    }
+                                    _ => {
+                                        if critical_section_try_lock_inner(lock, &mut tid_slot, true, || fake_init_tid) == 1 {
+                                            assert_eq!(st.active.load(Acquire), 0);
+                                            assert_eq!(
+                                                critical_section_try_lock_inner(lock, &mut tid_slot, true, || fake_init_tid),
+                                                1
+                                            );
+                                            assert_eq!((lock.add(0x10) as *const u32).read(), 2);
+                                            true
+                                        } else {
+                                            critical_section_lock_futex_inner(
+                                                lock,
+                                                &mut tid_slot,
+                                                || spin_budget,
+                                                || fake_init_tid,
+                                                |ptr, exp| futex_wait_u64(ptr, exp),
+                                            );
+                                            false
+                                        }
+                                    }
+                                };
+
+                                assert_eq!(st.active.fetch_add(1, AcqRel), 0);
+                                *st.counter.get() += 1;
+                                if iter & 127 == 0 {
+                                    std::thread::yield_now();
+                                }
+                                assert_eq!(st.active.fetch_sub(1, AcqRel), 1);
+
+                                if nested {
+                                    critical_section_unlock_futex_inner(lock, |ptr| futex_wake_one(ptr));
+                                    assert_eq!((lock.add(0x10) as *const u32).read(), 1);
+                                }
+                                critical_section_unlock_if_init_inner(
+                                    lock,
+                                    true,
+                                    || load_crit_wake(),
+                                    |ptr| futex_wake_one(ptr),
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+
+            // SAFETY: all scoped worker threads have joined; exclusive access to `shared`.
+            unsafe {
+                let lock = shared.lock_words.get() as *const u8;
+                assert_eq!(*shared.counter.get(), (THREADS * ITERS) as u64);
+                assert_eq!(shared.active.load(Acquire), 0);
+                assert_eq!((lock as *const u64).read(), UNLOCKED_STATE);
+                assert_eq!((lock.add(0x10) as *const u32).read(), 0);
+            }
         }
     }
 }

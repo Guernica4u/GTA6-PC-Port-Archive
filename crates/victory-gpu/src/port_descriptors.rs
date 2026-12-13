@@ -179,6 +179,72 @@ fn marked(a: &Adopted, index: u32) -> bool {
     a.slots.get(index as usize).is_some_and(|s| s.load(Acquire) != 0)
 }
 
+#[inline]
+fn push_run(runs: &mut Vec<(u32, u32)>, n: &mut u64, index: u32, len: u32) {
+    *n += u64::from(len);
+    match runs.last_mut() {
+        Some((at, cur)) if *at + *cur == index => *cur += len,
+        _ => runs.push((index, len)),
+    }
+}
+
+#[inline]
+fn nonzero_byte_mask(w: u64) -> u8 {
+    let has_nonzero =
+        (((w & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f)) | w) & 0x8080_8080_8080_8080;
+    ((has_nonzero >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+}
+
+#[inline]
+fn take_slot_slice(slice: &[AtomicU8], base: usize, runs: &mut Vec<(u32, u32)>, n: &mut u64) {
+    let prefix = slice.as_ptr().align_offset(size_of::<AtomicU64>()).min(slice.len());
+    let (head, rest) = slice.split_at(prefix);
+    let mid_words = rest.len() / 8;
+    // SAFETY: `head` left `rest` aligned to `AtomicU64`; `AtomicU8` and `AtomicU64` have identical
+    // zero-value representation and all concurrent writers are x86-64 single-byte `store(1)`s.
+    let (mid, tail) = unsafe {
+        (
+            std::slice::from_raw_parts(rest.as_ptr().cast::<AtomicU64>(), mid_words),
+            &rest[mid_words * 8..],
+        )
+    };
+    let take_bytes = |bytes: &[AtomicU8], abs_base: usize, runs: &mut Vec<(u32, u32)>, n: &mut u64| {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].load(Relaxed) == 0 {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i].load(Relaxed) != 0 {
+                bytes[i].store(0, Relaxed);
+                i += 1;
+            }
+            push_run(runs, n, (abs_base + start) as u32, (i - start) as u32);
+        }
+    };
+    take_bytes(head, base, runs, n);
+    for (wi, word) in mid.iter().enumerate() {
+        if word.load(Relaxed) == 0 {
+            continue;
+        }
+        let w = word.swap(0, Relaxed);
+        let word_base = (base + prefix + wi * 8) as u32;
+        let mut mask = u16::from(nonzero_byte_mask(w));
+        let mut pos = 0u32;
+        while mask != 0 {
+            let skip = mask.trailing_zeros();
+            pos += skip;
+            mask >>= skip;
+            let len = mask.trailing_ones();
+            mask >>= len;
+            push_run(runs, n, word_base + pos, len);
+            pos += len;
+        }
+    }
+    take_bytes(tail, base + prefix + mid_words * 8, runs, n);
+}
+
 /// The marked slots of the heap at `start`, each mark cleared, as runs of
 /// slots `(first, count)`; `None` if it is not the marked heap.
 pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
@@ -187,40 +253,44 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     let a = adopted.as_ref().filter(|a| a.start == start)?;
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut n = 0u64;
-    for (c, chunk) in a.chunks.iter().enumerate() {
+    let take_chunk = |c: usize, runs: &mut Vec<(u32, u32)>, n: &mut u64| {
+        let chunk = &a.chunks[c];
         if chunk.load(Relaxed) == 0 {
-            continue;
+            return;
         }
         // Cleared before its slots are read: a mark set meanwhile sets it again.
         chunk.swap(0, AcqRel);
         let first = c * CHUNK;
         let slice = &a.slots[first..(first + CHUNK).min(a.count)];
         // Producers only ever store 1 (after writing the descriptor and before
-        // marking the chunk), and `take` is the sole clearer. Plain relaxed
-        // stores + one trailing `SeqCst` fence replace ~100k per-slot `LOCK
-        // XCHG` instructions per frame while keeping the exact visibility
-        // invariant: any store of 1 ordered before our store of 0 has its
-        // preceding descriptor write visible after the fence; any store of 1
-        // ordered after leaves the slot set and re-marks the chunk.
-        let mut i = 0usize;
-        while i < slice.len() {
-            if slice[i].load(Relaxed) == 0 {
-                i += 1;
-                continue;
-            }
-            let run_start = i;
-            while i < slice.len() && slice[i].load(Relaxed) != 0 {
-                slice[i].store(0, Relaxed);
-                i += 1;
-            }
-            let run_len = (i - run_start) as u32;
-            let index = (first + run_start) as u32;
-            n += u64::from(run_len);
-            match runs.last_mut() {
-                Some((at, len)) if *at + *len == index => *len += run_len,
-                _ => runs.push((index, run_len)),
-            }
+        // marking the chunk), and `take` is the sole clearer. Word-sized relaxed
+        // reads/swaps + one trailing `SeqCst` fence keep visibility exact while
+        // skipping clean runs at 8 slots per check.
+        take_slot_slice(slice, first, runs, n);
+    };
+    let chunks = &a.chunks;
+    let prefix = chunks.as_ptr().align_offset(size_of::<AtomicU64>()).min(chunks.len());
+    let (_, rest) = chunks.split_at(prefix);
+    let mid_words = rest.len() / 8;
+    // SAFETY: `rest` is 8-byte aligned for `AtomicU64`; each nonzero byte triggers `take_chunk(c)`.
+    let mid = unsafe { std::slice::from_raw_parts(rest.as_ptr().cast::<AtomicU64>(), mid_words) };
+    for c in 0..prefix {
+        take_chunk(c, &mut runs, &mut n);
+    }
+    for (wi, word) in mid.iter().enumerate() {
+        let w = word.load(Relaxed);
+        if w == 0 {
+            continue;
         }
+        let mut mask = nonzero_byte_mask(w);
+        while mask != 0 {
+            let b = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            take_chunk(prefix + wi * 8 + b, &mut runs, &mut n);
+        }
+    }
+    for c in prefix + mid_words * 8..chunks.len() {
+        take_chunk(c, &mut runs, &mut n);
     }
     if n > 0 {
         fence(SeqCst);
@@ -247,6 +317,19 @@ pub(crate) fn faulted(at: usize, rip: usize) {
             s.store(crate::frame::current().max(1), Relaxed);
         }
     }
+}
+
+/// Whether the fallback sweeps the adopted heap directly round-robin instead of
+/// asking the page guards every [`check_every`] frames (`VICTORY_PORT_DESCRIPTORS_SWEEP=0`:
+/// off; defaults to off if `VICTORY_PORT_DESCRIPTORS_EVERY` is explicitly set).
+fn sweep_mode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if let Some(v) = std::env::var_os("VICTORY_PORT_DESCRIPTORS_SWEEP") {
+            return v != "0";
+        }
+        std::env::var_os("VICTORY_PORT_DESCRIPTORS_EVERY").is_none()
+    })
 }
 
 /// Frames between askings of the write watch for the fallback
@@ -277,6 +360,9 @@ static FALLBACK: std::sync::Mutex<Fallback> = std::sync::Mutex::new(Fallback { p
 
 /// Whether to ask the write watch of the marked heap this frame.
 pub(crate) fn ask_due(frame: u64) -> bool {
+    if sweep_mode() {
+        return false;
+    }
     let mut f = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
     if check_budget() == 0 || f.asked != 0 && frame < f.asked + check_every() {
         return false;
@@ -297,23 +383,62 @@ pub(crate) fn asked(ranges: &[(usize, usize)]) {
     }
 }
 
+/// Picks up to `budget` contiguous 64 KiB pages round-robin across the adopted
+/// heap `[start, start + count * 32)` starting from `f.next`, advancing `f.next`
+/// and wrapping back to `first_page`.
+fn sweep_pages(f: &mut Fallback, start: u64, count: usize, budget: usize) -> Vec<usize> {
+    let first_page = (start as usize) & !(crate::watch::PAGE - 1);
+    let end_addr = (start as usize).saturating_add(count.saturating_mul(32));
+    if budget == 0 || first_page >= end_addr {
+        return Vec::new();
+    }
+    let total = (end_addr - first_page).div_ceil(crate::watch::PAGE);
+    let n = budget.min(total);
+    let mut out = Vec::with_capacity(n);
+    let mut cur = if f.next >= first_page && f.next < end_addr { f.next } else { first_page };
+    for _ in 0..n {
+        out.push(cur);
+        cur = cur.saturating_add(crate::watch::PAGE);
+        if cur >= end_addr {
+            cur = first_page;
+        }
+    }
+    f.next = cur;
+    out
+}
+
 /// The pages to look at whole this frame (once a frame; none after).
 pub(crate) fn to_check(frame: u64) -> Vec<usize> {
+    let sweep = sweep_mode();
+    let heap_bounds = if sweep {
+        let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
+        adopted.as_ref().map(|a| (a.start, a.count))
+    } else {
+        None
+    };
     let mut f = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
     if f.looked == frame {
         return Vec::new();
     }
     f.looked = frame;
-    let mut out = Vec::new();
-    while out.len() < check_budget() {
-        let from = f.next;
-        let Some(&page) = f.pages.range(from..).next().or_else(|| f.pages.iter().next()) else {
-            break;
-        };
-        f.pages.remove(&page);
-        f.next = page + crate::watch::PAGE;
-        out.push(page);
-    }
+    let out = if sweep {
+        match heap_bounds {
+            Some((start, count)) => sweep_pages(&mut f, start, count, check_budget()),
+            None => Vec::new(),
+        }
+    } else {
+        let mut out = Vec::new();
+        while out.len() < check_budget() {
+            let from = f.next;
+            let Some(&page) = f.pages.range(from..).next().or_else(|| f.pages.iter().next()) else {
+                break;
+            };
+            f.pages.remove(&page);
+            f.next = page + crate::watch::PAGE;
+            out.push(page);
+        }
+        out
+    };
     CHECKED[0].fetch_add(out.len() as u64, Relaxed);
     out
 }
@@ -496,6 +621,7 @@ fn age_bucket(stamp: u64, now: u64) -> usize {
 static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 /// Since the last line: the title's copies into the marked heap, records they marked.
+#[cfg(any(test, feature = "diagnostics"))]
 static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What the title's import of `name` (bound to `address`) is bound to: with
@@ -532,42 +658,84 @@ unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -
 /// `real` copies as `memcpy` does; the rest are the title's.
 #[inline]
 unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8 {
+    // `adopt_now` writes `start`/`slots`/`chunks` before publishing `len` with `Release`.
+    let len = MARKS.len.load(Acquire);
+    if len != 0 && n >= 4 {
+        let start = MARKS.start.load(Relaxed);
+        let to_u64 = to as u64;
+        if to_u64 < start.wrapping_add(len) && to_u64.saturating_add(n as u64) > start {
+            // SAFETY: range overlaps `[start, start + len)`, checked above.
+            return unsafe { copied_in_heap(to, from, n, real, start, len) };
+        }
+    }
+    // SAFETY: the host's function, noted by `import` before the title ran.
+    let real: Copy = unsafe { std::mem::transmute(real) };
+    // SAFETY: by the caller.
+    unsafe { real(to, from, n) }
+}
+
+/// Out-of-line slow path when `memcpy`/`memmove` overlaps the marked descriptor heap.
+#[cold]
+#[inline(never)]
+unsafe fn copied_in_heap(
+    to: *mut u8,
+    from: *const u8,
+    n: usize,
+    real: usize,
+    start: u64,
+    len: u64,
+) -> *mut u8 {
     // SAFETY: the host's function, noted by `import` before the title ran.
     let real: Copy = unsafe { std::mem::transmute(real) };
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
-    let len = MARKS.len.load(Acquire);
-    if len != 0 && n >= 4 {
-        let start = MARKS.start.load(Relaxed);
-        let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + len));
-        if lo < hi {
-            COPIES[0].fetch_add(1, Relaxed);
-            // Each slot whose first word now lies in the copy and is a view's.
-            let mut slot = (lo - start).div_ceil(32);
-            let mut marked = 0;
-            while start + slot * 32 + 4 <= hi {
-                let at = start + slot * 32;
+    let lo = (to as u64).max(start);
+    let hi = (to as u64).saturating_add(n as u64).min(start + len);
+    if lo < hi {
+        #[cfg(any(test, feature = "diagnostics"))]
+        COPIES[0].fetch_add(1, Relaxed);
+        let max_rel = hi - start;
+        if max_rel >= 4 {
+            let slots_ptr = MARKS.slots.load(Relaxed);
+            let chunks_ptr = MARKS.chunks.load(Relaxed);
+            let mut slot = (lo - start).div_ceil(32) as usize;
+            let end_slot = ((max_rel - 4) / 32) as usize + 1;
+            let mut at = start + slot as u64 * 32;
+            let mut last_chunk = usize::MAX;
+            #[cfg(any(test, feature = "diagnostics"))]
+            let mut marked = 0u64;
+            while slot < end_slot {
                 // SAFETY: just written by the copy, inside the heap.
                 if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
-                    mark_slot(slot as usize);
-                    marked += 1;
+                    // SAFETY: `slot < end_slot <= count`, leaked slice for heap lifetime.
+                    unsafe { (*slots_ptr.add(slot)).store(1, Release) };
+                    let chunk = slot / CHUNK;
+                    if chunk != last_chunk {
+                        if last_chunk != usize::MAX {
+                            // SAFETY: `last_chunk < chunks.len()`.
+                            unsafe { (*chunks_ptr.add(last_chunk)).store(1, Release) };
+                        }
+                        last_chunk = chunk;
+                    }
+                    #[cfg(any(test, feature = "diagnostics"))]
+                    {
+                        marked += 1;
+                    }
                 }
                 slot += 1;
+                at += 32;
             }
-            COPIES[1].fetch_add(marked, Relaxed);
+            if last_chunk != usize::MAX {
+                // SAFETY: `last_chunk < chunks.len()`.
+                unsafe { (*chunks_ptr.add(last_chunk)).store(1, Release) };
+            }
+            #[cfg(any(test, feature = "diagnostics"))]
+            if marked != 0 {
+                COPIES[1].fetch_add(marked, Relaxed);
+            }
         }
     }
     out
-}
-
-/// Marks slot `slot` of the marked heap (in it: checked by the caller).
-#[inline]
-fn mark_slot(slot: usize) {
-    // SAFETY: the maps are leaked, as long as the length says.
-    unsafe {
-        (*MARKS.slots.load(Relaxed).add(slot)).store(1, Release);
-        (*MARKS.chunks.load(Relaxed).add(slot / CHUNK)).store(1, Release);
-    }
 }
 
 /// Our own calls' marks since the last line.
@@ -594,7 +762,10 @@ pub(crate) fn line(frames: f64) {
     let [taken, takings, ns] = [0, 1, 2].map(|i| TAKEN[i].swap(0, Relaxed));
     let ours = MARKED_BY_US.swap(0, Relaxed);
     let [pages, missed, other, pending, check_ns, tabled] = [0, 1, 2, 3, 4, 5].map(|i| CHECKED[i].swap(0, Relaxed));
+    #[cfg(any(test, feature = "diagnostics"))]
     let copies = [0, 1].map(|i| COPIES[i].swap(0, Relaxed));
+    #[cfg(not(any(test, feature = "diagnostics")))]
+    let copies = [0u64, 0u64];
     let ages = AGES.each_ref().map(|a| a.swap(0, Relaxed));
     let tails = crate::descriptor::host::take_record_tails();
     ALL[0].fetch_add(taken, Relaxed);
@@ -685,6 +856,39 @@ mod tests {
         mark(start + 5 * 32);
         assert!(take(start).is_none());
         assert_eq!(MARKS.len.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn word_scan_take_matches_byte_runs_across_alignments_and_tails() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let slots: Vec<AtomicU8> = (0..131u8).map(|_| AtomicU8::new(0)).collect();
+        for offset in 0..8 {
+            for s in &slots {
+                s.store(0, Relaxed);
+            }
+            let slice = &slots[offset..offset + 35];
+            let indices = [0usize, 1, 2, 7, 8, 9, 10, 15, 16, 22, 23, 24, 31, 33, 34];
+            for &idx in &indices {
+                slice[idx].store(1, Relaxed);
+            }
+            let mut got = Vec::new();
+            let mut count = 0u64;
+            take_slot_slice(slice, 500, &mut got, &mut count);
+            assert_eq!(count, indices.len() as u64);
+            assert_eq!(got, [(500, 3), (507, 4), (515, 2), (522, 3), (531, 1), (533, 2)]);
+            assert!(slice.iter().all(|s| s.load(Relaxed) == 0));
+        }
+
+        // Also test every single-bit and multi-run 8-byte mask in `nonzero_byte_mask`.
+        for mask in 0u16..=255 {
+            let mut word = 0u64;
+            for b in 0..8u32 {
+                if (mask & (1 << b)) != 0 {
+                    word |= 0x01u64 << (b * 8);
+                }
+            }
+            assert_eq!(u16::from(nonzero_byte_mask(word)), mask, "mask {mask:#x}");
+        }
     }
 
     #[test]
@@ -786,5 +990,30 @@ mod tests {
 
         let_go(start);
         WRITERS.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn sweep_pages_wraps_around_adopted_heap_by_budget() {
+        let page = crate::watch::PAGE;
+        let start = 0x2000_0000u64;
+        // 5 pages = 5 * 2048 = 10240 slots.
+        let count = 5 * (page / 32);
+        let mut f = Fallback {
+            pages: std::collections::BTreeSet::new(),
+            asked: 0,
+            looked: 0,
+            next: 0,
+        };
+        let p0 = start as usize;
+        assert!(sweep_pages(&mut f, start, count, 0).is_empty());
+        assert_eq!(sweep_pages(&mut f, start, count, 3), vec![p0, p0 + page, p0 + 2 * page]);
+        // Wraps around cleanly from page 3 -> page 4 -> page 0.
+        assert_eq!(sweep_pages(&mut f, start, count, 3), vec![p0 + 3 * page, p0 + 4 * page, p0]);
+        // Budget larger than heap page count clamps to total without duplicates.
+        assert_eq!(
+            sweep_pages(&mut f, start, count, 16),
+            vec![p0 + page, p0 + 2 * page, p0 + 3 * page, p0 + 4 * page, p0]
+        );
+        assert_eq!(f.next, p0 + page);
     }
 }

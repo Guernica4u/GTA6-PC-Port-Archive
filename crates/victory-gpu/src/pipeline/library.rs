@@ -1144,13 +1144,14 @@ pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static SAVING_BG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    if !now
+        && library.added.load(Ordering::Relaxed) == 0
+        && !USED_CHANGED.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let _stall = crate::StallProbe::begin("pipeline_save_lib", usize::from(now), 0);
     if !now {
-        // Fast lock-free check before taking `LAST` or `saving.write()`.
-        let added = library.added.load(Ordering::Relaxed);
-        let used_changed = USED_CHANGED.load(Ordering::Relaxed);
-        if added == 0 && !used_changed {
-            return;
-        }
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let elapsed = last.map(|t| t.elapsed());
         let added = library.added.load(Ordering::Relaxed);

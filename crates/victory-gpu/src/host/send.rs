@@ -126,8 +126,8 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 /// so `< 256 KiB` uploads avoid Graphics-Queue PCIe reads and `256–512 KiB`
 /// uploads avoid Copy-Queue bounce + fence stalls without slowing large bursts.
 static SPARE_BAR: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
-const HYBRID_BAR_MAX: u64 = 512 << 10;
-const HYBRID_BAR_KEPT: u64 = 32 << 20;
+const HYBRID_BAR_MAX: u64 = 4 << 20;
+const HYBRID_BAR_KEPT: u64 = 64 << 20;
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
@@ -204,20 +204,28 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 pub(super) fn give_back(mut memory: Memory) {
     memory.used = super::now_ms();
     if memory.on_card && !on_card() {
-        let mut spare = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
-        spare.push(memory);
-        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-        while spare.iter().map(|m| m.size).sum::<u64>() > HYBRID_BAR_KEPT {
-            spare.remove(0);
+        let mut dropped = Vec::new();
+        {
+            let mut spare = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
+            spare.push(memory);
+            spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+            while spare.iter().map(|m| m.size).sum::<u64>() > HYBRID_BAR_KEPT {
+                dropped.push(spare.remove(0));
+            }
         }
+        super::drop_later(dropped);
         return;
     }
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let mut dropped = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
+            dropped.push(spare.remove(0));
+        }
     }
+    super::drop_later(dropped);
 }
 
 /// Lets go of memory no submission used for a while, past 64 MB of it
@@ -225,24 +233,32 @@ pub(super) fn give_back(mut memory: Memory) {
 /// a buffer of 512 MB behind, kept for the run before.
 pub(super) fn trim() {
     let now = super::now_ms();
+    let mut dropped: Vec<Memory> = Vec::new();
     {
         let mut spare = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
         let things: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, now.saturating_sub(m.used))).collect();
-        let mut go = crate::vram::idle_beyond(&things, 4 << 20);
+        let mut go = crate::vram::idle_beyond(&things, 32 << 20);
         go.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
         for i in go {
             let gone = spare.remove(i);
             crate::vram::TRIMMED[0].fetch_add(gone.size, std::sync::atomic::Ordering::Relaxed);
+            dropped.push(gone);
         }
     }
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    let things: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, now.saturating_sub(m.used))).collect();
-    let mut go = crate::vram::idle_beyond(&things, 64 << 20);
-    go.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
-    for i in go {
-        // (Not in use: its submission ran.)
-        let gone = spare.remove(i);
-        crate::vram::TRIMMED[usize::from(!gone.on_card)].fetch_add(gone.size, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let things: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, now.saturating_sub(m.used))).collect();
+        let mut go = crate::vram::idle_beyond(&things, 64 << 20);
+        go.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
+        for i in go {
+            // (Not in use: its submission ran.)
+            let gone = spare.remove(i);
+            crate::vram::TRIMMED[usize::from(!gone.on_card)].fetch_add(gone.size, std::sync::atomic::Ordering::Relaxed);
+            dropped.push(gone);
+        }
+    }
+    for m in dropped {
+        super::drop_later(vec![m]);
     }
 }
 

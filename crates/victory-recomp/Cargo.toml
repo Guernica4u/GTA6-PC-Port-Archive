@@ -18,5 +18,8 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 
+[features]
+diagnostics = []
+
 [lints]
 workspace = true

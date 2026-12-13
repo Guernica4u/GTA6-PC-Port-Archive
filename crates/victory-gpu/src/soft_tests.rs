@@ -1167,7 +1167,27 @@ fn a_view_mapped_after_the_table_page_was_looked_at_is_guarded_too() {
     assert_ne!(second, 0);
     crate::watch::title_memory_remapped(second, PAGE);
     crate::inplace::title_memory_view(second, PAGE, section as usize, 0);
+    assert!(matches!(
+        crate::inplace::alias_of(heap),
+        crate::inplace::Alias::Two(a, b) if (a == pool && b == second) || (a == second && b == pool)
+    ));
+    // A third view of the page promotes `alias_of` to `Alias::Many`.
+    // SAFETY: a view of our section.
+    let third = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE) }.Value as usize;
+    assert_ne!(third, 0);
+    crate::watch::title_memory_remapped(third, PAGE);
+    crate::inplace::title_memory_view(third, PAGE, section as usize, 0);
     assert_eq!(crate::inplace::alias_of(heap), crate::inplace::Alias::Many);
+    {
+        let _changing = crate::watch::title_memory_remapping();
+        crate::watch::title_memory_unmapping(third, PAGE);
+        // SAFETY: our temporary view, nothing uses it any more.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: third as *mut _,
+            })
+        };
+    }
     // The next asking guards it (and takes what the mapping told).
     let mapped = crate::watch::writes(heap, heap + PAGE, true).unwrap();
     let _ = calm;
@@ -1732,4 +1752,122 @@ fn sharded_stamps_concurrent_stamp_merge_and_unstamp_stay_ordered() {
     }
     unstamp(base_page * PAGE, span_pages * PAGE);
     assert!(!involved(base_page * PAGE, (base_page + span_pages) * PAGE));
+}
+
+#[test]
+fn resting_pending_page_stays_pending_without_reguard_and_notifies_textures() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+        PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree,
+    };
+    let _one = crate::watch::one_test_at_a_time();
+    use_soft_pages(SoftHooks {
+        read_write: fake_read_write,
+        fault: fake_fault,
+    });
+    // SAFETY: a pagefile-backed section of our own, a view of it (the pool), and a reservation (heap).
+    let section = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            PAGE as u32,
+            std::ptr::null(),
+        )
+    };
+    assert!(!section.is_null());
+    // SAFETY: maps one 64 KiB page owned by the test.
+    let pool = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE) }.Value as usize;
+    assert_ne!(pool, 0);
+    // SAFETY: reserves one 64 KiB page owned by the test.
+    let heap = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+    assert_ne!(heap, 0);
+
+    crate::inplace::title_memory_view(pool, PAGE, section as usize, 0);
+    FAKE.lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(heap, vec![0; PAGE]);
+    crate::watch::title_memory_unmapping(heap, PAGE);
+    title_memory_soft(heap, PAGE, true);
+    crate::watch::title_memory_remapped(heap, PAGE);
+    crate::inplace::title_memory_view(heap, PAGE, section as usize, 0);
+    let page = heap / PAGE;
+
+    // First ask guards the alias; a write through the pool faults & leaves `pool` resting.
+    let _ = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+    // SAFETY: mapped read-only alias; volatile write exercises our guard fault + rest timer.
+    unsafe { (pool as *mut u64).write_volatile(0x55) };
+    // Populate ALIASES cache so `alias_is_resting(heap)` returns true when `RESTING` holds.
+    assert!(matches!(
+        crate::inplace::alias_of(heap),
+        crate::inplace::Alias::One(other) if other == pool
+    ));
+    assert!(PENDING.lock().unwrap().contains_key(&page));
+
+    TOLD.lock().unwrap().retain(|&p| p != page);
+    let before = crate::watch::next_asking();
+    look_again();
+    assert!(
+        TOLD.lock().unwrap().contains(&page),
+        "resting PENDING page must still notify tell_textures()"
+    );
+    assert!(
+        stamp_of(page).is_some_and(|s| s > before),
+        "resting PENDING page must still be stamped"
+    );
+    if crate::watch::alias_is_resting(heap) {
+        assert!(
+            PENDING.lock().unwrap().contains_key(&page),
+            "resting PENDING page stays in PENDING while alias rests"
+        );
+    }
+
+    PENDING.lock().unwrap().remove(&page);
+    WAITING.set(page, false);
+    crate::watch::title_memory_unmapping(heap, PAGE);
+    title_memory_soft(heap, PAGE, false);
+    crate::watch::title_memory_unmapping(pool, PAGE);
+    // SAFETY: test-owned mappings and section.
+    unsafe {
+        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: pool as *mut _,
+        });
+        CloseHandle(section);
+        VirtualFree(heap as *mut _, 0, MEM_RELEASE);
+    }
+}
+
+#[test]
+fn look_again_overflow_pages_stay_pending_without_stamping() {
+    let _one = crate::watch::one_test_at_a_time();
+    const COUNT: usize = super::MAX_LOOK_AGAIN_GUARD + 5;
+    let base = 0x7bc0_0000_0000usize;
+    title_memory_soft(base, COUNT * PAGE, true);
+    let pages: Vec<usize> = (0..COUNT).map(|k| base / PAGE + k).collect();
+    note(&pages, Seen::Opening);
+    let before = crate::watch::next_asking();
+
+    look_again();
+
+    let overflow_page = pages[super::MAX_LOOK_AGAIN_GUARD];
+    assert!(
+        PENDING.lock().unwrap().contains_key(&overflow_page),
+        "overflow page above MAX_LOOK_AGAIN_GUARD must stay pending"
+    );
+    assert!(
+        stamp_of(overflow_page).is_none_or(|s| s <= before),
+        "overflow page must not be stamped as if resting"
+    );
+
+    let mut pending = PENDING.lock().unwrap();
+    for &p in &pages {
+        pending.remove(&p);
+        WAITING.set(p, false);
+    }
+    drop(pending);
+    unstamp(base, COUNT * PAGE);
+    title_memory_soft(base, COUNT * PAGE, false);
 }

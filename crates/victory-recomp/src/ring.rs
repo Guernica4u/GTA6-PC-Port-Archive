@@ -14,7 +14,9 @@
 //! inlined Rust function, falling back to the title's page-acquisition slow
 //! path (`+0x4d9f450` / `+0x4e32460`) only when a 256 KiB page runs out.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Relaxed, Release}};
+#[cfg(any(test, feature = "diagnostics"))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{Relaxed, Release}};
 
 use super::{FunctionTarget, RecompStatus};
 
@@ -93,6 +95,7 @@ static MIN_ALIGN: AtomicU32 = AtomicU32::new(1);
 // ---------------------------------------------------------------------------
 // Zero-TLS cache-line-padded sharded telemetry.
 
+#[cfg(any(test, feature = "diagnostics"))]
 #[repr(align(64))]
 struct RingShard {
     fast: AtomicU64,
@@ -100,6 +103,7 @@ struct RingShard {
     incs: AtomicU64,
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 impl RingShard {
     #[allow(clippy::declare_interior_mutable_const)]
     const ZERO: Self = Self {
@@ -109,31 +113,44 @@ impl RingShard {
     };
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 static SHARDS: [RingShard; 16] = [RingShard::ZERO; 16];
 
 #[inline(always)]
 fn count_ring(fast: u64, slow: u64, incs: u64) {
-    let stack_probe = 0u8;
-    let s = &SHARDS[((&stack_probe as *const u8 as usize) >> 16) & 15];
-    if fast != 0 {
-        s.fast.fetch_add(fast, Relaxed);
+    #[cfg(any(test, feature = "diagnostics"))]
+    {
+        let stack_probe = 0u8;
+        let s = &SHARDS[((&stack_probe as *const u8 as usize) >> 16) & 15];
+        if fast != 0 {
+            s.fast.fetch_add(fast, Relaxed);
+        }
+        if slow != 0 {
+            s.slow.fetch_add(slow, Relaxed);
+        }
+        if incs != 0 {
+            s.incs.fetch_add(incs, Relaxed);
+        }
     }
-    if slow != 0 {
-        s.slow.fetch_add(slow, Relaxed);
-    }
-    if incs != 0 {
-        s.incs.fetch_add(incs, Relaxed);
-    }
+    #[cfg(not(any(test, feature = "diagnostics")))]
+    let _ = (fast, slow, incs);
 }
 
 pub(crate) fn ring_stats() -> (u64, u64, u64) {
-    let (mut fast, mut slow, mut incs) = (0, 0, 0);
-    for s in &SHARDS {
-        fast += s.fast.load(Relaxed);
-        slow += s.slow.load(Relaxed);
-        incs += s.incs.load(Relaxed);
+    #[cfg(any(test, feature = "diagnostics"))]
+    {
+        let (mut fast, mut slow, mut incs) = (0, 0, 0);
+        for s in &SHARDS {
+            fast += s.fast.load(Relaxed);
+            slow += s.slow.load(Relaxed);
+            incs += s.incs.load(Relaxed);
+        }
+        (fast, slow, incs)
     }
-    (fast, slow, incs)
+    #[cfg(not(any(test, feature = "diagnostics")))]
+    {
+        (0, 0, 0)
+    }
 }
 
 // ---------------------------------------------------------------------------

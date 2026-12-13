@@ -232,36 +232,9 @@ fn compiler() -> Option<&'static Mutex<Compiler>> {
     .as_ref()
 }
 
-/// Compiles `source` at `entry` to signed `cs_6_6` DXIL using `dxcompiler.dll`.
-/// Returns `None` if DXC is unavailable or disabled (`VICTORY_DXC=0`), or if
-/// compilation/signing fails (caller falls back to FXC `cs_5_1`).
-pub(super) fn compile_cs66(source: &str, entry: &str, caps: Caps) -> Option<Vec<u8>> {
-    if !caps.sm66 {
-        return None;
-    }
+fn compile_with_args(source: &str, label: &str, args: &[&str], require_signed: bool) -> Option<Vec<u8>> {
     let guard = compiler()?.lock().unwrap_or_else(|e| e.into_inner());
-    let mut arg_storage: Vec<Vec<u16>> = Vec::with_capacity(14);
-    let mut push = |s: &str| arg_storage.push(wide_z(s));
-    push("-E");
-    push(entry);
-    push("-T");
-    push("cs_6_6");
-    push("-O3");
-    push("-D");
-    push("SM66=1");
-    if caps.wave32 {
-        push("-D");
-        push("HAS_WAVE32=1");
-    }
-    if caps.wave64 {
-        push("-D");
-        push("HAS_WAVE64=1");
-    }
-    if caps.fp16 {
-        push("-enable-16bit-types");
-        push("-D");
-        push("SM66_FP16=1");
-    }
+    let arg_storage: Vec<Vec<u16>> = args.iter().map(|s| wide_z(s)).collect();
     let arg_ptrs: Vec<*const u16> = arg_storage.iter().map(|w| w.as_ptr()).collect();
     let buf = DxcBuffer {
         ptr: source.as_ptr().cast(),
@@ -291,7 +264,7 @@ pub(super) fn compile_cs66(source: &str, entry: &str, caps: Caps) -> Option<Vec<
             &mut res_raw,
         );
         if hr < 0 || res_raw.is_null() {
-            tracing::warn!(entry, hr = format_args!("{hr:#x}"), "DXC Compile failed; falling back to FXC");
+            tracing::warn!(label, hr = format_args!("{hr:#x}"), "DXC Compile failed");
             return None;
         }
         let res: Object = res_raw.cast();
@@ -306,7 +279,7 @@ pub(super) fn compile_cs66(source: &str, entry: &str, caps: Caps) -> Option<Vec<
                 let len: unsafe extern "system" fn(Object) -> usize = method(err_raw, 4);
                 let bytes = std::slice::from_raw_parts(ptr(err_raw), len(err_raw));
                 let msg = String::from_utf8_lossy(bytes);
-                tracing::warn!(entry, msg = msg.trim_end_matches('\0').trim(), "DXC cs_6_6 compile error; falling back to FXC");
+                tracing::warn!(label, msg = msg.trim_end_matches('\0').trim(), "DXC cs_6_6 compile error");
                 release(err_raw);
             }
             release(res);
@@ -323,11 +296,41 @@ pub(super) fn compile_cs66(source: &str, entry: &str, caps: Caps) -> Option<Vec<
         let len: unsafe extern "system" fn(Object) -> usize = method(blob, 4);
         let bytes = std::slice::from_raw_parts(ptr(blob), len(blob)).to_vec();
         release(blob);
-        // Reject unsigned DXIL containers (missing `dxil.dll`); caller falls back to FXC.
-        if bytes.len() < 20 || &bytes[..4] != b"DXBC" || bytes[4..20].iter().all(|&b| b == 0) {
-            tracing::warn!(entry, "DXC produced unsigned DXIL container; falling back to FXC");
+        if bytes.len() < 20 || &bytes[..4] != b"DXBC" {
+            tracing::warn!(label, "DXC produced invalid DXBC/DXIL container");
+            return None;
+        }
+        if require_signed && bytes[4..20].iter().all(|&b| b == 0) {
+            tracing::warn!(label, "DXC produced unsigned DXIL container; falling back to FXC");
             return None;
         }
         Some(bytes)
     }
+}
+
+/// Compiles `source` at `entry` to signed `cs_6_6` DXIL using `dxcompiler.dll`.
+/// Returns `None` if DXC is unavailable or disabled (`VICTORY_DXC=0`), or if
+/// compilation/signing fails (caller falls back to FXC `cs_5_1`).
+pub(super) fn compile_cs66(source: &str, entry: &str, caps: Caps) -> Option<Vec<u8>> {
+    if !caps.sm66 {
+        return None;
+    }
+    let mut args = vec!["-E", entry, "-T", "cs_6_6", "-O3", "-D", "SM66=1"];
+    if caps.wave32 {
+        args.extend(["-D", "HAS_WAVE32=1"]);
+    }
+    if caps.wave64 {
+        args.extend(["-D", "HAS_WAVE64=1"]);
+    }
+    if caps.fp16 {
+        args.extend(["-enable-16bit-types", "-D", "SM66_FP16=1"]);
+    }
+    compile_with_args(source, entry, &args, true)
+}
+
+/// Compiles a standalone HLSL compute replacement (`cs_6_6`, entry `main`,
+/// `-O3 -Qstrip_reflect`) via `dxcompiler.dll`. Container digest is verified
+/// or populated afterward by `crate::shader_replace`.
+pub(crate) fn compile_replace_cs66(source: &str, name: &str) -> Option<Vec<u8>> {
+    compile_with_args(source, name, &["-E", "main", "-T", "cs_6_6", "-O3", "-Qstrip_reflect"], false)
 }

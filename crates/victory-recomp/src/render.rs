@@ -597,6 +597,12 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
             let ring_base = *((base + RING_BASE_PTR_RVA) as *const u64);
             let gpu_offset = *((base + DESC_GPU_OFFSET_RVA) as *const u64);
 
+            let (skip_same, heap_view) = if tables_direct {
+                super::tables::load_heap_for_bind()
+            } else {
+                (false, None)
+            };
+
             for i in 0..4usize {
                 let root_idx = *pipe.add(0x108 + i);
                 if root_idx == 0xff {
@@ -624,9 +630,23 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
                         }
                         if tables_direct {
                             if IS_COMPUTE {
-                                super::tables::fill_compute_direct(ring_ctx, layout, cpu_ptr);
+                                super::tables::fill_compute_direct_with(
+                                    ring_ctx,
+                                    layout,
+                                    cpu_ptr,
+                                    base,
+                                    skip_same,
+                                    heap_view,
+                                );
                             } else {
-                                super::tables::fill_graphics_direct(ring_ctx, layout, cpu_ptr);
+                                super::tables::fill_graphics_direct_with(
+                                    ring_ctx,
+                                    layout,
+                                    cpu_ptr,
+                                    base,
+                                    skip_same,
+                                    heap_view,
+                                );
                             }
                         } else {
                             let fill: FillTableFn = std::mem::transmute(base + fill_fallback_rva);
@@ -635,8 +655,7 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
                         (cpu_ptr as u64).wrapping_add(gpu_offset)
                     };
                     (ctx.add(cached_gpu_off + i * 8) as *mut u64).write(gpu_handle);
-                    let ridx = *pipe.add(0x108 + i) as u32;
-                    emit_root_table(cmd_list, ridx, gpu_handle);
+                    emit_root_table(cmd_list, root_idx as u32, gpu_handle);
                 } else if (dirty & (1u64 << 17)) != 0 {
                     emit_root_table(cmd_list, root_idx as u32, cached);
                 }
@@ -759,28 +778,71 @@ unsafe fn emit_gfx_root_table(cmd_list: *mut u8, root_idx: u32, gpu_handle: u64)
     }
 }
 
+struct CmdCursor {
+    cmd_list: *mut u8,
+    cur: *mut u8,
+    end: *mut u8,
+    dirty: bool,
+}
+
+impl CmdCursor {
+    #[inline(always)]
+    unsafe fn load(cmd_list: *mut u8) -> Self {
+        // SAFETY: caller ensures `cmd_list` is a non-null D3D12X command list.
+        unsafe {
+            Self {
+                cmd_list,
+                cur: *(cmd_list.add(0x18) as *const *mut u8),
+                end: *(cmd_list.add(0x30) as *const *mut u8),
+                dirty: false,
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn flush(&mut self) {
+        if self.dirty {
+            // SAFETY: caller owns `cmd_list` exclusively during recording.
+            unsafe { (self.cmd_list.add(0x18) as *mut *mut u8).write(self.cur) };
+            self.dirty = false;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn reload(&mut self) {
+        // SAFETY: caller owns `cmd_list`.
+        unsafe {
+            self.cur = *(self.cmd_list.add(0x18) as *const *mut u8);
+            self.end = *(self.cmd_list.add(0x30) as *const *mut u8);
+            self.dirty = false;
+        }
+    }
+}
+
 #[inline(always)]
-unsafe fn emit_gfx_root_view(cmd_list: *mut u8, root_idx: u32, gpu_va: u64, vtable_off: usize) -> bool {
+unsafe fn emit_gfx_root_view_cursor(cursor: &mut CmdCursor, root_idx: u32, gpu_va: u64, vtable_off: usize) -> bool {
     // SAFETY: exact D3D12.X graphics root-view packet encoding verified against
     // `+0x003230e..+0x003238c` (CBV) and `+0x00323b3..+0x0032425` (SRV).
     unsafe {
-        let cur = *(cmd_list.add(0x18) as *const *mut u8);
-        let end = *(cmd_list.add(0x30) as *const *mut u8);
-        if cur < end {
+        if cursor.cur < cursor.end {
+            let cmd_list = cursor.cmd_list;
             let mut hdr = *(cmd_list.add(0x144 + (root_idx as usize) * 4) as *const u32);
             if hdr < 0x4000_0000 {
                 *cmd_list.add(0x140) = 1;
             } else {
                 hdr = adjust_gfx_packet_hdr(hdr, 0x100, *cmd_list.add(0x548));
             }
-            (cur as *mut u32).write(hdr);
-            (cur.add(4) as *mut u64).write_unaligned(gpu_va);
-            (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(12));
+            (cursor.cur as *mut u32).write(hdr);
+            (cursor.cur.add(4) as *mut u64).write_unaligned(gpu_va);
+            cursor.cur = cursor.cur.add(12);
+            cursor.dirty = true;
             false
         } else {
-            let vt = *(cmd_list as *const *const usize);
+            cursor.flush();
+            let vt = *(cursor.cmd_list as *const *const usize);
             let f: SetRootViewVtableFn = std::mem::transmute(*vt.add(vtable_off / 8));
-            f(cmd_list, root_idx, gpu_va);
+            f(cursor.cmd_list, root_idx, gpu_va);
+            cursor.reload();
             true
         }
     }
@@ -804,6 +866,11 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
         let stride = *((base + DESC_STRIDE_RVA) as *const u32);
         let ring_base = *((base + RING_BASE_PTR_RVA) as *const u64);
         let gpu_offset = *((base + DESC_GPU_OFFSET_RVA) as *const u64);
+        let (skip_same, heap_view) = if tables_direct {
+            super::tables::load_heap_for_bind()
+        } else {
+            (false, None)
+        };
 
         for i in 0..4usize {
             let root_idx = *pipe.add(0x50 + i);
@@ -831,7 +898,14 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
                         cpu_ptr = slow(ring_ctx, bytes, stride);
                     }
                     if tables_direct {
-                        super::tables::fill_graphics_direct(ring_ctx, layout, cpu_ptr);
+                        super::tables::fill_graphics_direct_with(
+                            ring_ctx,
+                            layout,
+                            cpu_ptr,
+                            base,
+                            skip_same,
+                            heap_view,
+                        );
                     } else {
                         let fill: FillTableFn =
                             std::mem::transmute(base + super::tables::GFX_TABLE_FILL_RVA);
@@ -840,76 +914,81 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
                     (cpu_ptr as u64).wrapping_add(gpu_offset)
                 };
                 (ctx.add(0x32180 + i * 8) as *mut u64).write(gpu_handle);
-                let ridx = *pipe.add(0x50 + i) as u32;
-                emit_gfx_root_table(cmd_list, ridx, gpu_handle);
+                emit_gfx_root_table(cmd_list, root_idx as u32, gpu_handle);
             } else if (dirty & (1u64 << 16)) != 0 {
                 emit_gfx_root_table(cmd_list, root_idx as u32, cached);
             }
         }
 
-        // 2. Graphics root CBVs (bit 36 = 0x24).
-        if (dirty & (1u64 << 36)) != 0 {
-            let mut count = *pipe.add(0x59);
-            if count != 0 {
-                let mut k = 0usize;
-                while k < count as usize {
-                    let ridx = (*pipe.add(0x58) as usize + k) as u32;
-                    let gpu_va = *(ctx.add(0xda40 + k * 8) as *const u64);
-                    if emit_gfx_root_view(cmd_list, ridx, gpu_va, 0x160) {
-                        count = *pipe.add(0x59);
+        if (dirty & ((1u64 << 36) | (1u64 << 37) | (1u64 << 38))) != 0 {
+            let mut cursor = CmdCursor::load(cmd_list);
+
+            // 2. Graphics root CBVs (bit 36 = 0x24).
+            if (dirty & (1u64 << 36)) != 0 {
+                let mut count = *pipe.add(0x59);
+                if count != 0 {
+                    let mut k = 0usize;
+                    while k < count as usize {
+                        let ridx = (*pipe.add(0x58) as usize + k) as u32;
+                        let gpu_va = *(ctx.add(0xda40 + k * 8) as *const u64);
+                        if emit_gfx_root_view_cursor(&mut cursor, ridx, gpu_va, 0x160) {
+                            count = *pipe.add(0x59);
+                        }
+                        k += 1;
                     }
-                    k += 1;
                 }
             }
-        }
 
-        // 3. Graphics root SRVs (bit 37 = 0x25).
-        if (dirty & (1u64 << 37)) != 0 {
-            let mut count = *pipe.add(0x5b);
-            if count != 0 {
-                let mut k = 0usize;
-                while k < count as usize {
-                    let ridx = (*pipe.add(0x5a) as usize + k) as u32;
-                    let gpu_va = *(ctx.add(0xda80 + k * 8) as *const u64);
-                    if emit_gfx_root_view(cmd_list, ridx, gpu_va, 0x170) {
-                        count = *pipe.add(0x5b);
+            // 3. Graphics root SRVs (bit 37 = 0x25).
+            if (dirty & (1u64 << 37)) != 0 {
+                let mut count = *pipe.add(0x5b);
+                if count != 0 {
+                    let mut k = 0usize;
+                    while k < count as usize {
+                        let ridx = (*pipe.add(0x5a) as usize + k) as u32;
+                        let gpu_va = *(ctx.add(0xda80 + k * 8) as *const u64);
+                        if emit_gfx_root_view_cursor(&mut cursor, ridx, gpu_va, 0x170) {
+                            count = *pipe.add(0x5b);
+                        }
+                        k += 1;
                     }
-                    k += 1;
                 }
             }
-        }
 
-        // 4. Graphics root 32-bit constants (bit 38 = 0x26).
-        if (dirty & (1u64 << 38)) != 0 {
-            let count = *pipe.add(0x57) as u32;
-            if count != 0 {
-                let ridx = *pipe.add(0x56) as u32;
-                let src = ctx.add(0x47a48) as *const u32;
-                let cur = *(cmd_list.add(0x18) as *const *mut u8);
-                let end = *(cmd_list.add(0x30) as *const *mut u8);
-                if cur < end {
-                    let mut hdr = *(cmd_list.add(0x144 + (ridx as usize) * 4) as *const u32);
-                    if hdr < 0x4000_0000 {
-                        *cmd_list.add(0x140) = 1;
+            // 4. Graphics root 32-bit constants (bit 38 = 0x26).
+            if (dirty & (1u64 << 38)) != 0 {
+                let count = *pipe.add(0x57) as u32;
+                if count != 0 {
+                    let ridx = *pipe.add(0x56) as u32;
+                    let src = ctx.add(0x47a48) as *const u32;
+                    if cursor.cur < cursor.end {
+                        let mut hdr = *(cmd_list.add(0x144 + (ridx as usize) * 4) as *const u32);
+                        if hdr < 0x4000_0000 {
+                            *cmd_list.add(0x140) = 1;
+                        } else {
+                            let extra = match count {
+                                1 => 0,
+                                2 => 0x100,
+                                4 => 0x200,
+                                _ => 0x300,
+                            };
+                            hdr = adjust_gfx_packet_hdr(hdr, extra, *cmd_list.add(0x548));
+                        }
+                        let pkt = hdr.wrapping_add(count.wrapping_sub(1) << 16);
+                        (cursor.cur as *mut u32).write(pkt);
+                        std::ptr::copy_nonoverlapping(src, cursor.cur.add(4) as *mut u32, count as usize);
+                        cursor.cur = cursor.cur.add(4 + (count as usize) * 4);
+                        cursor.dirty = true;
                     } else {
-                        let extra = match count {
-                            1 => 0,
-                            2 => 0x100,
-                            4 => 0x200,
-                            _ => 0x300,
-                        };
-                        hdr = adjust_gfx_packet_hdr(hdr, extra, *cmd_list.add(0x548));
+                        cursor.flush();
+                        let vt = *(cmd_list as *const *const usize);
+                        let set_consts: SetRootConstsVtableFn = std::mem::transmute(*vt.add(0x140 / 8));
+                        set_consts(cmd_list, ridx, count, src, 0);
                     }
-                    let pkt = hdr.wrapping_add(count.wrapping_sub(1) << 16);
-                    (cur as *mut u32).write(pkt);
-                    std::ptr::copy_nonoverlapping(src, cur.add(4) as *mut u32, count as usize);
-                    (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(4 + (count as usize) * 4));
-                } else {
-                    let vt = *(cmd_list as *const *const usize);
-                    let set_consts: SetRootConstsVtableFn = std::mem::transmute(*vt.add(0x140 / 8));
-                    set_consts(cmd_list, ridx, count, src, 0);
                 }
             }
+
+            cursor.flush();
         }
     }
 }
@@ -1100,8 +1179,12 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
             *ctx.add(0x12522) |= 0x80;
         }
 
+        let decl_mapped = (*decl.add(0x55) as i8) < 0;
+        let override_mask = *mask_ptr;
+        let vb_ptr = vbuf0 as usize;
+
         if pipe_mask == 0 || decl_mask == 0 {
-            if (*decl.add(0x55) as i8) < 0 {
+            if decl_mapped {
                 (ctx.add(0x12530) as *mut u32).write(0);
             }
             return 1;
@@ -1113,8 +1196,7 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
 
         loop {
             let stream_id = (*elem_arr.add(elem_idx)) >> 26;
-            let cur_decl = *(geom.add(0x20) as *const *const u8);
-            let slot = if (*cur_decl.add(0x55) as i8) < 0 {
+            let slot = if decl_mapped {
                 map_vertex_slot_inline(stream_id, base)
             } else {
                 elem_idx as i32
@@ -1122,7 +1204,6 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
 
             if slot >= 0 {
                 let s = slot as usize;
-                let override_mask = *mask_ptr;
                 if (override_mask & (1u32 << (stream_id & 31))) != 0 {
                     let dummy_vb = get_dummy_vb_inline(base);
                     let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
@@ -1137,7 +1218,6 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
                     let stride_b = *v40.add(0xd0 + stream_id as usize) as u64;
                     let off_u32 = *(v40.add((stream_id as usize) * 4) as *const u32) as u64;
                     let packed = (off_u32 << 32) | stride_b;
-                    let vb_ptr = *(geom.add(0x08) as *const usize);
                     let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
                     let p_meta = ctx.add(0x12538 + s * 8) as *mut u64;
                     if p_vb.read() != vb_ptr || p_meta.read() != packed {
@@ -1173,8 +1253,7 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
             }
         }
 
-        let end_decl = *(geom.add(0x20) as *const *const u8);
-        if (*end_decl.add(0x55) as i8) < 0 {
+        if decl_mapped {
             let final_count = if max_slot >= 0 {
                 let limit = (max_slot + 1) as usize;
                 for s in 0..limit {

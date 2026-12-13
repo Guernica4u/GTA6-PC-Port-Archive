@@ -37,7 +37,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -254,6 +254,30 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     Ok(Placed { buffer, heap, gpu, bias: start - at })
 }
 
+static INPLACE_LO: AtomicU64 = AtomicU64::new(u64::MAX);
+static INPLACE_HI: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn note_placed_bounds(start: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    INPLACE_LO.fetch_min(start, Ordering::Release);
+    INPLACE_HI.fetch_max(start.saturating_add(len), Ordering::Release);
+}
+
+#[inline]
+fn overlaps_placed_bounds(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let lo = INPLACE_LO.load(Ordering::Acquire);
+    let hi = INPLACE_HI.load(Ordering::Acquire);
+    let at = at as u64;
+    let end = at.saturating_add(len as u64);
+    lo < hi && at < hi && end > lo
+}
+
 /// Title memory `[start, start + len)` in place, for a window outside
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
@@ -278,6 +302,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     let host = crate::host::host()?;
     match place_part(&host.device, start, len) {
         Ok(placed) => {
+            note_placed_bounds(start, len);
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
             STATS[at + 1].fetch_add(len, Ordering::Relaxed);
@@ -298,7 +323,8 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 
 /// Something placed elsewhere (`crate::port`) in the same form: counted as
 /// [`place_for`] counts, so that [`gone`] takes it off again.
-pub(crate) fn counted(window: bool, bytes: u64) {
+pub(crate) fn counted(window: bool, start: u64, bytes: u64) {
+    note_placed_bounds(start, bytes);
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_add(1, Ordering::Relaxed);
     STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
@@ -320,11 +346,31 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
-    if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
+    if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 || !overlaps_placed_bounds(at, len) {
         return;
     }
     let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
     STATS[7].fetch_add(gone, Ordering::Relaxed);
+}
+
+/// Batched [`title_memory_freeing`]: updates `crate::port::forget` per non-empty run
+/// and skips `shadow::in_place_let_go_batch` entirely when no run overlaps `[INPLACE_LO, INPLACE_HI)`.
+pub(crate) fn title_memory_freeing_batch(runs: &[(usize, usize)]) {
+    let has_placed = STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) != 0;
+    let mut hits: Vec<(u64, u64)> = Vec::new();
+    for &(at, len) in runs {
+        if len == 0 {
+            continue;
+        }
+        crate::port::forget(at, len);
+        if has_placed && overlaps_placed_bounds(at, len) {
+            hits.push((at as u64, len as u64));
+        }
+    }
+    if !hits.is_empty() {
+        let gone = crate::shadow::in_place_let_go_batch(&hits);
+        STATS[7].fetch_add(gone, Ordering::Relaxed);
+    }
 }
 
 /// The line of what is in place, every ten seconds while [`level`] is on.
@@ -425,9 +471,229 @@ struct Views {
     whole: Vec<(usize, usize)>,
 }
 
+/// Compact inline-2 address list for `PageViews` (avoids per-page heap allocs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SmallAddrs {
+    Inline([usize; 2], u8),
+    Heap(Vec<usize>),
+    #[allow(clippy::box_collection)] // Keep SmallAddrs compact (32 bytes vs 56 bytes).
+    Large(Box<std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>>),
+}
+
+impl Default for SmallAddrs {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline([0; 2], 0)
+    }
+}
+
+enum SmallAddrsIter<'a> {
+    Slice(std::slice::Iter<'a, usize>),
+    Set(std::collections::hash_set::Iter<'a, usize>),
+}
+
+impl<'a> Iterator for SmallAddrsIter<'a> {
+    type Item = &'a usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Slice(it) => it.next(),
+            Self::Set(it) => it.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Slice(it) => it.size_hint(),
+            Self::Set(it) => it.size_hint(),
+        }
+    }
+}
+
+impl SmallAddrs {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(_, n) => usize::from(*n),
+            Self::Heap(v) => v.len(),
+            Self::Large(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    fn first_addr(&self) -> usize {
+        match self {
+            Self::Inline(a, _) => a[0],
+            Self::Heap(v) => v[0],
+            Self::Large(set) => *set.iter().next().unwrap_or(&0),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, addr: usize) {
+        match self {
+            Self::Inline(a, n) if (*n as usize) < 2 => {
+                a[*n as usize] = addr;
+                *n += 1;
+            }
+            Self::Inline(a, _) => {
+                *self = Self::Heap(vec![a[0], a[1], addr]);
+            }
+            Self::Heap(v) if v.len() < crate::watch::MANY_VIEWS + 16 => v.push(addr),
+            Self::Heap(v) => {
+                let mut set = std::collections::HashSet::with_capacity_and_hasher(
+                    v.len() + 1,
+                    std::hash::BuildHasherDefault::default(),
+                );
+                for a in v.drain(..) {
+                    set.insert(a);
+                }
+                set.insert(addr);
+                *self = Self::Large(Box::new(set));
+            }
+            Self::Large(set) => {
+                set.insert(addr);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_value(&mut self, addr: usize) {
+        match self {
+            Self::Inline(a, n) => {
+                let mut i = 0usize;
+                while i < usize::from(*n) {
+                    if a[i] == addr {
+                        let last = usize::from(*n) - 1;
+                        a[i] = a[last];
+                        *n -= 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            Self::Heap(v) => {
+                let mut i = 0usize;
+                while i < v.len() {
+                    if v[i] == addr {
+                        v.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if v.len() <= 2 {
+                    let mut inline = [0usize; 2];
+                    let n = v.len();
+                    for (idx, &val) in v.iter().enumerate() {
+                        inline[idx] = val;
+                    }
+                    *self = Self::Inline(inline, n as u8);
+                }
+            }
+            Self::Large(set) => {
+                if set.remove(&addr) && set.len() <= crate::watch::MANY_VIEWS {
+                    if set.len() <= 2 {
+                        let mut inline = [0usize; 2];
+                        let mut n = 0usize;
+                        for &val in set.iter() {
+                            inline[n] = val;
+                            n += 1;
+                        }
+                        *self = Self::Inline(inline, n as u8);
+                    } else {
+                        *self = Self::Heap(set.iter().copied().collect());
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_sorted_pairs(&mut self, remove_slice: &[((usize, u64), usize)]) {
+        match self {
+            Self::Large(set) => {
+                for &(_, r) in remove_slice {
+                    set.remove(&r);
+                }
+                if set.len() <= crate::watch::MANY_VIEWS {
+                    if set.len() <= 2 {
+                        let mut inline = [0usize; 2];
+                        let mut n = 0usize;
+                        for &val in set.iter() {
+                            inline[n] = val;
+                            n += 1;
+                        }
+                        *self = Self::Inline(inline, n as u8);
+                    } else {
+                        *self = Self::Heap(set.iter().copied().collect());
+                    }
+                }
+            }
+            _ => self.retain(|p| remove_slice.binary_search_by_key(p, |&(_, r)| r).is_err()),
+        }
+    }
+
+    #[inline]
+    fn retain(&mut self, mut keep: impl FnMut(&usize) -> bool) {
+        match self {
+            Self::Inline(a, n) => {
+                let mut write = 0usize;
+                for read in 0..usize::from(*n) {
+                    if keep(&a[read]) {
+                        a[write] = a[read];
+                        write += 1;
+                    }
+                }
+                *n = write as u8;
+            }
+            Self::Heap(v) => {
+                v.retain(keep);
+                if v.len() <= 2 {
+                    let mut inline = [0usize; 2];
+                    let n = v.len();
+                    for (i, &val) in v.iter().enumerate() {
+                        inline[i] = val;
+                    }
+                    *self = Self::Inline(inline, n as u8);
+                }
+            }
+            Self::Large(set) => {
+                set.retain(keep);
+                if set.len() <= 2 {
+                    let mut inline = [0usize; 2];
+                    let mut n = 0usize;
+                    for &val in set.iter() {
+                        inline[n] = val;
+                        n += 1;
+                    }
+                    *self = Self::Inline(inline, n as u8);
+                } else if set.len() <= 32 {
+                    *self = Self::Heap(set.iter().copied().collect());
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> SmallAddrsIter<'_> {
+        match self {
+            Self::Inline(a, n) => SmallAddrsIter::Slice(a[..usize::from(*n)].iter()),
+            Self::Heap(v) => SmallAddrsIter::Slice(v.iter()),
+            Self::Large(set) => SmallAddrsIter::Set(set.iter()),
+        }
+    }
+
+    #[inline]
+    fn to_vec(&self) -> Vec<usize> {
+        self.iter().copied().collect()
+    }
+}
+
 /// [`Views::pages`]: by section and byte offset of a 64 KiB page, every
 /// address that shows it.
-type PageViews = std::collections::HashMap<(usize, u64), Vec<usize>, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+type PageViews = std::collections::HashMap<(usize, u64), SmallAddrs, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
 
 /// Read by many threads at once (write faults, landings), changed when the
 /// runtime maps or unmaps.
@@ -474,27 +740,88 @@ pub fn title_memory_section_gone(section: usize) {
     }
 }
 
+/// Temporarily raises the calling thread's Windows priority to
+/// `THREAD_PRIORITY_HIGHEST` while holding [`VIEWS`] or `descriptor::VIEWS`
+/// exclusively on CCD0, preventing priority-inversion preemptions mid-lock or
+/// mid-`RtlReleaseSRWLockExclusive`.
+pub(crate) struct HighPriorityGuard {
+    #[cfg(windows)]
+    prev: Option<i32>,
+}
+
+impl HighPriorityGuard {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
+            // Win32 `THREAD_PRIORITY_ERROR_RETURN` equals `LONG_MAX` (`i32::MAX`).
+            const PRIORITY_ERROR: i32 = i32::MAX;
+            // SAFETY: valid pseudo-handle and plain Win32 priority query/set on the current thread.
+            let prev = unsafe {
+                let thread = GetCurrentThread();
+                let cur = GetThreadPriority(thread);
+                if cur != PRIORITY_ERROR && cur < THREAD_PRIORITY_HIGHEST {
+                    let _ = SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+                    Some(cur)
+                } else {
+                    None
+                }
+            };
+            Self { prev }
+        }
+        #[cfg(not(windows))]
+        Self {}
+    }
+}
+
+impl Drop for HighPriorityGuard {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(prev) = self.prev {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+            // SAFETY: restoring prior thread priority saved in `enter()`.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), prev);
+            }
+        }
+    }
+}
+
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    let mut forget_pages: Vec<usize> = Vec::new();
     {
+        let _prio = HighPriorityGuard::enter();
         let mut v = views_mut();
-        if let Some(&(bytes, section, offset)) = v.views.get(&at) {
-            forget_aliases(&v, at, bytes, section, offset);
+        if let Some(&(bytes, old_section, old_offset)) = v.views.get(&at) {
+            forget_aliases(&v, at, bytes, old_section, old_offset, &mut forget_pages);
+            shown_bits_note_remove(at, bytes);
         }
         v.views.insert(at, (len, section, offset));
+        shown_bits_note_insert(at, len);
+        sync_shown_view_count(&v);
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
         }
-        forget_aliases(&v, at, len, section, offset);
+        forget_aliases(&v, at, len, section, offset, &mut forget_pages);
+    }
+    if !forget_pages.is_empty() {
+        forget_pages.sort_unstable();
+        forget_pages.dedup();
+        crate::soft::quiet_lost_if_soft(&forget_pages);
     }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
-    crate::watch::views_mapped(section, offset, len);
+    crate::watch::views_mapped(at, len, section, offset);
 }
 
 /// Batched [`title_memory_view`] for scattered page-table updates: registers
@@ -502,10 +829,12 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// issues one coalesced [`crate::watch::views_mapped_ranges`] notification
 /// instead of taking `VIEWS` and `GUARDS` once per 64 KiB page.
 pub fn title_memory_views_batch(items: &[(usize, usize, usize, u64)]) {
-    let runs = register_views_batch(items, false);
-    if !runs.is_empty() {
-        crate::watch::views_mapped_ranges(runs);
+    if items.is_empty() {
+        return;
     }
+    let runs = register_views_batch(items, false);
+    let new_ranges: Vec<(usize, usize)> = items.iter().map(|&(at, len, _, _)| (at, len)).collect();
+    crate::watch::views_mapped_ranges(runs, &new_ranges);
 }
 
 /// Batched view registration for soft-table (`mapped: false`) batches where the
@@ -525,13 +854,21 @@ fn register_views_batch(items: &[(usize, usize, usize, u64)], peers_only: bool) 
         return Vec::new();
     }
     let mut watch_pages: Vec<usize> = Vec::new();
+    let mut forget_pages: Vec<usize> = Vec::new();
     {
+        let _prio = HighPriorityGuard::enter();
         let mut v = views_mut();
+        if v.pages.capacity() < 65_536 {
+            let need = 65_536usize.saturating_sub(v.pages.len());
+            v.pages.reserve(need);
+        }
         for &(at, len, section, offset) in items {
             if let Some(&(bytes, old_section, old_offset)) = v.views.get(&at) {
-                forget_aliases(&v, at, bytes, old_section, old_offset);
+                forget_aliases(&v, at, bytes, old_section, old_offset, &mut forget_pages);
+                shown_bits_note_remove(at, bytes);
             }
             v.views.insert(at, (len, section, offset));
+            shown_bits_note_insert(at, len);
             for k in 0..len.div_ceil(K64) {
                 let page_at = at + k * K64;
                 let page_off = offset + (k * K64) as u64;
@@ -547,8 +884,14 @@ fn register_views_batch(items: &[(usize, usize, usize, u64)], peers_only: bool) 
                 }
                 v.pages_twice += usize::from(twice);
             }
-            forget_aliases(&v, at, len, section, offset);
+            forget_aliases(&v, at, len, section, offset, &mut forget_pages);
         }
+        sync_shown_view_count(&v);
+    }
+    if !forget_pages.is_empty() {
+        forget_pages.sort_unstable();
+        forget_pages.dedup();
+        crate::soft::quiet_lost_if_soft(&forget_pages);
     }
     if watch_pages.is_empty() {
         return Vec::new();
@@ -565,126 +908,605 @@ fn register_views_batch(items: &[(usize, usize, usize, u64)], peers_only: bool) 
     runs
 }
 
+const ALIAS_TAG_MASK: u64 = 3u64 << 62;
+const ALIAS_TAG_ONE: u64 = 1u64 << 62;
+const ALIAS_TAG_TWO: u64 = 2u64 << 62;
+const ALIAS_PAGE31_MASK: u64 = (1u64 << 31) - 1;
+
+fn encode_alias_one(other: usize) -> u64 {
+    let p = (other / K64) as u64;
+    if p > ALIAS_PAGE31_MASK { 2 } else { ALIAS_TAG_ONE | p }
+}
+
+fn encode_alias_two(a: usize, b: usize) -> u64 {
+    let pa = (a / K64) as u64;
+    let pb = (b / K64) as u64;
+    if pa > ALIAS_PAGE31_MASK || pb > ALIAS_PAGE31_MASK {
+        2
+    } else {
+        ALIAS_TAG_TWO | (pa << 31) | pb
+    }
+}
+
+fn decode_alias_code(code: u64) -> Option<Alias> {
+    match code {
+        0 => None,
+        1 => Some(Alias::Alone),
+        2 => Some(Alias::Many),
+        n => match n & ALIAS_TAG_MASK {
+            ALIAS_TAG_ONE => Some(Alias::One(((n & ALIAS_PAGE31_MASK) as usize) * K64)),
+            ALIAS_TAG_TWO => {
+                let a = (((n >> 31) & ALIAS_PAGE31_MASK) as usize) * K64;
+                let b = ((n & ALIAS_PAGE31_MASK) as usize) * K64;
+                Some(Alias::Two(a, b))
+            }
+            _ => Some(Alias::Many),
+        },
+    }
+}
+
+fn encode_alias_from_shown(shown: &SmallAddrs, page_addr: usize) -> u64 {
+    if matches!(shown, SmallAddrs::Large(_)) {
+        return 2;
+    }
+    let mut others = shown.iter().copied().filter(|&at| at != page_addr);
+    match (others.next(), others.next(), others.next()) {
+        (None, _, _) => 1,
+        (Some(a), None, _) => encode_alias_one(a),
+        (Some(a), Some(b), None) => encode_alias_two(a, b),
+        (Some(_), Some(_), Some(_)) => 2,
+    }
+}
+
+/// Computes the encoded [`ALIASES`] slot value for `page_addr` (`1` = `Alone`,
+/// `2` = `Many`, tagged `One(other)` or `Two(a, b)`). Caller holds `VIEWS`.
+fn alias_code_for_page(v: &Views, page_addr: usize) -> u64 {
+    let Some((&base, &(bytes, section, offset))) = v.views.range(..=page_addr).next_back() else {
+        return 1;
+    };
+    let within = page_addr.wrapping_sub(base);
+    if within >= bytes || !within.is_multiple_of(K64) {
+        return 1;
+    }
+    let Some(shown) = v.pages.get(&(section, offset + within as u64)) else {
+        return 1;
+    };
+    encode_alias_from_shown(shown, page_addr)
+}
+
 /// Coalesced view-census update for soft-table remapping batches: under a single
 /// `VIEWS.write()` acquisition, collects old alias pages touching `unmapped_runs`
 /// (before removing those views), removes every view touching `unmapped_runs`,
-/// inserts new soft views `items`, clears affected `ALIASES` slots and `QUIET`
-/// bits before dropping `VIEWS.write()`, and returns `(old_alias_pages, peer_runs)`.
+/// inserts new soft views `items`, updates affected `ALIASES` slots directly with
+/// exact post-update alias codes and clears `QUIET` bits before dropping `VIEWS.write()`,
+/// and returns `(old_alias_pages, peer_runs)`.
 pub(crate) fn replace_soft_views_batch(
     unmapped_runs: &[(usize, usize)],
     items: &[(usize, usize, usize, u64)],
 ) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let _stall = crate::StallProbe::begin("views_replace_soft", unmapped_runs.len(), items.len());
     if unmapped_runs.is_empty() && items.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let mut old_alias_pages: Vec<usize> = Vec::new();
-    let mut peer_pages: Vec<usize> = Vec::new();
-    let mut forget_addrs: Vec<usize> = Vec::new();
-    {
-        let mut v = views_mut();
-        if !v.views.is_empty() {
-            let mut gone_bases: Vec<usize> = Vec::new();
-            for &(at, len) in unmapped_runs {
-                if len == 0 {
-                    continue;
-                }
-                let end = at.saturating_add(len);
-                let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(&base, &view)| (base, view));
-                let rest = v.views.range(at.saturating_add(1)..end).map(|(&base, &view)| (base, view));
-                for (base, (bytes, section, offset)) in first.into_iter().chain(rest) {
-                    gone_bases.push(base);
-                    if v.pages_twice != 0 {
-                        let from = at.max(base) & !(K64 - 1);
-                        let stop = end.min(base.saturating_add(bytes));
-                        for page in (from..stop).step_by(K64) {
-                            if let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64))
-                                && (2..=crate::watch::MANY_VIEWS).contains(&shown.len())
-                            {
-                                old_alias_pages.extend(shown.iter().copied().filter(|&p| p != page));
-                            }
-                        }
-                    }
+    let panel = crate::panel_log_enabled();
+    let total_t0 = panel.then(std::time::Instant::now);
+    #[derive(Default)]
+    struct ReplaceScratch {
+        merged_unmap: Vec<(usize, usize)>,
+        peer_pages: Vec<usize>,
+        removed_addrs: Vec<usize>,
+        dirty_alias_keys: Vec<(usize, u64)>,
+        quiet_peer_keys: Vec<(usize, u64)>,
+        bulk_removals: Vec<((usize, u64), usize)>,
+        forget_pages: Vec<usize>,
+        gone_bases: Vec<usize>,
+        frags: Vec<(usize, usize, usize, u64)>,
+        removed_subranges: Vec<(usize, usize)>,
+    }
+    impl ReplaceScratch {
+        fn reset_capped(&mut self) {
+            self.merged_unmap.clear();
+            if self.merged_unmap.capacity() > 8192 {
+                self.merged_unmap.shrink_to(8192);
+            }
+            self.peer_pages.clear();
+            if self.peer_pages.capacity() > 8192 {
+                self.peer_pages.shrink_to(8192);
+            }
+            self.removed_addrs.clear();
+            if self.removed_addrs.capacity() > 8192 {
+                self.removed_addrs.shrink_to(8192);
+            }
+            self.dirty_alias_keys.clear();
+            if self.dirty_alias_keys.capacity() > 8192 {
+                self.dirty_alias_keys.shrink_to(8192);
+            }
+            self.quiet_peer_keys.clear();
+            if self.quiet_peer_keys.capacity() > 8192 {
+                self.quiet_peer_keys.shrink_to(8192);
+            }
+            self.bulk_removals.clear();
+            if self.bulk_removals.capacity() > 8192 {
+                self.bulk_removals.shrink_to(8192);
+            }
+            self.forget_pages.clear();
+            if self.forget_pages.capacity() > 8192 {
+                self.forget_pages.shrink_to(8192);
+            }
+            self.gone_bases.clear();
+            if self.gone_bases.capacity() > 8192 {
+                self.gone_bases.shrink_to(8192);
+            }
+            self.frags.clear();
+            if self.frags.capacity() > 8192 {
+                self.frags.shrink_to(8192);
+            }
+            self.removed_subranges.clear();
+            if self.removed_subranges.capacity() > 8192 {
+                self.removed_subranges.shrink_to(8192);
+            }
+        }
+    }
+    struct ScratchGuard<'a>(&'a mut ReplaceScratch);
+    impl Drop for ScratchGuard<'_> {
+        fn drop(&mut self) {
+            self.0.reset_capped();
+        }
+    }
+    thread_local! {
+        static REPLACE_SCRATCH: std::cell::RefCell<ReplaceScratch> =
+            std::cell::RefCell::new(ReplaceScratch::default());
+    }
+    REPLACE_SCRATCH.with_borrow_mut(|scratch| {
+        let guard = ScratchGuard(scratch);
+        let s = &mut *guard.0;
+        s.reset_capped();
+        for &(at, len) in unmapped_runs {
+            if len == 0 {
+                continue;
+            }
+            let from = at & !(K64 - 1);
+            let stop = at.saturating_add(len).next_multiple_of(K64);
+            s.merged_unmap.push((from, stop));
+        }
+        if s.merged_unmap.len() > 1 {
+            s.merged_unmap.sort_unstable();
+            let mut write = 0usize;
+            for i in 0..s.merged_unmap.len() {
+                let (st, en) = s.merged_unmap[i];
+                if write > 0 && st <= s.merged_unmap[write - 1].1 {
+                    s.merged_unmap[write - 1].1 = s.merged_unmap[write - 1].1.max(en);
+                } else {
+                    s.merged_unmap[write] = (st, en);
+                    write += 1;
                 }
             }
-            gone_bases.sort_unstable();
-            gone_bases.dedup();
-            for base in gone_bases {
-                let Some((bytes, section, offset)) = v.views.remove(&base) else {
-                    continue;
-                };
-                for k in 0..bytes.div_ceil(K64) {
-                    let page = base + k * K64;
-                    forget_addrs.push(page);
-                    let key = (section, offset + (k * K64) as u64);
-                    if let Some(pages) = v.pages.get_mut(&key) {
-                        forget_addrs.extend(pages.iter().copied());
+            s.merged_unmap.truncate(write);
+        }
+        let mut old_alias_pages: Vec<usize> = Vec::new();
+        let immediate_solo_unmap = items.is_empty();
+        {
+            struct RemoveViewState<'a> {
+                pages: &'a mut PageViews,
+                pages_twice: &'a mut usize,
+                old_alias_pages: &'a mut Vec<usize>,
+                removed_addrs: &'a mut Vec<usize>,
+                dirty_alias_keys: &'a mut Vec<(usize, u64)>,
+                bulk_removals: &'a mut Vec<((usize, u64), usize)>,
+                forget_pages: &'a mut Vec<usize>,
+                immediate_solo_unmap: bool,
+            }
+            fn remove_view_pages_in(
+                state: &mut RemoveViewState<'_>,
+                view_base: usize,
+                page_from: usize,
+                page_stop: usize,
+                section: usize,
+                view_offset: u64,
+            ) {
+                use std::collections::hash_map::Entry;
+                for page in (page_from..page_stop).step_by(K64) {
+                    state.removed_addrs.push(page);
+                    let key = (section, view_offset + (page - view_base) as u64);
+                    if let Entry::Occupied(mut occ) = state.pages.entry(key) {
+                        let pages = occ.get_mut();
                         let before = pages.len();
-                        pages.retain(|&shown| shown != page);
-                        let after = pages.len();
-                        if after == 0 {
-                            v.pages.remove(&key);
+                        if before > crate::watch::MANY_VIEWS {
+                            state.bulk_removals.push((key, page));
+                            continue;
                         }
-                        v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+                        if *state.pages_twice != 0 && (2..=crate::watch::MANY_VIEWS).contains(&before) {
+                            state.old_alias_pages.extend(pages.iter().copied().filter(|&p| p != page));
+                        }
+                        pages.remove_value(page);
+                        let after = pages.len();
+                        *state.pages_twice = state.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+                        if after == 0 {
+                            occ.remove();
+                        } else if state.immediate_solo_unmap && after == 1 {
+                            let peer_page = pages.first_addr() / K64;
+                            if let Some(slot) = ALIASES.slot(peer_page, false) {
+                                slot.store(1, Ordering::Release);
+                            }
+                            state.forget_pages.push(peer_page);
+                        } else if before < 4 || after < 4 {
+                            state.dirty_alias_keys.push(key);
+                        }
                     }
                 }
             }
-        }
-        for &(at, len, section, offset) in items {
-            if let Some(&(bytes, old_section, old_offset)) = v.views.get(&at) {
-                for k in 0..bytes.div_ceil(K64) {
-                    let page = at + k * K64;
-                    forget_addrs.push(page);
-                    if let Some(shown) = v.pages.get(&(old_section, old_offset + (k * K64) as u64)) {
-                        forget_addrs.extend(shown.iter().copied());
+            fn flush_bulk_removals(
+                pages_map: &mut PageViews,
+                pages_twice: &mut usize,
+                bulk_removals: &mut Vec<((usize, u64), usize)>,
+                dirty_alias_keys: &mut Vec<(usize, u64)>,
+                forget_pages: &mut Vec<usize>,
+                immediate_solo_unmap: bool,
+            ) {
+                use std::collections::hash_map::Entry;
+                if bulk_removals.is_empty() {
+                    return;
+                }
+                bulk_removals.sort_unstable();
+                let mut k0 = 0usize;
+                while k0 < bulk_removals.len() {
+                    let key = bulk_removals[k0].0;
+                    let mut k1 = k0 + 1;
+                    while k1 < bulk_removals.len() && bulk_removals[k1].0 == key {
+                        k1 += 1;
                     }
+                    if let Entry::Occupied(mut occ) = pages_map.entry(key) {
+                        let pages = occ.get_mut();
+                        let before = pages.len();
+                        let remove_slice = &bulk_removals[k0..k1];
+                        pages.remove_sorted_pairs(remove_slice);
+                        let after = pages.len();
+                        *pages_twice = pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+                        if after == 0 {
+                            occ.remove();
+                        } else if immediate_solo_unmap && after == 1 {
+                            let peer_page = pages.first_addr() / K64;
+                            if let Some(slot) = ALIASES.slot(peer_page, false) {
+                                slot.store(1, Ordering::Release);
+                            }
+                            forget_pages.push(peer_page);
+                        } else if after < 4 {
+                            dirty_alias_keys.push(key);
+                        }
+                    }
+                    k0 = k1;
                 }
+                bulk_removals.clear();
             }
-            v.views.insert(at, (len, section, offset));
-            for k in 0..len.div_ceil(K64) {
-                let page_at = at + k * K64;
-                let page_off = offset + (k * K64) as u64;
-                let shown = v.pages.entry((section, page_off)).or_default();
-                shown.push(page_at);
-                let twice = shown.len() == 2;
-                if shown.len() <= crate::watch::MANY_VIEWS {
-                    peer_pages.extend(shown.iter().copied().filter(|&p| p != page_at));
-                }
-                forget_addrs.push(page_at);
-                forget_addrs.extend(shown.iter().copied());
-                v.pages_twice += usize::from(twice);
-            }
-        }
-        if !forget_addrs.is_empty() {
-            forget_addrs.sort_unstable();
-            forget_addrs.dedup();
-            let mut forget_pages: Vec<usize> = Vec::with_capacity(forget_addrs.len());
-            for &addr in &forget_addrs {
-                let page = addr / K64;
-                if let Some(slot) = ALIASES.slot(page, false) {
-                    slot.store(0, Ordering::Release);
-                }
-                if forget_pages.last().copied() != Some(page) {
+            fn flush_removed_addrs(removed_addrs: &mut Vec<usize>, forget_pages: &mut Vec<usize>) {
+                for addr in removed_addrs.drain(..) {
+                    let page = addr / K64;
+                    if let Some(slot) = ALIASES.slot(page, false) {
+                        slot.store(1, Ordering::Release);
+                    }
                     forget_pages.push(page);
                 }
             }
-            crate::soft::quiet_lost_if_soft(&forget_pages);
+
+            let _prio = HighPriorityGuard::enter();
+            let t_lock0 = panel.then(std::time::Instant::now);
+            let mut v_guard = views_mut();
+            let t_lock_us = t_lock0.map_or(0, |t| t.elapsed().as_micros() as u64);
+            let t_work0 = panel.then(std::time::Instant::now);
+            let v = &mut *v_guard;
+            if v.pages.capacity() < 65_536 {
+                let need = 65_536usize.saturating_sub(v.pages.len());
+                v.pages.reserve(need);
+            }
+            if !v.views.is_empty() && !s.merged_unmap.is_empty() {
+                s.gone_bases.clear();
+                for &(u_from, u_stop) in &s.merged_unmap {
+                    let first = v
+                        .views
+                        .range(..=u_from)
+                        .next_back()
+                        .filter(|(base, view)| (*base).saturating_add(view.0) > u_from)
+                        .map(|(&base, _)| base);
+                    let rest = v.views.range(u_from.saturating_add(1)..u_stop).map(|(&base, _)| base);
+                    s.gone_bases.extend(first);
+                    s.gone_bases.extend(rest);
+                }
+                s.gone_bases.sort_unstable();
+                s.gone_bases.dedup();
+                for base_idx in 0..s.gone_bases.len() {
+                    let base = s.gone_bases[base_idx];
+                    let Some((bytes, section, offset)) = v.views.remove(&base) else {
+                        continue;
+                    };
+                    let base_end = base.saturating_add(bytes);
+                    let mut k_idx = s.merged_unmap.partition_point(|&(_, u_stop)| u_stop <= base);
+                    let mut cursor = base;
+                    s.frags.clear();
+                    s.removed_subranges.clear();
+                    while k_idx < s.merged_unmap.len() {
+                        let (u_from, u_stop) = s.merged_unmap[k_idx];
+                        if u_from >= base_end {
+                            break;
+                        }
+                        if u_from > cursor {
+                            s.frags.push((cursor, u_from - cursor, section, offset + (cursor - base) as u64));
+                        }
+                        let rem_from = u_from.max(cursor) & !(K64 - 1);
+                        let rem_stop = u_stop.min(base_end);
+                        if rem_from < rem_stop {
+                            s.removed_subranges.push((rem_from, rem_stop));
+                        }
+                        cursor = u_stop.min(base_end);
+                        k_idx += 1;
+                    }
+                    if cursor < base_end {
+                        s.frags.push((cursor, base_end - cursor, section, offset + (cursor - base) as u64));
+                    }
+                    // Preserve un-unmapped prefix/gap/suffix slices of coalesced views without mutating their `v.pages` entries.
+                    for &(f_at, f_len, f_sec, f_off) in &s.frags {
+                        v.views.insert(f_at, (f_len, f_sec, f_off));
+                    }
+                    let exact_subranges = is_k64_trackable(base, bytes)
+                        && s.frags.iter().all(|&(fa, fl, _, _)| is_k64_trackable(fa, fl))
+                        && s.removed_subranges
+                            .iter()
+                            .all(|&(rf, rs)| rf < rs && is_k64_trackable(rf, rs - rf));
+                    if exact_subranges {
+                        for &(r_from, r_stop) in &s.removed_subranges {
+                            SHOWN_BITS.set_page_range(r_from / K64, r_stop / K64, false);
+                            SHOWN_STARTS.set_page_range(r_from / K64, r_stop / K64, false);
+                        }
+                        for &(f_at, _, _, _) in &s.frags {
+                            let f_p = f_at / K64;
+                            SHOWN_STARTS.set_page_range(f_p, f_p + 1, true);
+                        }
+                    } else {
+                        shown_bits_note_remove(base, bytes);
+                        for &(f_at, f_len, _, _) in &s.frags {
+                            shown_bits_note_insert(f_at, f_len);
+                        }
+                    }
+                    for &(r_from, r_stop) in &s.removed_subranges {
+                        let mut state = RemoveViewState {
+                            pages: &mut v.pages,
+                            pages_twice: &mut v.pages_twice,
+                            old_alias_pages: &mut old_alias_pages,
+                            removed_addrs: &mut s.removed_addrs,
+                            dirty_alias_keys: &mut s.dirty_alias_keys,
+                            bulk_removals: &mut s.bulk_removals,
+                            forget_pages: &mut s.forget_pages,
+                            immediate_solo_unmap,
+                        };
+                        remove_view_pages_in(&mut state, base, r_from, r_stop, section, offset);
+                    }
+                }
+            }
+            flush_bulk_removals(
+                &mut v.pages,
+                &mut v.pages_twice,
+                &mut s.bulk_removals,
+                &mut s.dirty_alias_keys,
+                &mut s.forget_pages,
+                immediate_solo_unmap,
+            );
+            flush_removed_addrs(&mut s.removed_addrs, &mut s.forget_pages);
+            for &(at, len, section, offset) in items {
+                if let Some((bytes, old_section, old_offset)) = v.views.insert(at, (len, section, offset)) {
+                    shown_bits_note_remove(at, bytes);
+                    let mut state = RemoveViewState {
+                        pages: &mut v.pages,
+                        pages_twice: &mut v.pages_twice,
+                        old_alias_pages: &mut old_alias_pages,
+                        removed_addrs: &mut s.removed_addrs,
+                        dirty_alias_keys: &mut s.dirty_alias_keys,
+                        bulk_removals: &mut s.bulk_removals,
+                        forget_pages: &mut s.forget_pages,
+                        immediate_solo_unmap: false,
+                    };
+                    remove_view_pages_in(&mut state, at, at, at.saturating_add(bytes), old_section, old_offset);
+                    flush_bulk_removals(
+                        &mut v.pages,
+                        &mut v.pages_twice,
+                        &mut s.bulk_removals,
+                        &mut s.dirty_alias_keys,
+                        &mut s.forget_pages,
+                        false,
+                    );
+                    flush_removed_addrs(&mut s.removed_addrs, &mut s.forget_pages);
+                }
+                shown_bits_note_insert(at, len);
+                for k in 0..len.div_ceil(K64) {
+                    let page_at = at + k * K64;
+                    let page_off = offset + (k * K64) as u64;
+                    let key = (section, page_off);
+                    let shown = v.pages.entry(key).or_default();
+                    shown.push(page_at);
+                    let shown_len = shown.len();
+                    if shown_len == 1 {
+                        let page = page_at / K64;
+                        if let Some(slot) = ALIASES.slot(page, false) {
+                            slot.store(1, Ordering::Release);
+                        }
+                        s.forget_pages.push(page);
+                    } else if shown_len >= 5 {
+                        // Existing peers (>= 4 before this push) already hold `2` (`Many`) in `ALIASES`.
+                        let page = page_at / K64;
+                        if let Some(slot) = ALIASES.slot(page, false) {
+                            slot.store(2, Ordering::Release);
+                        }
+                        s.forget_pages.push(page);
+                        if !crate::soft::any(page_at, page_at + K64) {
+                            s.quiet_peer_keys.push(key);
+                        }
+                        if shown_len <= crate::watch::MANY_VIEWS {
+                            s.peer_pages.extend(shown.iter().copied().filter(|&p| p != page_at));
+                        }
+                    } else {
+                        if shown_len <= crate::watch::MANY_VIEWS {
+                            s.peer_pages.extend(shown.iter().copied().filter(|&p| p != page_at));
+                        }
+                        v.pages_twice += usize::from(shown_len == 2);
+                        s.dirty_alias_keys.push(key);
+                    }
+                }
+            }
+            if !s.quiet_peer_keys.is_empty() {
+                s.quiet_peer_keys.sort_unstable();
+                s.quiet_peer_keys.dedup();
+                for &key in &s.quiet_peer_keys {
+                    if let Some(shown) = v.pages.get(&key) {
+                        for &peer_addr in shown.iter() {
+                            s.forget_pages.push(peer_addr / K64);
+                        }
+                    }
+                }
+            }
+            let dirty_keys_n = s.dirty_alias_keys.len();
+            let quiet_keys_n = s.quiet_peer_keys.len();
+            if !s.dirty_alias_keys.is_empty() {
+                s.dirty_alias_keys.sort_unstable();
+                s.dirty_alias_keys.dedup();
+                for &key in &s.dirty_alias_keys {
+                    if let Some(shown) = v.pages.get(&key) {
+                        for &peer_addr in shown.iter() {
+                            let page = peer_addr / K64;
+                            if let Some(slot) = ALIASES.slot(page, false) {
+                                slot.store(encode_alias_from_shown(shown, peer_addr), Ordering::Release);
+                            }
+                            s.forget_pages.push(page);
+                        }
+                    }
+                }
+            }
+            sync_shown_view_count(v);
+            let t_work_us = t_work0.map_or(0, |t| t.elapsed().as_micros() as u64);
+            let t_drop0 = panel.then(std::time::Instant::now);
+            drop(v_guard);
+            let t_drop_us = t_drop0.map_or(0, |t| t.elapsed().as_micros() as u64);
+            drop(_prio);
+            let t_quiet0 = panel.then(std::time::Instant::now);
+            let mut forget_n = 0usize;
+            if !s.forget_pages.is_empty() {
+                s.forget_pages.sort_unstable();
+                s.forget_pages.dedup();
+                forget_n = s.forget_pages.len();
+                crate::soft::quiet_lost_if_soft(&s.forget_pages);
+            }
+            let t_quiet_us = t_quiet0.map_or(0, |t| t.elapsed().as_micros() as u64);
+            if let Some(t0) = total_t0 {
+                let total_us = t0.elapsed().as_micros() as u64;
+                if total_us >= 1_500 {
+                    tracing::warn!(
+                        frame = crate::frame::current(),
+                        unmapped_n = unmapped_runs.len(),
+                        items_n = items.len(),
+                        t_lock_us,
+                        t_work_us,
+                        t_drop_us,
+                        t_quiet_us,
+                        forget_n,
+                        dirty_keys_n,
+                        quiet_keys_n,
+                        total_us,
+                        "VIEWS_REPLACE_SUB"
+                    );
+                }
+            }
+        }
+        old_alias_pages.sort_unstable();
+        old_alias_pages.dedup();
+        if s.peer_pages.is_empty() {
+            return (old_alias_pages, Vec::new());
+        }
+        s.peer_pages.sort_unstable();
+        s.peer_pages.dedup();
+        let mut peer_runs: Vec<(usize, usize)> = Vec::with_capacity(s.peer_pages.len());
+        for &page in &s.peer_pages {
+            match peer_runs.last_mut() {
+                Some((first, bytes)) if *first + *bytes == page => *bytes += K64,
+                _ => peer_runs.push((page, K64)),
+            }
+        }
+        (old_alias_pages, peer_runs)
+    })
+}
+
+/// Splits contiguous 64 KiB block ranges `[from, to)` along registered
+/// `inplace::VIEWS` VAD boundaries under a single `VIEWS.read()` lock,
+/// annotating every sub-range (including single-block ranges) with whether it
+/// falls inside a registered view (`true`) or a gap (`false`).
+pub(crate) fn split_block_runs_by_views_annotated(runs: &[(usize, usize)], out: &mut Vec<(usize, usize, bool)>) {
+    out.clear();
+    if runs.is_empty() {
+        return;
+    }
+    if SHOWN_VIEW_COUNT.load(Ordering::Acquire) == 0 {
+        for &(from, to) in runs {
+            if from < to {
+                out.push((from, to, true));
+            }
+        }
+        return;
+    }
+    if SHOWN_SUBPAGE_VIEWS.load(Ordering::Acquire) == 0
+        && runs.iter().all(|&(_, to)| to <= SHOWN_MAX_PAGES)
+    {
+        for &(from, to) in runs {
+            if from >= to {
+                continue;
+            }
+            let mut cur = from;
+            let mut cur_in_view = SHOWN_BITS.is_page_set(cur);
+            for b in (from + 1)..to {
+                let in_view = SHOWN_BITS.is_page_set(b);
+                if in_view != cur_in_view || (in_view && SHOWN_STARTS.is_page_set(b)) {
+                    out.push((cur, b, cur_in_view));
+                    cur = b;
+                    cur_in_view = in_view;
+                }
+            }
+            out.push((cur, to, cur_in_view));
+        }
+        return;
+    }
+    let v = views();
+    if v.views.is_empty() {
+        for &(from, to) in runs {
+            if from < to {
+                out.push((from, to, true));
+            }
+        }
+        return;
+    }
+    for &(from, to) in runs {
+        let mut cur = from;
+        while cur < to {
+            let addr = cur * K64;
+            let (next, in_view) = if let Some((&base, &(bytes, _, _))) = v.views.range(..=addr).next_back()
+                && addr < base.saturating_add(bytes)
+            {
+                let view_end = base.saturating_add(bytes).div_ceil(K64);
+                (to.min(view_end.max(cur + 1)), true)
+            } else if let Some((&next_base, _)) = v.views.range(addr.saturating_add(1)..).next() {
+                let next_view = next_base / K64;
+                (to.min(next_view.max(cur + 1)), false)
+            } else {
+                (to, false)
+            };
+            out.push((cur, next, in_view));
+            cur = next;
         }
     }
-    old_alias_pages.sort_unstable();
-    old_alias_pages.dedup();
-    if peer_pages.is_empty() {
-        return (old_alias_pages, Vec::new());
-    }
-    peer_pages.sort_unstable();
-    peer_pages.dedup();
-    let mut peer_runs: Vec<(usize, usize)> = Vec::with_capacity(peer_pages.len());
-    for page in peer_pages {
-        match peer_runs.last_mut() {
-            Some((first, bytes)) if *first + *bytes == page => *bytes += K64,
-            _ => peer_runs.push((page, K64)),
-        }
-    }
-    (old_alias_pages, peer_runs)
+}
+
+/// Splits contiguous 64 KiB block range `[from, to)` along registered
+/// `inplace::VIEWS` VAD boundaries so multi-block `VirtualProtect` calls never
+/// intentionally span multiple Windows `MapViewOfFile` regions, annotating each
+/// sub-range with whether it falls inside a registered view (`true`) or a gap (`false`).
+pub(crate) fn split_block_range_by_views_annotated(from: usize, to: usize) -> Vec<(usize, usize, bool)> {
+    let mut out = Vec::new();
+    split_block_runs_by_views_annotated(&[(from, to)], &mut out);
+    out
 }
 
 /// Splits contiguous 64 KiB block range `[from, to)` along registered
@@ -726,33 +1548,46 @@ pub(crate) fn split_block_range_by_views(from: usize, to: usize) -> Vec<(usize, 
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views_mut();
-    if v.views.is_empty() {
-        return;
-    }
-    let end = at.saturating_add(len);
-    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
-    let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
-    for base in gone {
-        if let Some(&(bytes, section, offset)) = v.views.get(&base) {
-            forget_aliases(&v, base, bytes, section, offset);
+    let _stall = crate::StallProbe::begin("views_gone", len, 0);
+    let mut forget_pages: Vec<usize> = Vec::new();
+    {
+        let _prio = HighPriorityGuard::enter();
+        let mut v = views_mut();
+        if v.views.is_empty() {
+            sync_shown_view_count(&v);
+            return;
         }
-        let Some((bytes, section, offset)) = v.views.remove(&base) else {
-            continue;
-        };
-        for k in 0..bytes.div_ceil(K64) {
-            let key = (section, offset + (k * K64) as u64);
-            if let Some(pages) = v.pages.get_mut(&key) {
-                let page = base + k * K64;
-                let before = pages.len();
-                pages.retain(|&shown| shown != page);
-                let after = pages.len();
-                if after == 0 {
-                    v.pages.remove(&key);
+        let end = at.saturating_add(len);
+        let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
+        let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
+        for base in gone {
+            if let Some(&(bytes, section, offset)) = v.views.get(&base) {
+                forget_aliases(&v, base, bytes, section, offset, &mut forget_pages);
+            }
+            let Some((bytes, section, offset)) = v.views.remove(&base) else {
+                continue;
+            };
+            shown_bits_note_remove(base, bytes);
+            for k in 0..bytes.div_ceil(K64) {
+                let key = (section, offset + (k * K64) as u64);
+                if let Some(pages) = v.pages.get_mut(&key) {
+                    let page = base + k * K64;
+                    let before = pages.len();
+                    pages.remove_value(page);
+                    let after = pages.len();
+                    if after == 0 {
+                        v.pages.remove(&key);
+                    }
+                    v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
                 }
-                v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
             }
         }
+        sync_shown_view_count(&v);
+    }
+    if !forget_pages.is_empty() {
+        forget_pages.sort_unstable();
+        forget_pages.dedup();
+        crate::soft::quiet_lost_if_soft(&forget_pages);
     }
 }
 
@@ -829,6 +1664,38 @@ pub(crate) fn shown_elsewhere_into(
     }
 }
 
+/// Batched [`shown_elsewhere_up_to`] returning all peer 64 KiB-aligned addresses
+/// across `runs` (`(at, bytes)`) under a single `VIEWS` read lock.
+pub(crate) fn shown_elsewhere_batch(runs: &[(usize, usize)]) -> Vec<usize> {
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let v = views();
+    if v.pages_twice == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &(start, len) in runs {
+        if len == 0 {
+            continue;
+        }
+        let end = start.saturating_add(len);
+        let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+        for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+            let from = start.max(base) & !(K64 - 1);
+            for page in (from..end.min(base + bytes)).step_by(K64) {
+                let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                    continue;
+                };
+                if shown.len() >= 2 {
+                    out.extend(shown.iter().copied().filter(|&at| at != page));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The other addresses of a 64 KiB page, as [`alias_of`] answers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Alias {
@@ -836,13 +1703,15 @@ pub(crate) enum Alias {
     Alone,
     /// Shown at one other address.
     One(usize),
-    /// Shown at two or more: ask [`pages_of`].
+    /// Shown at two other addresses.
+    Two(usize, usize),
+    /// Shown at three or more: ask [`pages_of`].
     Many,
 }
 
 /// What [`alias_of`] found of each 64 KiB page, by page number: 0 not known,
-/// 1 [`Alias::Alone`], 2 [`Alias::Many`], else the other address's page
-/// number plus 3. Kept by pieces of 4 GiB made when first needed and never
+/// 1 [`Alias::Alone`], 2 [`Alias::Many`], else tagged [`Alias::One`] or
+/// [`Alias::Two`]. Kept by pieces of 4 GiB made when first needed and never
 /// let go. A page's entry is put in holding [`VIEWS`] shared and only if
 /// none is there, and cleared holding it alone whenever a view showing the
 /// same physical page as the page, or the page's own view, is mapped or
@@ -882,23 +1751,197 @@ impl AliasSlots {
 
 static ALIASES: AliasSlots = AliasSlots([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; ALIAS_PIECES]);
 
+const SHOWN_WORDS_IN_PIECE: usize = 1024;
+const SHOWN_PAGES_IN_PIECE: usize = SHOWN_WORDS_IN_PIECE * 64;
+const SHOWN_PIECES: usize = 1 << 15;
+const SHOWN_MAX_PAGES: usize = SHOWN_PIECES * SHOWN_PAGES_IN_PIECE;
+type ShownPiece = [AtomicU64; SHOWN_WORDS_IN_PIECE];
+
+/// Lock-free 1-bit-per-64-KiB-page membership bitmap over `inplace::VIEWS`
+/// (128 TiB sparse two-level table matching `ALIASES`), allowing hot readers
+/// (`shown_bytes`, `is_block_shown`, `cover` miss fast path) to avoid `VIEWS.read()`.
+struct ShownBits([AtomicPtr<ShownPiece>; SHOWN_PIECES]);
+
+impl ShownBits {
+    #[inline]
+    fn word(&self, word_idx: usize, make: bool) -> Option<&AtomicU64> {
+        let piece_idx = word_idx / SHOWN_WORDS_IN_PIECE;
+        let place = self.0.get(piece_idx)?;
+        if place.load(Ordering::Acquire).is_null() {
+            if !make {
+                return None;
+            }
+            let piece: Box<ShownPiece> = (0..SHOWN_WORDS_IN_PIECE)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .ok()?;
+            let piece = Box::into_raw(piece);
+            if place.compare_exchange(std::ptr::null_mut(), piece, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                // SAFETY: newly allocated piece lost race; another thread initialized `place`.
+                drop(unsafe { Box::from_raw(piece) });
+            }
+        }
+        // SAFETY: `place` points to a leaked `ShownPiece` never freed for process lifetime.
+        unsafe { place.load(Ordering::Acquire).as_ref() }.map(|p| &p[word_idx % SHOWN_WORDS_IN_PIECE])
+    }
+
+    fn set_page_range(&self, first_page: usize, end_page: usize, set: bool) {
+        if first_page >= end_page || end_page > SHOWN_MAX_PAGES {
+            return;
+        }
+        let mut page = first_page;
+        while page < end_page {
+            let word_idx = page / 64;
+            let bit_lo = page % 64;
+            let word_end_page = (word_idx + 1) * 64;
+            let bit_hi = end_page.min(word_end_page) - word_idx * 64;
+            let count = bit_hi - bit_lo;
+            let mask = if count == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1) << bit_lo
+            };
+            if let Some(word) = self.word(word_idx, set) {
+                if set {
+                    word.fetch_or(mask, Ordering::Release);
+                } else {
+                    word.fetch_and(!mask, Ordering::Release);
+                }
+            }
+            page = (word_idx + 1) * 64;
+        }
+    }
+
+    #[inline]
+    fn is_page_set(&self, page: usize) -> bool {
+        if page >= SHOWN_MAX_PAGES {
+            return false;
+        }
+        let Some(word) = self.word(page / 64, false) else {
+            return false;
+        };
+        (word.load(Ordering::Acquire) & (1u64 << (page % 64))) != 0
+    }
+
+    fn count_pages_set(&self, first_page: usize, end_page: usize) -> u64 {
+        if first_page >= end_page || end_page > SHOWN_MAX_PAGES {
+            return 0;
+        }
+        let mut total = 0u64;
+        let mut page = first_page;
+        while page < end_page {
+            let word_idx = page / 64;
+            let bit_lo = page % 64;
+            let word_end_page = (word_idx + 1) * 64;
+            let bit_hi = end_page.min(word_end_page) - word_idx * 64;
+            if let Some(word) = self.word(word_idx, false) {
+                let count = bit_hi - bit_lo;
+                let mask = if count == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << count) - 1) << bit_lo
+                };
+                total += u64::from((word.load(Ordering::Acquire) & mask).count_ones());
+                page = (word_idx + 1) * 64;
+            } else {
+                // Jump over the entire unallocated 4 GiB piece when `word` is absent.
+                let piece_idx = word_idx / SHOWN_WORDS_IN_PIECE;
+                page = (piece_idx + 1) * SHOWN_PAGES_IN_PIECE;
+            }
+        }
+        total
+    }
+}
+
+static SHOWN_BITS: ShownBits = ShownBits([const { AtomicPtr::new(std::ptr::null_mut()) }; SHOWN_PIECES]);
+static SHOWN_STARTS: ShownBits = ShownBits([const { AtomicPtr::new(std::ptr::null_mut()) }; SHOWN_PIECES]);
+static SHOWN_SUBPAGE_VIEWS: AtomicUsize = AtomicUsize::new(0);
+static SHOWN_VIEW_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn is_k64_trackable(base: usize, len: usize) -> bool {
+    len > 0 && base.is_multiple_of(K64) && len.is_multiple_of(K64) && base.saturating_add(len) / K64 <= SHOWN_MAX_PAGES
+}
+
+#[inline]
+fn shown_bits_note_insert(base: usize, len: usize) {
+    if is_k64_trackable(base, len) {
+        let first = base / K64;
+        let end = (base + len) / K64;
+        SHOWN_BITS.set_page_range(first, end, true);
+        SHOWN_STARTS.set_page_range(first, first + 1, true);
+        if first + 1 < end {
+            SHOWN_STARTS.set_page_range(first + 1, end, false);
+        }
+    } else {
+        SHOWN_SUBPAGE_VIEWS.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[inline]
+fn shown_bits_note_remove(base: usize, len: usize) {
+    if is_k64_trackable(base, len) {
+        let first = base / K64;
+        let end = (base + len) / K64;
+        SHOWN_BITS.set_page_range(first, end, false);
+        SHOWN_STARTS.set_page_range(first, end, false);
+    } else {
+        SHOWN_SUBPAGE_VIEWS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[inline]
+fn sync_shown_view_count(v: &Views) {
+    SHOWN_VIEW_COUNT.store(v.views.len(), Ordering::Release);
+}
+
+/// Lock-free check of whether 64 KiB `block` falls in any registered view
+/// (returns `true` when no views are registered at all, matching
+/// [`split_block_runs_by_views_annotated`]).
+pub(crate) fn is_block_shown(block: usize) -> bool {
+    if SHOWN_VIEW_COUNT.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    if SHOWN_SUBPAGE_VIEWS.load(Ordering::Acquire) == 0 && block < SHOWN_MAX_PAGES {
+        return SHOWN_BITS.is_page_set(block);
+    }
+    let addr = block * K64;
+    let v = views();
+    if v.views.is_empty() {
+        return true;
+    }
+    v.views
+        .range(..=addr)
+        .next_back()
+        .is_some_and(|(&base, &(bytes, _, _))| addr < base.saturating_add(bytes))
+}
+
 /// The census changes for the view `[base, base + bytes)` of `section` from
 /// `offset` (mapped or unmapped; called holding [`VIEWS`] alone): the
 /// entries of [`ALIASES`] of every address that shows one of its physical
 /// pages, its own included, are forgotten.
-fn forget_aliases(v: &Views, base: usize, bytes: usize, section: usize, offset: u64) {
+fn forget_aliases(
+    v: &Views,
+    base: usize,
+    bytes: usize,
+    section: usize,
+    offset: u64,
+    forget_pages: &mut Vec<usize>,
+) {
     use std::sync::atomic::Ordering;
-    let forget = |at: usize| {
-        if let Some(slot) = ALIASES.slot(at / K64, false) {
+    let mut forget = |at: usize| {
+        let page = at / K64;
+        if let Some(slot) = ALIASES.slot(page, false) {
             slot.store(0, Ordering::Release);
         }
-        // (After the slot: who notes a page quiet reads it under that lock.)
-        crate::soft::quiet_lost_of(at / K64);
+        forget_pages.push(page);
     };
     for k in 0..bytes.div_ceil(K64) {
         forget(base + k * K64);
         if let Some(shown) = v.pages.get(&(section, offset + (k * K64) as u64)) {
-            shown.iter().copied().for_each(forget);
+            shown.iter().copied().for_each(&mut forget);
         }
     }
 }
@@ -910,48 +1953,25 @@ fn forget_aliases(v: &Views, base: usize, bytes: usize, section: usize, offset: 
 /// same answer as the frame before (`crate::watch::guard_soft_aliases`).
 pub(crate) fn alias_of(page: usize) -> Alias {
     use std::sync::atomic::Ordering;
-    let decode = |n: u64| match n {
-        1 => Alias::Alone,
-        2 => Alias::Many,
-        n => Alias::One((n as usize - 3) * K64),
-    };
     let Some(slot) = ALIASES.slot(page / K64, true) else {
         return Alias::Many;
     };
     let known = slot.load(Ordering::Acquire);
-    if known != 0 {
-        return decode(known);
+    if let Some(decoded) = decode_alias_code(known) {
+        return decoded;
     }
     let v = views();
-    let found = (|| {
-        let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
-        let within = page.wrapping_sub(base);
-        if within >= bytes || !within.is_multiple_of(K64) {
-            return None;
-        }
-        let shown = v.pages.get(&(section, offset + within as u64))?;
-        let mut others = shown.iter().copied().filter(|&at| at != page);
-        Some(match (others.next(), others.next()) {
-            (None, _) => 1,
-            (Some(other), None) => other as u64 / K64 as u64 + 3,
-            (Some(_), Some(_)) => 2,
-        })
-    })()
-    .unwrap_or(1);
+    let found = alias_code_for_page(&v, page);
     // (Holding the census shared: a change of it clears the entry after.)
     let _ = slot.compare_exchange(0, found, Ordering::AcqRel, Ordering::Acquire);
-    decode(found)
+    drop(v);
+    decode_alias_code(found).unwrap_or(Alias::Many)
 }
 
 /// What [`alias_of`] would say of `page`, if it is known with no lock.
 pub(crate) fn alias_known(page: usize) -> Option<Alias> {
     let slot = ALIASES.slot(page / K64, false)?;
-    match slot.load(std::sync::atomic::Ordering::Acquire) {
-        0 => None,
-        1 => Some(Alias::Alone),
-        2 => Some(Alias::Many),
-        n => Some(Alias::One((n as usize - 3) * K64)),
-    }
+    decode_alias_code(slot.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that
@@ -965,7 +1985,7 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     if within >= bytes || !within.is_multiple_of(K64) {
         return Vec::new();
     }
-    v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
+    v.pages.get(&(section, offset + within as u64)).map(SmallAddrs::to_vec).unwrap_or_default()
 }
 
 /// Shared read cursor over the title-views census that caches the last matched
@@ -978,6 +1998,17 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
 /// in ahead of a waiting writer, so a second read on this thread waits for
 /// the writer, and the writer waits for this guard. That deadlocked a run at
 /// loading (2026-11-28).
+#[derive(Clone, Copy)]
+pub(crate) struct KeyPeerScan {
+    pub(crate) peer_count: usize,
+    pub(crate) first_addr: usize,
+    pub(crate) all_guarded: bool,
+    pub(crate) only_unguarded: Option<usize>,
+    pub(crate) non_soft: [usize; 16],
+    pub(crate) non_soft_len: u8,
+    pub(crate) non_soft_overflow: bool,
+}
+
 pub(crate) struct ViewsCursor {
     guard: std::sync::RwLockReadGuard<'static, Views>,
     cached: Option<(usize, usize, usize, u64)>,
@@ -988,46 +2019,180 @@ impl ViewsCursor {
         Self { guard: views(), cached: None }
     }
 
-    pub(crate) fn other_pages_into(&mut self, page: usize, out: &mut Vec<usize>) {
-        let (section, phys) = if let Some((base, bytes, section, offset)) = self.cached
+    pub(crate) fn phys_key(&mut self, page: usize) -> Option<(usize, u64)> {
+        if let Some((base, bytes, section, offset)) = self.cached
             && page >= base
             && page - base < bytes
             && (page - base).is_multiple_of(K64)
         {
-            (section, offset + (page - base) as u64)
+            Some((section, offset + (page - base) as u64))
         } else {
-            let Some((&base, &(bytes, section, offset))) = self.guard.views.range(..=page).next_back() else {
-                return;
-            };
+            let (&base, &(bytes, section, offset)) = self.guard.views.range(..=page).next_back()?;
             let within = page.wrapping_sub(base);
             if within >= bytes || !within.is_multiple_of(K64) {
-                return;
+                return None;
             }
             self.cached = Some((base, bytes, section, offset));
-            (section, offset + within as u64)
-        };
-        if let Some(shown) = self.guard.pages.get(&(section, phys)) {
-            out.extend(shown.iter().copied().filter(|&at| at != page));
+            Some((section, offset + within as u64))
         }
+    }
+
+    pub(crate) fn peers_for_key(&self, key: (usize, u64), out: &mut Vec<usize>) {
+        if let Some(shown) = self.guard.pages.get(&key) {
+            out.extend(shown.iter().copied());
+        }
+    }
+
+    /// Scans `key`'s peer addresses zero-copy using `pred`, returning
+    /// `KeyPeerScan` (peer count, guard summary, plus up to 16 non-soft peer
+    /// addresses for O(1) `note_quiet` verification).
+    pub(crate) fn scan_key_peers_detailed(
+        &self,
+        key: (usize, u64),
+        mut pred: impl FnMut(usize) -> bool,
+    ) -> KeyPeerScan {
+        let Some(shown) = self.guard.pages.get(&key) else {
+            return KeyPeerScan {
+                peer_count: 0,
+                first_addr: 0,
+                all_guarded: true,
+                only_unguarded: None,
+                non_soft: [0; 16],
+                non_soft_len: 0,
+                non_soft_overflow: false,
+            };
+        };
+        let count = shown.len();
+        if count == 0 {
+            return KeyPeerScan {
+                peer_count: 0,
+                first_addr: 0,
+                all_guarded: true,
+                only_unguarded: None,
+                non_soft: [0; 16],
+                non_soft_len: 0,
+                non_soft_overflow: false,
+            };
+        }
+        let first_addr = shown.first_addr();
+        let mut failed_count = 0u8;
+        let mut only_failed = None;
+        let mut non_soft = [0usize; 16];
+        let mut non_soft_len = 0u8;
+        let mut non_soft_overflow = false;
+        let mut early_stopped = false;
+        for &addr in shown.iter() {
+            if !pred(addr) {
+                failed_count += 1;
+                if failed_count == 1 {
+                    only_failed = Some(addr);
+                } else {
+                    only_failed = None;
+                    early_stopped = true;
+                    break;
+                }
+            }
+            if !crate::soft::any(addr, addr + K64) {
+                if usize::from(non_soft_len) < non_soft.len() {
+                    non_soft[usize::from(non_soft_len)] = addr;
+                    non_soft_len += 1;
+                } else {
+                    non_soft_overflow = true;
+                }
+            }
+        }
+        if early_stopped {
+            non_soft_overflow = true;
+        }
+        KeyPeerScan {
+            peer_count: count,
+            first_addr,
+            all_guarded: failed_count == 0,
+            only_unguarded: only_failed,
+            non_soft,
+            non_soft_len,
+            non_soft_overflow,
+        }
+    }
+
+    /// Scans `key`'s peer addresses zero-copy using `pred`, returning
+    /// `(peer_count, first_addr, all_matched, only_failed)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn scan_key_peers(
+        &self,
+        key: (usize, u64),
+        mut pred: impl FnMut(usize) -> bool,
+    ) -> (usize, usize, bool, Option<usize>) {
+        let Some(shown) = self.guard.pages.get(&key) else {
+            return (0, 0, true, None);
+        };
+        let count = shown.len();
+        if count == 0 {
+            return (0, 0, true, None);
+        }
+        let first_addr = shown.first_addr();
+        let mut failed_count = 0u8;
+        let mut only_failed = None;
+        for &addr in shown.iter() {
+            if !pred(addr) {
+                failed_count += 1;
+                if failed_count == 1 {
+                    only_failed = Some(addr);
+                } else {
+                    only_failed = None;
+                    break;
+                }
+            }
+        }
+        (count, first_addr, failed_count == 0, only_failed)
+    }
+
+    /// Zero-allocation check that `key` has at least one peer other than
+    /// `self_page` and every such peer satisfies `pred`.
+    pub(crate) fn all_other_peers_match(
+        &self,
+        key: (usize, u64),
+        self_page: usize,
+        mut pred: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let Some(shown) = self.guard.pages.get(&key) else {
+            return false;
+        };
+        let mut any_other = false;
+        for addr in shown.iter().copied().filter(|&o| o != self_page) {
+            any_other = true;
+            if !pred(addr) {
+                return false;
+            }
+        }
+        any_other
     }
 }
 
 /// The title views that show any of the physical bytes `[offset, offset +
-/// len)` of `section`, as `(address, bytes)` ranges in address order; not
-/// those of a page shown in very many views (`MANY_VIEWS`).
-pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(usize, usize)> {
+/// len)` of `section`, as `(address, bytes)` ranges in address order (skipping
+/// pages shown in very many views `> MANY_VIEWS`), also returning whether any
+/// page exceeded `MANY_VIEWS` so callers can invoke the uncapped fallback.
+pub(crate) fn views_of_section_checked(
+    section: usize,
+    offset: u64,
+    len: usize,
+) -> (Vec<(usize, usize)>, bool) {
     if len == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let v = views();
     let end = offset.saturating_add(len as u64);
     let mut pages: Vec<usize> = Vec::new();
+    let mut exceeded_many_views = false;
     let mut at = offset - offset % K64 as u64;
     while at < end {
-        if let Some(shown) = v.pages.get(&(section, at))
-            && shown.len() <= crate::watch::MANY_VIEWS
-        {
-            pages.extend(shown.iter().copied());
+        if let Some(shown) = v.pages.get(&(section, at)) {
+            if shown.len() <= crate::watch::MANY_VIEWS {
+                pages.extend(shown.iter().copied());
+            } else {
+                exceeded_many_views = true;
+            }
         }
         match at.checked_add(K64 as u64) {
             Some(next) => at = next,
@@ -1043,7 +2208,7 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
             _ => runs.push((page, K64)),
         }
     }
-    runs
+    (runs, exceeded_many_views)
 }
 
 /// How many bytes of `[at, at + len)` views of physical pages show; `None`
@@ -1051,7 +2216,33 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
 /// kind). The runtime's own record of what it mapped: no question to the
 /// host.
 pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
+    if len == 0 || SHOWN_VIEW_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let end = at.saturating_add(len);
+    if SHOWN_SUBPAGE_VIEWS.load(Ordering::Acquire) == 0 && end.div_ceil(K64) <= SHOWN_MAX_PAGES {
+        let first_page = at / K64;
+        let last_page = (end - 1) / K64;
+        let mut there = 0u64;
+        if first_page == last_page {
+            if SHOWN_BITS.is_page_set(first_page) {
+                there = (end - at) as u64;
+            }
+        } else {
+            let first_end = (first_page + 1) * K64;
+            if SHOWN_BITS.is_page_set(first_page) {
+                there += (first_end - at) as u64;
+            }
+            if first_page + 1 < last_page {
+                there += SHOWN_BITS.count_pages_set(first_page + 1, last_page) * (K64 as u64);
+            }
+            let last_base = last_page * K64;
+            if SHOWN_BITS.is_page_set(last_page) {
+                there += (end - last_base) as u64;
+            }
+        }
+        return (there > 0).then_some(there);
+    }
     let v = views();
     let first = v.views.range(..=at).next_back();
     let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
@@ -1121,6 +2312,16 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
+    if SHOWN_VIEW_COUNT.load(Ordering::Acquire) == 0 {
+        return Cover::None;
+    }
+    let end = at.saturating_add(len.max(1));
+    if SHOWN_SUBPAGE_VIEWS.load(Ordering::Acquire) == 0
+        && end.div_ceil(K64) <= SHOWN_MAX_PAGES
+        && !SHOWN_BITS.is_page_set(at / K64)
+    {
+        return Cover::None;
+    }
     cover_in(&views().views, at, len)
 }
 
@@ -1167,34 +2368,42 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
 /// `crate::watch::title_memory_reading`: until it lets go the title sees
 /// the same pages at `at`.
 pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
-    let known = {
+    let (section, offset, section_bytes) = {
         let v = views();
         let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
             return None;
         };
-        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1, offset))
+        if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+            return (w.1 != 0).then(|| w.1 + offset as usize);
+        }
+        let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+        (section, offset, bytes)
     };
-    if let Some((base, offset)) = known {
-        return (base != 0).then(|| base + offset as usize);
+    // Map outside `VIEWS.write()` so a kernel VAD operation never blocks readers.
+    // SAFETY: the whole of a section the runtime made; a view the title sees
+    // is of it, so its handle is open.
+    let mapped = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, section_bytes as usize) };
+    let mapped_addr = mapped.Value as usize;
+    if mapped_addr == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
     }
-    let mut v = views_mut();
-    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
-        return None;
-    };
-    let base = match v.whole.iter().find(|w| w.0 == section) {
-        Some(w) => w.1,
-        None => {
-            let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
-            // SAFETY: the whole of a section the runtime made; a view the
-            // title sees is of it, so its handle is open.
-            let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
-            if base == 0 {
-                tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
+    let mut duplicate = None;
+    let base = {
+        let mut v = views_mut();
+        if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+            if mapped_addr != 0 {
+                duplicate = Some(mapped);
             }
-            v.whole.push((section, base));
-            base
+            w.1
+        } else {
+            v.whole.push((section, mapped_addr));
+            mapped_addr
         }
     };
+    if let Some(dup) = duplicate {
+        // SAFETY: duplicate mapping raced with another caller; drop it outside lock.
+        unsafe { mem::UnmapViewOfFile(dup) };
+    }
     (base != 0).then(|| base + offset as usize)
 }
 
@@ -1215,7 +2424,12 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
             if let Some(whole) = v.whole.iter().find(|w| w.0 == section) {
                 let mut shown = [0; 8];
                 let all = v.pages.get(&(section, offset))?;
-                shown.get_mut(..all.len())?.copy_from_slice(all);
+                if all.len() > shown.len() {
+                    return None;
+                }
+                for (slot, &addr) in shown.iter_mut().zip(all.iter()) {
+                    *slot = addr;
+                }
                 return (whole.1 != 0).then(|| (whole.1 + offset as usize, shown));
             }
         }
@@ -2144,15 +3358,303 @@ pub(crate) mod tests {
         assert!(old_aliases.contains(&(old_a + K64)), "old_aliases={old_aliases:#x?}");
         // `new_a` shares physical offset 0 with `peer`, while `old_b`'s new offset 2*K64 has no peer.
         assert_eq!(peer_runs, vec![(peer, K64)]);
-        // Old view `[old_a, old_a + 2*K64)` was removed; `peer` now pairs with `new_a`.
+        // `old_a` unmaps only its first page; its surviving suffix `old_a + K64` pairs back down to `Alone`.
         assert_eq!(alias_of(peer), Alias::One(new_a));
         assert_eq!(alias_of(old_a + K64), Alias::Alone);
-        assert_eq!(cover(old_a, 2 * K64), Cover::None);
+        assert_eq!(cover(old_a, K64), Cover::None);
+        assert_eq!(cover(old_a + K64, K64), Cover::Run(91, K64 as u64));
         assert_eq!(cover(new_a, K64), Cover::Run(91, 0));
         assert_eq!(cover(old_b, K64), Cover::Run(91, 2 * K64 as u64));
 
         views_gone(peer, K64);
+        views_gone(old_a + K64, K64);
         views_gone(new_a, K64);
         views_gone(old_b, K64);
+    }
+
+    #[test]
+    fn replace_soft_views_batch_partial_unmap_preserves_prefix_and_suffix() {
+        let _one = crate::watch::one_test_at_a_time();
+        let base = 0x7_b100_0000usize;
+        let alias = 0x7_b200_0000usize;
+        title_memory_view(base, 4 * K64, 92, 0);
+        // Alias the surviving suffix page so we verify `ALIASES` and `v.pages` remain intact.
+        title_memory_view(alias, K64, 92, 3 * K64 as u64);
+        assert_eq!(alias_of(base + 3 * K64), Alias::One(alias));
+        assert_eq!(alias_of(alias), Alias::One(base + 3 * K64));
+
+        // Partial unmap of the middle `[base + K64, base + 3*K64)` with no new items.
+        let (old_aliases, peer_runs) = replace_soft_views_batch(&[(base + K64, 2 * K64)], &[]);
+        assert!(old_aliases.is_empty());
+        assert!(peer_runs.is_empty());
+
+        // Prefix `[base, base + K64)` and suffix `[base + 3*K64, base + 4*K64)` stay intact.
+        assert_eq!(cover(base, K64), Cover::Run(92, 0));
+        assert_eq!(cover(base + K64, 2 * K64), Cover::None);
+        assert_eq!(cover(base + 3 * K64, K64), Cover::Run(92, 3 * K64 as u64));
+        assert_eq!(alias_of(base), Alias::Alone);
+        assert_eq!(alias_of(base + 3 * K64), Alias::One(alias));
+        assert_eq!(alias_of(alias), Alias::One(base + 3 * K64));
+
+        views_gone(base, 4 * K64);
+        views_gone(alias, K64);
+    }
+
+    #[test]
+    fn replace_soft_views_batch_updates_aliases_on_unmap_and_remap() {
+        let _one = crate::watch::one_test_at_a_time();
+        let a = 0x7_c100_0000usize;
+        let b = 0x7_c200_0000usize;
+        let c = 0x7_c300_0000usize;
+        replace_soft_views_batch(&[], &[(a, 2 * K64, 93, 0), (b, K64, 93, 0)]);
+        assert_eq!(alias_of(a), Alias::One(b));
+        assert_eq!(alias_of(b), Alias::One(a));
+        assert_eq!(alias_of(a + K64), Alias::Alone);
+
+        // Unmap `a`'s first page and map `c` onto `(93, 0)` in the same batch: `peer_runs` sees `b`.
+        let (old_aliases, peer_runs) = replace_soft_views_batch(&[(a, K64)], &[(c, K64, 93, 0)]);
+        assert!(old_aliases.contains(&b));
+        assert_eq!(peer_runs, vec![(b, K64)]);
+        assert_eq!(alias_of(b), Alias::One(c));
+        assert_eq!(alias_of(c), Alias::One(b));
+        assert_eq!(alias_of(a + K64), Alias::Alone);
+        assert_eq!(cover(a + K64, K64), Cover::Run(93, K64 as u64));
+
+        // Unmap `c` alone (`items.is_empty()` fast path): `b` returns to `Alias::Alone`.
+        let (old_aliases, peer_runs) = replace_soft_views_batch(&[(c, K64)], &[]);
+        assert_eq!(old_aliases, vec![b]);
+        assert!(peer_runs.is_empty());
+        assert_eq!(alias_of(b), Alias::Alone);
+
+        views_gone(a, 2 * K64);
+        views_gone(b, K64);
+    }
+
+    #[test]
+    fn title_memory_freeing_batch_fast_rejects_outside_placed_bounds() {
+        let _one = crate::watch::one_test_at_a_time();
+        let saved_lo = INPLACE_LO.swap(u64::MAX, Ordering::SeqCst);
+        let saved_hi = INPLACE_HI.swap(0, Ordering::SeqCst);
+        let saved_c0 = STATS[0].load(Ordering::Relaxed);
+        let saved_b0 = STATS[1].load(Ordering::Relaxed);
+        let saved_c2 = STATS[2].load(Ordering::Relaxed);
+        let saved_b2 = STATS[3].load(Ordering::Relaxed);
+        let saved_g = STATS[7].load(Ordering::Relaxed);
+
+        assert!(!overlaps_placed_bounds(0x187d_0000, K64));
+        counted(false, 0x187d_0000, K64 as u64);
+        assert!(!overlaps_placed_bounds(0x5_0000_0000, K64));
+        assert!(!overlaps_placed_bounds(0x187d_0000 - K64, K64));
+        assert!(!overlaps_placed_bounds(0x187d_0000 + K64, K64));
+        assert!(overlaps_placed_bounds(0x187d_0000, K64));
+        assert!(overlaps_placed_bounds(0x187d_0000 - 4096, K64));
+        title_memory_freeing_batch(&[(0x5_0000_0000, K64), (0x6_0000_0000, 0), (0x187d_0000, K64)]);
+        title_memory_freeing(0x5_0000_0000, K64);
+
+        INPLACE_LO.store(saved_lo, Ordering::SeqCst);
+        INPLACE_HI.store(saved_hi, Ordering::SeqCst);
+        STATS[0].store(saved_c0, Ordering::Relaxed);
+        STATS[1].store(saved_b0, Ordering::Relaxed);
+        STATS[2].store(saved_c2, Ordering::Relaxed);
+        STATS[3].store(saved_b2, Ordering::Relaxed);
+        STATS[7].store(saved_g, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn replace_soft_views_batch_handles_many_views_bulk_removals_and_transitions() {
+        let _one = crate::watch::one_test_at_a_time();
+        let section = 94usize;
+        let base_items: Vec<(usize, usize, usize, u64)> = (0..70).map(|i| (0x7_d000_0000usize + i * K64, K64, section, 0)).collect();
+        replace_soft_views_batch(&[], &base_items);
+        for &(addr, _, _, _) in &base_items {
+            assert_eq!(alias_of(addr), Alias::Many);
+        }
+
+        // Remove 66 peers in bulk while keeping 4 -> surviving 4 remain Alias::Many.
+        let unmap_66: Vec<(usize, usize)> = base_items[..66].iter().map(|&(a, _, _, _)| (a, K64)).collect();
+        replace_soft_views_batch(&unmap_66, &[]);
+        for &(addr, _, _, _) in &base_items[66..] {
+            assert_eq!(alias_of(addr), Alias::Many);
+        }
+
+        // Remove one -> 3 remain -> transitions to Alias::Two (order-agnostic due to `swap_remove`).
+        replace_soft_views_batch(&[(base_items[66].0, K64)], &[]);
+        assert!(
+            matches!(
+                alias_of(base_items[67].0),
+                Alias::Two(a, b) if (a == base_items[68].0 && b == base_items[69].0)
+                    || (a == base_items[69].0 && b == base_items[68].0)
+            ),
+            "expected Two({:#x}, {:#x}), got {:?}",
+            base_items[68].0,
+            base_items[69].0,
+            alias_of(base_items[67].0)
+        );
+
+        // Remove one -> 2 remain -> transitions to Alias::One.
+        replace_soft_views_batch(&[(base_items[67].0, K64)], &[]);
+        assert_eq!(alias_of(base_items[68].0), Alias::One(base_items[69].0));
+        assert_eq!(alias_of(base_items[69].0), Alias::One(base_items[68].0));
+
+        // Remove one -> 1 remains -> transitions to Alias::Alone.
+        replace_soft_views_batch(&[(base_items[68].0, K64)], &[]);
+        assert_eq!(alias_of(base_items[69].0), Alias::Alone);
+
+        views_gone(base_items[69].0, K64);
+
+        // Explicitly exercise 3-tier SmallAddrs > 80 Large promotion, O(M) bulk removal,
+        // and <= 64 (MANY_VIEWS) -> Heap -> <= 2 -> Inline demotions.
+        let mut sa = SmallAddrs::default();
+        for k in 0..85usize {
+            sa.push(0x4_0000_0000 + k * K64);
+        }
+        assert!(matches!(sa, SmallAddrs::Large(_)));
+        assert_eq!(sa.len(), 85);
+        let bulk: Vec<((usize, u64), usize)> = (66..85)
+            .map(|k| ((0, 0), 0x4_0000_0000 + k * K64))
+            .collect();
+        sa.remove_sorted_pairs(&bulk);
+        assert_eq!(sa.len(), 66);
+        assert!(matches!(sa, SmallAddrs::Large(_)));
+        let bulk2: Vec<((usize, u64), usize)> = (64..66)
+            .map(|k| ((0, 0), 0x4_0000_0000 + k * K64))
+            .collect();
+        sa.remove_sorted_pairs(&bulk2);
+        assert_eq!(sa.len(), 64);
+        assert!(matches!(sa, SmallAddrs::Heap(_)));
+        let bulk3: Vec<((usize, u64), usize)> = (2..64)
+            .map(|k| ((0, 0), 0x4_0000_0000 + k * K64))
+            .collect();
+        sa.remove_sorted_pairs(&bulk3);
+        assert_eq!(sa.len(), 2);
+        assert!(matches!(sa, SmallAddrs::Inline(_, 2)));
+    }
+
+    #[test]
+    fn views_cursor_zero_copy_peer_scans_handle_inline_heap_and_large() {
+        let _one = crate::watch::one_test_at_a_time();
+        let section = 97usize;
+        let base_inline = 0x8_1000_0000usize;
+        let base_heap = 0x8_2000_0000usize;
+        let base_large = 0x8_3000_0000usize;
+
+        let mut items = Vec::new();
+        for i in 0..2usize {
+            items.push((base_inline + i * K64, K64, section, 0));
+        }
+        for i in 0..5usize {
+            items.push((base_heap + i * K64, K64, section, K64 as u64));
+        }
+        for i in 0..85usize {
+            items.push((base_large + i * K64, K64, section, 2 * K64 as u64));
+        }
+        replace_soft_views_batch(&[], &items);
+
+        {
+            let mut cursor = ViewsCursor::open();
+            let k_inline = cursor.phys_key(base_inline).unwrap();
+            let k_heap = cursor.phys_key(base_heap).unwrap();
+            let k_large = cursor.phys_key(base_large).unwrap();
+
+            assert_eq!(cursor.scan_key_peers(k_inline, |_| true).0, 2);
+            assert_eq!(cursor.scan_key_peers(k_heap, |_| true).0, 5);
+            assert_eq!(cursor.scan_key_peers(k_large, |_| true).0, 85);
+
+            // `scan_key_peers_detailed` records up to 16 non-soft peers and flags overflow above 16.
+            let det_heap = cursor.scan_key_peers_detailed(k_heap, |_| true);
+            assert_eq!(det_heap.peer_count, 5);
+            assert_eq!(det_heap.non_soft_len, 5);
+            assert!(!det_heap.non_soft_overflow);
+            assert!(det_heap.all_guarded);
+
+            let det_large = cursor.scan_key_peers_detailed(k_large, |_| true);
+            assert_eq!(det_large.peer_count, 85);
+            assert!(det_large.non_soft_overflow);
+
+            // Exactly 1 mismatch -> `all_matched == false` and `only_failed == Some(target)`.
+            let target_large = base_large + 17 * K64;
+            let (cnt, _, all, only) = cursor.scan_key_peers(k_large, |a| a != target_large);
+            assert_eq!(cnt, 85);
+            assert!(!all);
+            assert_eq!(only, Some(target_large));
+            assert!(cursor.all_other_peers_match(k_large, target_large, |a| a != target_large));
+            assert!(!cursor.all_other_peers_match(k_large, base_large, |a| a != target_large));
+
+            // 2+ mismatches -> `only_failed == None`.
+            let t2 = base_large + 3 * K64;
+            let (_, _, all2, only2) = cursor.scan_key_peers(k_large, |a| a != target_large && a != t2);
+            assert!(!all2);
+            assert_eq!(only2, None);
+
+            // Solo page cannot match any other peers.
+            let k_missing = (section, 99 * K64 as u64);
+            assert_eq!(cursor.scan_key_peers(k_missing, |_| true), (0, 0, true, None));
+            assert!(!cursor.all_other_peers_match(k_missing, base_inline, |_| true));
+        }
+
+        let unmaps: Vec<(usize, usize)> = items.iter().map(|&(a, l, _, _)| (a, l)).collect();
+        replace_soft_views_batch(&unmaps, &[]);
+    }
+
+    #[test]
+    fn shown_bits_lock_free_queries_match_views_through_inserts_splits_and_unmaps() {
+        let _one = crate::watch::one_test_at_a_time();
+        let section = 98usize;
+        let base = 0x8_4000_0000usize;
+        let p0 = base / K64;
+        let initially_empty = SHOWN_VIEW_COUNT.load(Ordering::Acquire) == 0;
+
+        // Clean initial state with zero registered views at `base`.
+        assert_eq!(shown_bytes(base, 4 * K64), None);
+        assert_eq!(cover(base, 4 * K64), Cover::None);
+        assert_eq!(is_block_shown(p0), initially_empty);
+
+        // Insert a 6-page view [p0 .. p0 + 6).
+        replace_soft_views_batch(&[], &[(base, 6 * K64, section, 0)]);
+        assert_eq!(shown_bytes(base + 123, 2 * K64), Some(2 * K64 as u64));
+        assert_eq!(shown_bytes(base + 5 * K64 + 100, 2 * K64), Some((K64 - 100) as u64));
+        assert_eq!(shown_bytes(base + 6 * K64, K64), None);
+        assert!(is_block_shown(p0));
+        assert!(is_block_shown(p0 + 5));
+        assert!(!is_block_shown(p0 + 6));
+        assert_eq!(cover(base + K64, 2 * K64), Cover::Run(section, K64 as u64));
+        assert_eq!(cover(base + 6 * K64, K64), Cover::None);
+
+        let mut split = Vec::new();
+        split_block_runs_by_views_annotated(&[(p0, p0 + 8)], &mut split);
+        assert_eq!(split, vec![(p0, p0 + 6, true), (p0 + 6, p0 + 8, false)]);
+
+        // Partial middle unmap splits into [p0, p0+2) and [p0+4, p0+6) without flickering fragments.
+        replace_soft_views_batch(&[(base + 2 * K64, 2 * K64)], &[]);
+        assert_eq!(shown_bytes(base, 6 * K64), Some(4 * K64 as u64));
+        assert!(!is_block_shown(p0 + 2));
+        assert!(!is_block_shown(p0 + 3));
+        assert!(is_block_shown(p0 + 1));
+        assert!(is_block_shown(p0 + 4));
+        assert_eq!(cover(base + 2 * K64, K64), Cover::None);
+        assert_eq!(cover(base + 4 * K64, 2 * K64), Cover::Run(section, 4 * K64 as u64));
+
+        split_block_runs_by_views_annotated(&[(p0, p0 + 6)], &mut split);
+        assert_eq!(
+            split,
+            vec![(p0, p0 + 2, true), (p0 + 2, p0 + 4, false), (p0 + 4, p0 + 6, true)]
+        );
+
+        // Overwrite existing start key with shorter view, then test adjacent distinct VADs.
+        title_memory_view(base, K64, section, 10 * K64 as u64);
+        assert!(is_block_shown(p0));
+        assert!(!is_block_shown(p0 + 1));
+        views_gone(base, 6 * K64);
+        assert_eq!(shown_bytes(base, 6 * K64), None);
+        assert_eq!(cover(base, K64), Cover::None);
+        assert_eq!(is_block_shown(p0), initially_empty);
+
+        // Adjacent distinct 1-page mappings must preserve the VAD boundary in `split_block_runs_by_views_annotated`.
+        title_memory_view(base, K64, section, 0);
+        title_memory_view(base + K64, K64, section, K64 as u64);
+        split_block_runs_by_views_annotated(&[(p0, p0 + 2)], &mut split);
+        assert_eq!(split, vec![(p0, p0 + 1, true), (p0 + 1, p0 + 2, true)]);
+        views_gone(base, 2 * K64);
+        assert_eq!(shown_bytes(base, 2 * K64), None);
     }
 }

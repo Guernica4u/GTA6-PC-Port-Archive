@@ -1106,7 +1106,7 @@ fn tell_stale(s: &Stale, (from, to): (usize, usize), (lo, title, copy): (usize, 
         .map(|other| format!("{other:#x}:{}", crate::watch::block_state(other)))
         .collect();
     let (_, stamp_frame) = crate::soft::texture_pages(page * PAGE, PAGE);
-    let program = crate::pipeline::host_pipeline(s.pipeline as crate::object::This).map_or_else(|| "?".to_string(), |p| p.name.clone());
+    let program = crate::pipeline::host_pipeline(s.pipeline as crate::object::This).map_or_else(|| "?".to_string(), |p| p.name.to_string());
     let (_, start, _) = s.shadow.watch_view().unwrap_or((std::ptr::null(), 0, 0));
     let offset = s.address.saturating_sub(start as usize);
     tracing::warn!(

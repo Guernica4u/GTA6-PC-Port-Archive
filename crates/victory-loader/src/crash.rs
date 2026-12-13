@@ -772,6 +772,78 @@ pub(crate) fn unwind_into(
     }
 }
 
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn module_base_for(modules: &[(u64, u64)], addr: u64) -> Option<u64> {
+    let idx = modules.partition_point(|&(start, _)| start <= addr);
+    let &(start, end) = modules.get(idx.checked_sub(1)?)?;
+    (addr < end).then_some(start)
+}
+
+/// Zero-syscall stack unwind for a suspended live thread whose committed
+/// stack limits (`low..high`) and loaded image ranges (`modules`, sorted by
+/// base address) are already cached. Skips per-frame `VirtualQuery` and
+/// `ReadProcessMemory` syscalls used by [`unwind_into`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn fast_unwind_into(
+    context: CONTEXT,
+    low: usize,
+    high: usize,
+    modules: &[(u64, u64)],
+    frames: &mut Vec<u64>,
+) {
+    let mut aligned = Aligned16(context);
+    let context = &mut aligned.0;
+    frames.push(context.Rip);
+    while frames.len() < MAX_FRAMES {
+        let rsp = context.Rsp as usize;
+        if rsp < low || rsp.checked_add(8).is_none_or(|end| end > high) {
+            break;
+        }
+        let in_module = module_base_for(modules, context.Rip);
+        if in_module.is_none() && frames.len() != 1 {
+            break;
+        }
+        let mut image = 0;
+        let entry = if in_module.is_none() {
+            null_mut()
+        } else {
+            // SAFETY: looks up the function table entry covering `Rip`, if any.
+            unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) }
+        };
+        if entry.is_null() {
+            if frames.len() != 1 {
+                break;
+            }
+            // SAFETY: `rsp..rsp+8` was bounds-checked against the suspended thread's `low..high` stack.
+            context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
+            context.Rsp += 8;
+        } else {
+            if in_module != Some(image) {
+                break;
+            }
+            let (mut data, mut frame) = (null_mut(), 0);
+            // SAFETY: `entry` belongs to `image`, `context` is 16-byte aligned, and `rsp` was validated inside `low..high`.
+            unsafe {
+                RtlVirtualUnwind(
+                    UNW_FLAG_NHANDLER,
+                    image,
+                    context.Rip,
+                    entry,
+                    context,
+                    &mut data,
+                    &mut frame,
+                    null_mut(),
+                )
+            };
+        }
+        if context.Rip == 0 || context.Rsp <= rsp as u64 || context.Rsp >= high as u64 {
+            break;
+        }
+        frames.push(context.Rip);
+    }
+}
+
 struct UnwindInfo {
     stack_bytes: usize,
     save_end: usize,
@@ -785,10 +857,11 @@ fn parse_unwind_info(bytes: &[u8]) -> Option<UnwindInfo> {
     let &[version_flags, prolog, count, frame] = bytes.get(..4)? else {
         return None;
     };
+    let version = version_flags & 7;
     let flags = version_flags >> 3;
     let chained = flags == 4;
     let register = frame & 15;
-    if !matches!(version_flags & 7, 1 | 2)
+    if !matches!(version, 1 | 2)
         || (!chained && flags > 3)
         || (register == 0 && frame != 0)
         || (register != 0 && !nonvolatile(register))
@@ -810,6 +883,12 @@ fn parse_unwind_info(bytes: &[u8]) -> Option<UnwindInfo> {
     let mut saves_xmm = false;
     let mut sets_frame = false;
     let mut previous_offset = prolog;
+    if version == 2 {
+        // UNWIND_INFO v2 places 2-byte UWOP_EPILOG (op == 6) entries ahead of prologue codes.
+        while codes.len() >= 2 && (codes[1] & 15) == 6 {
+            codes = &codes[2..];
+        }
+    }
     while !codes.is_empty() {
         let offset = codes[0];
         if offset > previous_offset {
@@ -952,6 +1031,239 @@ fn read_image(image: usize, address: usize, bytes: &mut [u8]) -> Option<()> {
     read_memory(address, bytes).then_some(())
 }
 
+enum EpilogueMatch {
+    /// `pc` is inside a canonical x64 epilogue; returns the exclusive upper bound
+    /// read by `RtlVirtualUnwind` epilogue simulation.
+    Confirmed(usize),
+    /// Bytes do not form a canonical epilogue terminator; `RtlVirtualUnwind` uses `UNWIND_INFO`.
+    NotEpilogue,
+    /// Epilogue prefix was ambiguous or failed stack bounds validation.
+    Invalid,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn epilogue_reads_end(
+    image: usize,
+    pc: usize,
+    begin: usize,
+    end: usize,
+    rva: usize,
+    context: &CONTEXT,
+    low: usize,
+    high: usize,
+) -> EpilogueMatch {
+    let Some(func_end) = image.checked_add(end) else {
+        return EpilogueMatch::Invalid;
+    };
+    let max_bytes = 48usize.min(func_end.saturating_sub(pc));
+    if max_bytes == 0 {
+        return EpilogueMatch::Invalid;
+    }
+    let mut buf = [0u8; 48];
+    let code = &mut buf[..max_bytes];
+    if read_image(image, pc, code).is_none() {
+        return EpilogueMatch::Invalid;
+    }
+
+    let mut idx = 0usize;
+    let mut rsp_after = context.Rsp as usize;
+    let mut lea_base: Option<(u8, isize)> = None;
+    let mut had_dealloc = false;
+
+    // 1. Optional single stack deallocation (`add rsp, imm8/imm32` or `lea rsp, [fp+disp]`).
+    if code.len() >= 4 && code[0] == 0x48 && code[1] == 0x83 && code[2] == 0xc4 {
+        let disp = i8::from_le_bytes([code[3]]) as isize;
+        if disp <= 0 || disp % 8 != 0 {
+            return EpilogueMatch::NotEpilogue;
+        }
+        let Some(next_rsp) = rsp_after.checked_add(disp as usize) else {
+            return EpilogueMatch::Invalid;
+        };
+        rsp_after = next_rsp;
+        idx = 4;
+        had_dealloc = true;
+    } else if code.len() >= 7 && code[0] == 0x48 && code[1] == 0x81 && code[2] == 0xc4 {
+        let mut imm = [0u8; 4];
+        imm.copy_from_slice(&code[3..7]);
+        let disp = i32::from_le_bytes(imm) as isize;
+        if disp <= 0 || disp % 8 != 0 {
+            return EpilogueMatch::NotEpilogue;
+        }
+        let Some(next_rsp) = rsp_after.checked_add(disp as usize) else {
+            return EpilogueMatch::Invalid;
+        };
+        rsp_after = next_rsp;
+        idx = 7;
+        had_dealloc = true;
+    } else if code.len() >= 3
+        && matches!(code[0], 0x48 | 0x49)
+        && code[1] == 0x8d
+        && (code[2] & 0x38) == 0x20
+    {
+        let rex = code[0];
+        let modrm = code[2];
+        let md = modrm >> 6;
+        if md < 3 {
+            let rm_low = modrm & 7;
+            let (base_reg, disp_off) = if rm_low == 4 {
+                if code.len() < 4 || (code[3] & 0x38) != 0x20 {
+                    return EpilogueMatch::NotEpilogue;
+                }
+                ((code[3] & 7) | if rex == 0x49 { 8 } else { 0 }, 4)
+            } else {
+                if md == 0 && rm_low == 5 {
+                    return EpilogueMatch::NotEpilogue;
+                }
+                (rm_low | if rex == 0x49 { 8 } else { 0 }, 3)
+            };
+            let (disp, insn_len) = match md {
+                0 => (0isize, disp_off),
+                1 => {
+                    if code.len() < disp_off + 1 {
+                        return EpilogueMatch::Invalid;
+                    }
+                    (i8::from_le_bytes([code[disp_off]]) as isize, disp_off + 1)
+                }
+                2 => {
+                    if code.len() < disp_off + 4 {
+                        return EpilogueMatch::Invalid;
+                    }
+                    let mut d = [0u8; 4];
+                    d.copy_from_slice(&code[disp_off..disp_off + 4]);
+                    (i32::from_le_bytes(d) as isize, disp_off + 4)
+                }
+                _ => return EpilogueMatch::NotEpilogue,
+            };
+            lea_base = Some((base_reg, disp));
+            idx = insn_len;
+            had_dealloc = true;
+        }
+    }
+
+    // 2. Zero or more `[41] 58..=5f` (`pop r64`, capped at 16).
+    let mut pops = 0usize;
+    while pops < 16 && idx < code.len() {
+        if matches!(code[idx], 0x40..=0x4f)
+            && code.get(idx + 1).is_some_and(|b| matches!(b, 0x58..=0x5f))
+        {
+            pops += 1;
+            idx += 2;
+        } else if matches!(code[idx], 0x58..=0x5f) {
+            pops += 1;
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if pops >= 16 || idx >= code.len() {
+        return if had_dealloc || pops > 0 {
+            EpilogueMatch::Invalid
+        } else {
+            EpilogueMatch::NotEpilogue
+        };
+    }
+
+    // 3. Canonical epilogue terminator (`ret`, `ret imm16`, `rep ret`, tail `jmp`).
+    let terminated = match code[idx] {
+        0xc3 => true,
+        0xc2 => {
+            if idx + 3 > code.len() {
+                return if had_dealloc || pops > 0 {
+                    EpilogueMatch::Invalid
+                } else {
+                    EpilogueMatch::NotEpilogue
+                };
+            }
+            true
+        }
+        0xf3 if code.get(idx + 1) == Some(&0xc3) => true,
+        0xeb => {
+            if idx + 2 > code.len() {
+                return if had_dealloc || pops > 0 {
+                    EpilogueMatch::Invalid
+                } else {
+                    EpilogueMatch::NotEpilogue
+                };
+            }
+            let rel = i8::from_le_bytes([code[idx + 1]]) as isize;
+            let outside = rva
+                .checked_add(idx + 2)
+                .and_then(|next| next.checked_add_signed(rel))
+                .is_some_and(|target| !(begin..end).contains(&target));
+            if !outside {
+                return if had_dealloc || pops > 0 {
+                    EpilogueMatch::Invalid
+                } else {
+                    EpilogueMatch::NotEpilogue
+                };
+            }
+            true
+        }
+        0xe9 => {
+            if idx + 5 > code.len() {
+                return if had_dealloc || pops > 0 {
+                    EpilogueMatch::Invalid
+                } else {
+                    EpilogueMatch::NotEpilogue
+                };
+            }
+            let mut rel_bytes = [0u8; 4];
+            rel_bytes.copy_from_slice(&code[idx + 1..idx + 5]);
+            let rel = i32::from_le_bytes(rel_bytes) as isize;
+            let outside = rva
+                .checked_add(idx + 5)
+                .and_then(|next| next.checked_add_signed(rel))
+                .is_some_and(|target| !(begin..end).contains(&target));
+            if !outside {
+                return if had_dealloc || pops > 0 {
+                    EpilogueMatch::Invalid
+                } else {
+                    EpilogueMatch::NotEpilogue
+                };
+            }
+            true
+        }
+        b => {
+            let rex_off = usize::from(matches!(b, 0x40..=0x4f));
+            code.get(idx + rex_off) == Some(&0xff)
+                && code
+                    .get(idx + rex_off + 1)
+                    .is_some_and(|m| (m & 0x38) == 0x20)
+        }
+    };
+    if !terminated {
+        return EpilogueMatch::NotEpilogue;
+    }
+
+    if let Some((base_reg, disp)) = lea_base {
+        let Some(base_val) = (if base_reg == 4 && (had_dealloc) {
+            Some(context.Rsp as usize)
+        } else {
+            frame_register(context, base_reg)
+        }) else {
+            return EpilogueMatch::Invalid;
+        };
+        if !(low..high).contains(&base_val) {
+            return EpilogueMatch::Invalid;
+        }
+        let Some(next_rsp) = base_val.checked_add_signed(disp) else {
+            return EpilogueMatch::Invalid;
+        };
+        rsp_after = next_rsp;
+    }
+
+    if !(low..high).contains(&rsp_after) {
+        return EpilogueMatch::Invalid;
+    }
+    let Some(ep_end) = rsp_after.checked_add(pops * 8 + 8) else {
+        return EpilogueMatch::Invalid;
+    };
+    if ep_end > high || readable_range(rsp_after, ep_end, None).is_none() {
+        return EpilogueMatch::Invalid;
+    }
+    EpilogueMatch::Confirmed(ep_end)
+}
+
 fn stack_reads_end(
     context: &CONTEXT,
     image: usize,
@@ -969,21 +1281,10 @@ fn stack_reads_end(
         return None;
     }
 
-    let mut instruction = [0; 8];
-    read_image(image, pc, &mut instruction)?;
-    // Version 1 can simulate an epilogue directly from code. These prefixes can
-    // move RSP by amounts that the unwind record alone does not establish.
-    let opcode = if matches!(instruction[0], 0x40..=0x4f) {
-        instruction[1]
-    } else {
-        instruction[0]
-    };
-    if matches!(opcode, 0x58..=0x5f)
-        || (matches!(instruction[0], 0x48..=0x4f)
-            && (opcode == 0x8d && instruction[2] & 0x38 == 0x20
-                || matches!(opcode, 0x81 | 0x83) && instruction[2] == 0xc4))
-    {
-        return None;
+    match epilogue_reads_end(image, pc, begin, end, rva, context, low, high) {
+        EpilogueMatch::Confirmed(ep_end) => return Some(ep_end),
+        EpilogueMatch::Invalid => return None,
+        EpilogueMatch::NotEpilogue => {}
     }
 
     let mut unwind_rva = unwind_operand(&function[8..], 4)?;
@@ -1893,5 +2194,92 @@ mod tests {
             assert_eq!(instruction_bytes(end as usize), "0f 01 fd");
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn parses_v2_uwop_epilog_and_rejects_v1_epilog_opcode() {
+        // Version 2: two leading UWOP_EPILOG (op == 6) codes followed by ALLOC_SMALL 32.
+        let v2 = parse_unwind_info(&[2, 5, 3, 0, 8, 0x16, 4, 0x06, 5, 0x32, 0, 0]).unwrap();
+        assert_eq!(v2.stack_bytes, 32);
+        // Version 1 still rejects op == 6.
+        assert!(parse_unwind_info(&[1, 1, 1, 0, 1, 6, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn epilogue_reads_end_unwinds_past_rtl_wait_on_address() {
+        // Test live `RtlWaitOnAddress` unwinding via a suspended worker on Mutex/Condvar.
+        let pair = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (tx, rx) = std::sync::mpsc::channel::<(u32, usize, usize)>();
+        let pair2 = std::sync::Arc::clone(&pair);
+        let worker = std::thread::spawn(move || {
+            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+            let (mut wlow, mut whigh) = (0usize, 0usize);
+            // SAFETY: queries current thread stack bounds & ID.
+            unsafe {
+                GetCurrentThreadStackLimits(&mut wlow, &mut whigh);
+                let _ = tx.send((GetCurrentThreadId(), wlow, whigh));
+            }
+            let (mu, cv) = &*pair2;
+            let mut ready = mu.lock().unwrap();
+            while !*ready {
+                ready = cv.wait(ready).unwrap();
+            }
+        });
+
+        let (tid, wlow, whigh) = rx.recv().unwrap();
+        use windows_sys::Win32::System::Threading::{
+            OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
+        };
+        let mut captured_frames = Vec::with_capacity(MAX_FRAMES);
+        let mut attempts = 0;
+        // SAFETY: opens this process's worker thread.
+        let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, tid) };
+        assert!(!handle.is_null());
+        while attempts < 40 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            // SAFETY: zeroed is a valid CONTEXT; GetThreadContext initializes all fields requested.
+            let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+            ctx.0.ContextFlags = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_FULL_AMD64;
+            // SAFETY: suspends our worker briefly to capture context, then resumes unconditionally.
+            let ok = unsafe {
+                if SuspendThread(handle) != u32::MAX {
+                    let got = windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext(
+                        handle,
+                        &mut ctx.0,
+                    ) != 0;
+                    ResumeThread(handle);
+                    got
+                } else {
+                    false
+                }
+            };
+            if ok && locate(ctx.0.Rip as usize).to_ascii_lowercase().starts_with("ntdll.dll+") {
+                captured_frames.clear();
+                unwind_into(ctx.0, wlow, whigh, &mut captured_frames, true);
+                break;
+            }
+            attempts += 1;
+        }
+        // SAFETY: closes handle opened above.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        {
+            let (mu, cv) = &*pair;
+            let mut ready = mu.lock().unwrap();
+            *ready = true;
+            cv.notify_all();
+        }
+        worker.join().unwrap();
+
+        assert!(
+            captured_frames.len() >= 4,
+            "expected full unwind past ntdll!RtlWaitOnAddress, got {captured_frames:?}"
+        );
+        let located: Vec<String> = captured_frames.iter().map(|&pc| locate(pc as usize)).collect();
+        let own_mod = locate(epilogue_reads_end as *const () as usize);
+        let own_prefix = own_mod.split('+').next().unwrap();
+        assert!(
+            located.iter().any(|s| s.starts_with(own_prefix)),
+            "expected caller frame in {own_prefix}, got {located:?}"
+        );
     }
 }

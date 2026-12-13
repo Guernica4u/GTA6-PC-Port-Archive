@@ -426,10 +426,10 @@ fn a_slot_shows_its_copy_until_the_smaller_one_is_there() {
     // One look decides nothing, two a second apart do.
     let made = || crate::resource::host_copy_if_made(texture);
     std::thread::sleep(std::time::Duration::from_millis(520));
-    crate::resource::shrink_held(u64::MAX);
+    crate::resource::shrink_held(u64::MAX, u128::MAX);
     assert_eq!(made(), Some(raw as usize));
     std::thread::sleep(std::time::Duration::from_millis(1_050));
-    crate::resource::shrink_held(u64::MAX);
+    crate::resource::shrink_held(u64::MAX, u128::MAX);
     assert_eq!(made(), None, "to be made again at the next use");
     assert_eq!(shows(), [true, true], "what they showed");
     assert_eq!(heap.neutral_census(), (0, 0, 0));
@@ -2224,8 +2224,8 @@ fn unpin_forgotten_title_slots_clears_released_and_preserves_live() {
     // Use unique synthetic resource addresses so parallel tests cannot collide.
     let res_dead: usize = 0xDEAD_0000_0001_1000;
     let res_live: usize = 0xDEAD_0000_0002_2000;
-    let [i_dead, gen_dead] = super::super::words_for(View::Shader(res_dead, None));
-    let [i_live, gen_live] = super::super::words_for(View::Shader(res_live, None));
+    let [i_dead, gen_dead] = super::super::words_for(&mut View::Shader(res_dead, None));
+    let [i_live, gen_live] = super::super::words_for(&mut View::Shader(res_live, None));
     let key_dead = u64::from(gen_dead) << 32 | u64::from(i_dead);
     let key_live = u64::from(gen_live) << 32 | u64::from(i_live);
 
@@ -2352,15 +2352,16 @@ fn make_listed_reuses_mirror_cache_and_constant_raw_uses_held() {
     desc[..10].copy_from_slice(&[39, 1, 5768, 0, 0, 0, 1024, 0, 1, 0]);
     desc[10] = addr as u32;
     desc[11] = (addr >> 32) as u32;
-    let [i, generation] = super::super::words_for(View::Placed(false, resource, desc));
+    let [i, generation] = super::super::words_for(&mut View::Placed(false, resource, desc));
     let words = [super::super::VIEW_TAG, i, generation];
     let key = u64::from(generation) << 32 | u64::from(i);
 
     let rec1 = 0x5A17_0001u64;
     let rec2 = 0x5A17_0002u64;
     let mut pending = PendingCopies::new();
+    let mut ctx = HostHeap::make_listed_ctx();
     let l1 = heap
-        .make_listed(rec1, words, base + 2, Some(&mut held), &mut pending)
+        .make_listed(rec1, words, base + 2, Some(&mut held), &mut pending, &mut ctx)
         .expect("make_listed on rec1");
     pending.flush();
     let ListedSlot::Mirror(kind1) = l1 else {
@@ -2376,7 +2377,7 @@ fn make_listed_reuses_mirror_cache_and_constant_raw_uses_held() {
 
     // Second distinct recording must reuse `MirrorCache` directly without touching `ListViews`.
     let l2 = heap
-        .make_listed(rec2, words, base + 3, Some(&mut held), &mut pending)
+        .make_listed(rec2, words, base + 3, Some(&mut held), &mut pending, &mut ctx)
         .expect("make_listed on rec2");
     pending.flush();
     let ListedSlot::Mirror(kind2) = l2 else {

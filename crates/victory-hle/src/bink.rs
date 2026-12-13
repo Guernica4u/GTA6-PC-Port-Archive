@@ -298,57 +298,69 @@ fn decide(i: usize, movie: *mut Movie) -> Action {
     if movie.is_null() {
         return Action::Forward;
     }
-    let mut movies = movies();
-    let movies = movies.get_or_insert_with(HashMap::new);
-    let seen = movies.entry(movie as usize).or_insert_with(|| {
-        // SAFETY: the title passes the handle the DLL opened; it points at
-        // the movie structure, which starts with `Movie`.
-        let m = unsafe { &*movie };
-        let looping = m.open_flags & WILL_LOOP != 0;
-        let mode = MODE.load(Ordering::Relaxed);
-        let under_limit = skip_limit(mode).is_none_or(|limit| SKIPPED_COUNT.load(Ordering::Relaxed) < limit);
-        // Looping ones only with `all`; non-looping ones only if 4K full-screen
-        // ([`skip_width`]: narrower 2560x1440 movies are in-game cutscenes and
-        // 1920x1080 ones are the world's TVs and phone calls). In `intro` mode,
-        // stop after the first skipped startup intro movie.
-        let skip = m.frames > 0
-            && under_limit
-            && if looping { mode == Mode::All as u8 } else { m.width >= skip_width() }
-            && in_skip_window();
-        if skip {
-            SKIPPED_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
-        tracing::info!(
-            width = m.width,
-            height = m.height,
-            frames = m.frames,
-            looping,
-            skip,
-            "Bink movie"
-        );
-        let phase = match (skip, skip_decodes_first()) {
-            (false, _) => Phase::Played,
-            (true, true) => Phase::First,
-            (true, false) => Phase::Settled,
+    let mut first_seen = None;
+    let mut warned_phase = None;
+    let action = {
+        let mut movies = movies();
+        let movies = movies.get_or_insert_with(HashMap::new);
+        let seen = movies.entry(movie as usize).or_insert_with(|| {
+            // SAFETY: the title passes the handle the DLL opened; it points at
+            // the movie structure, which starts with `Movie`.
+            let m = unsafe { &*movie };
+            let looping = m.open_flags & WILL_LOOP != 0;
+            let mode = MODE.load(Ordering::Relaxed);
+            let under_limit =
+                skip_limit(mode).is_none_or(|limit| SKIPPED_COUNT.load(Ordering::Relaxed) < limit);
+            // Looping ones only with `all`; non-looping ones only if 4K full-screen
+            // ([`skip_width`]: narrower 2560x1440 movies are in-game cutscenes and
+            // 1920x1080 ones are the world's TVs and phone calls). In `intro` mode,
+            // stop after the first skipped startup intro movie.
+            let skip = m.frames > 0
+                && under_limit
+                && if looping {
+                    mode == Mode::All as u8
+                } else {
+                    m.width >= skip_width()
+                }
+                && in_skip_window();
+            if skip {
+                SKIPPED_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+            first_seen = Some((m.width, m.height, m.frames, looping, skip));
+            let phase = match (skip, skip_decodes_first()) {
+                (false, _) => Phase::Played,
+                (true, true) => Phase::First,
+                (true, false) => Phase::Settled,
+            };
+            Seen { phase, calls: 0 }
+        });
+        let action = match (seen.phase, i) {
+            (Phase::Played, _) => Action::Forward,
+            // The first decode: synchronous, or an asynchronous one started.
+            (Phase::First, DO_FRAME | DO_FRAME_ASYNC | DO_FRAME_ASYNC_MULTI) => Action::Forward,
+            (Phase::Started, DO_FRAME_ASYNC_WAIT) => Action::Forward,
+            _ => Action::Skip,
         };
-        Seen { phase, calls: 0 }
-    });
-    let action = match (seen.phase, i) {
-        (Phase::Played, _) => Action::Forward,
-        // The first decode: synchronous, or an asynchronous one started.
-        (Phase::First, DO_FRAME | DO_FRAME_ASYNC | DO_FRAME_ASYNC_MULTI) => Action::Forward,
-        (Phase::Started, DO_FRAME_ASYNC_WAIT) => Action::Forward,
-        _ => Action::Skip,
-    };
-    if matches!(seen.phase, Phase::First | Phase::Started) && action == Action::Skip {
-        seen.calls += 1;
-        if seen.calls >= FIRST_CALLS {
-            tracing::warn!(phase = ?seen.phase, "Bink movie skipped without its first frame decoded: no decode was asked for");
-            seen.phase = Phase::Settled;
+        if matches!(seen.phase, Phase::First | Phase::Started) && action == Action::Skip {
+            seen.calls += 1;
+            if seen.calls >= FIRST_CALLS {
+                warned_phase = Some(seen.phase);
+                seen.phase = Phase::Settled;
+            }
         }
+        if seen.phase == Phase::Settled {
+            settle(movie);
+        }
+        action
+    };
+    if let Some((width, height, frames, looping, skip)) = first_seen {
+        tracing::info!(width, height, frames, looping, skip, "Bink movie");
     }
-    if seen.phase == Phase::Settled {
-        settle(movie);
+    if let Some(phase) = warned_phase {
+        tracing::warn!(
+            ?phase,
+            "Bink movie skipped without its first frame decoded: no decode was asked for"
+        );
     }
     action
 }
@@ -357,21 +369,29 @@ fn decide(i: usize, movie: *mut Movie) -> Action {
 /// whose first frame is decoded (`result` nonzero for an asynchronous
 /// wait: finished) is settled on its last frame.
 fn decoded(i: usize, movie: *mut Movie, result: usize) {
-    let mut movies = movies();
-    let Some(seen) = movies.as_mut().and_then(|m| m.get_mut(&(movie as usize))) else {
-        return;
-    };
-    let next = match (seen.phase, i) {
-        (Phase::First, DO_FRAME) => Phase::Settled,
-        (Phase::First, DO_FRAME_ASYNC | DO_FRAME_ASYNC_MULTI) => Phase::Started,
-        (Phase::Started, DO_FRAME_ASYNC_WAIT) if result != 0 => Phase::Settled,
-        (phase, _) => phase,
-    };
-    if next == Phase::Settled && seen.phase != Phase::Settled {
-        tracing::info!("Bink movie skipped: its first frame decoded, now on its last (VICTORY_SKIP_BINK_FIRST)");
-        settle(movie);
+    let mut logged_settled = false;
+    {
+        let mut movies = movies();
+        let Some(seen) = movies.as_mut().and_then(|m| m.get_mut(&(movie as usize))) else {
+            return;
+        };
+        let next = match (seen.phase, i) {
+            (Phase::First, DO_FRAME) => Phase::Settled,
+            (Phase::First, DO_FRAME_ASYNC | DO_FRAME_ASYNC_MULTI) => Phase::Started,
+            (Phase::Started, DO_FRAME_ASYNC_WAIT) if result != 0 => Phase::Settled,
+            (phase, _) => phase,
+        };
+        if next == Phase::Settled && seen.phase != Phase::Settled {
+            logged_settled = true;
+            settle(movie);
+        }
+        seen.phase = next;
     }
-    seen.phase = next;
+    if logged_settled {
+        tracing::info!(
+            "Bink movie skipped: its first frame decoded, now on its last (VICTORY_SKIP_BINK_FIRST)"
+        );
+    }
 }
 
 /// Puts a skipped `movie` on its last frame, where the title's own

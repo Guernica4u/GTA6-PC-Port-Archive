@@ -1,19 +1,21 @@
-//! Opt-in hand-compiled DXIL shader replacements chosen by the title program's
-//! hash (`VICTORY_SHADER_REPLACE=<dir>`, or an existing `shader-replace` folder
-//! beside the executable).
+//! Built-in and opt-in hand-compiled DXIL shader replacements chosen by the
+//! title program's hash (`VICTORY_SHADER_REPLACE=<dir>`, an existing
+//! `shader-replace` folder beside the executable, or built-in SMH compute
+//! HLSL overrides compiled at runtime via DXC unless
+//! `VICTORY_BUILTIN_SHADER_REPLACE=0`).
 //!
-//! When neither `VICTORY_SHADER_REPLACE` is set nor a local `shader-replace`
-//! folder exists, this module is a zero-overhead no-op.
+//! External files in `VICTORY_SHADER_REPLACE` or `<exe_dir>\shader-replace\`
+//! take precedence over built-in shaders.
 //!
-//! Each replacement file is named `<16 lower-case hex digits>.<stage>.dxil`
-//! where `<stage>` is `vertex`, `pixel`, `compute`, `mesh`, or `geometry`.
-//! Only the shader code (`HostShader::dxil`) is replaced: translation (or the
-//! shader cache) still provides the host root-signature and user-data
-//! interface, and the replacement's `PSV0` resource bindings are verified to be
-//! a subset of that interface before swapping. Containers with their own root
-//! signature (`RTS0`) or a mismatched stage are refused, and containers
-//! compiled without validation (`-Vd`, zero digest) have their DXBC MD5 digest
-//! populated automatically.
+//! Each override file is named `<16 lower-case hex digits>.<stage>.dxil` where
+//! `<stage>` is `vertex`, `pixel`, `compute`, `mesh`, or `geometry`. Only the
+//! shader code (`HostShader::dxil`) is replaced: translation (or the shader
+//! cache) still provides the host root-signature and user-data interface, and
+//! the replacement's `PSV0` resource bindings are verified to be a subset of
+//! that interface before swapping. Containers with their own root signature
+//! (`RTS0`) or a mismatched stage are refused, and containers compiled without
+//! validation (`-Vd`, zero digest) have their DXBC MD5 digest populated
+//! automatically.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -82,13 +84,126 @@ struct ReplaceFile {
     bindings: Vec<Binding>,
 }
 
+/// Embedded shared ABI definitions for built-in SMH HLSL overrides.
+const ABI_HLSLI: &str = include_str!("../../../shaders/replace/revictory_abi.hlsli");
+
+/// Built-in compute HLSL overrides compiled on demand with `dxcompiler.dll`.
+const BUILTIN_COMPUTE: [(&str, &str, &str); 9] = [
+    (
+        "4a05640ec16718ad",
+        "4a05640ec16718ad.compute.hlsl",
+        include_str!("../../../shaders/replace/4a05640ec16718ad.compute.hlsl"),
+    ),
+    (
+        "1ea7e2dbf731c8dc",
+        "1ea7e2dbf731c8dc.compute.hlsl",
+        include_str!("../../../shaders/replace/1ea7e2dbf731c8dc.compute.hlsl"),
+    ),
+    (
+        "4115dd63f99a09d7",
+        "4115dd63f99a09d7.compute.hlsl",
+        include_str!("../../../shaders/replace/4115dd63f99a09d7.compute.hlsl"),
+    ),
+    (
+        "889d32cc4e668148",
+        "889d32cc4e668148.compute.hlsl",
+        include_str!("../../../shaders/replace/889d32cc4e668148.compute.hlsl"),
+    ),
+    (
+        "fd46520032208bed",
+        "fd46520032208bed.compute.hlsl",
+        include_str!("../../../shaders/replace/fd46520032208bed.compute.hlsl"),
+    ),
+    (
+        "27eda70a9b51b1b7",
+        "27eda70a9b51b1b7.compute.hlsl",
+        include_str!("../../../shaders/replace/27eda70a9b51b1b7.compute.hlsl"),
+    ),
+    (
+        "2809db6c31de483d",
+        "2809db6c31de483d.compute.hlsl",
+        include_str!("../../../shaders/replace/2809db6c31de483d.compute.hlsl"),
+    ),
+    (
+        "488b12f581b37bfc",
+        "488b12f581b37bfc.compute.hlsl",
+        include_str!("../../../shaders/replace/488b12f581b37bfc.compute.hlsl"),
+    ),
+    (
+        "8dd8d739047fe557",
+        "8dd8d739047fe557.compute.hlsl",
+        include_str!("../../../shaders/replace/8dd8d739047fe557.compute.hlsl"),
+    ),
+];
+
 static FILES: OnceLock<HashMap<(String, &'static str), ReplaceFile>> = OnceLock::new();
+static BUILTINS: [OnceLock<Option<ReplaceFile>>; 9] = [const { OnceLock::new() }; 9];
 static REPLACED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+fn builtin_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_BUILTIN_SHADER_REPLACE")
+            .ok()
+            .is_none_or(|v| {
+                let t = v.trim();
+                !t.eq_ignore_ascii_case("0") && !t.eq_ignore_ascii_case("off")
+            })
+    })
+}
+
+fn builtin_lookup(hash: &str, stage: &str) -> Option<&'static ReplaceFile> {
+    if stage != "compute" || !builtin_enabled() {
+        return None;
+    }
+    let idx = BUILTIN_COMPUTE.iter().position(|&(h, _, _)| h == hash)?;
+    BUILTINS[idx]
+        .get_or_init(|| {
+            let (_, name, src) = BUILTIN_COMPUTE[idx];
+            let full = src.replace("#include \"revictory_abi.hlsli\"", ABI_HLSLI);
+            let bytes = crate::ambient::dxc::compile_replace_cs66(&full, name)?;
+            match parse_container(PathBuf::from(format!("<builtin>/{name}")), "compute", ShaderKind::Compute, bytes) {
+                Ok(file) => {
+                    tracing::info!(
+                        hash,
+                        file = %file.path.display(),
+                        bytes = file.bytes.len(),
+                        digest = if file.digest_set { "set" } else { "kept" },
+                        "built-in shader replacement compiled"
+                    );
+                    Some(file)
+                }
+                Err(why) => {
+                    REFUSED.fetch_add(1, Relaxed);
+                    tracing::warn!(
+                        hash,
+                        file = name,
+                        "built-in shader replacement refused: {why}; the translation is used"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
 
 /// Returns `(replaced_count, refused_count)` since process start.
 pub fn counts() -> (u64, u64) {
     (REPLACED.load(Relaxed), REFUSED.load(Relaxed))
+}
+
+/// Returns the host `Dispatch(x, 1, 1)` X-group divisor required when a built-in
+/// replacement packs multiple title threadgroups per wave.
+pub fn builtin_dispatch_x_divisor(hash: &str, stage: &str, applied: &Path) -> u32 {
+    if stage == "compute"
+        && hash == "1ea7e2dbf731c8dc"
+        && applied == Path::new("<builtin>/1ea7e2dbf731c8dc.compute.hlsl")
+    {
+        32
+    } else {
+        1
+    }
 }
 
 fn folder() -> Option<PathBuf> {
@@ -276,12 +391,14 @@ fn interface_summary(host: &HostShader) -> String {
 
 fn lookup(hash: &str, stage: &str) -> Option<&'static ReplaceFile> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    files()
+        .get(&(hash.to_owned(), stage))
+        .or_else(|| builtin_lookup(hash, stage))
 }
 
-/// Returns whether any validated DXIL override files are active.
+/// Returns whether any validated DXIL override files or built-in replacements are active.
 pub fn has_any() -> bool {
-    !files().is_empty()
+    !files().is_empty() || builtin_enabled()
 }
 
 /// Returns the replacement file's BLAKE3 digest if an active override exists
@@ -337,7 +454,7 @@ fn apply_file(file: &ReplaceFile, host: &mut HostShader) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use victory_shader::emit::{RayQueries, UserData};
+    use victory_shader::emit::{RayQueries, StaticSampler, UserData};
     use victory_shader::{HwStage, RootType};
 
     fn make_dxbc(parts: &[(&[u8; 4], &[u8])], zero_digest: bool) -> Vec<u8> {
@@ -468,6 +585,82 @@ mod tests {
         let mut host = sample_host();
         assert!(apply_file(&file, &mut host).is_err());
         assert_eq!(host.dxil, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn builtin_smh_shaders_compile_and_validate() {
+        // Skip cleanly if `VICTORY_DXC=0` or `dxcompiler.dll` is unavailable on the host.
+        if crate::ambient::dxc::compile_replace_cs66("[numthreads(1, 1, 1)] void main() {}", "probe").is_none() {
+            return;
+        }
+        let mut host = HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![
+                UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+                UserData { index: 5, slot: 1, root: RootType::Constants, dword: 0 },
+                UserData { index: 8, slot: 1, root: RootType::Constants, dword: 3 },
+            ],
+            samplers: Vec::new(),
+            static_samplers: vec![StaticSampler::from_words([0, 0, 0, 0])],
+            root_cbvs: Vec::new(),
+            root_srvs: vec![255],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            ray_queries: RayQueries::default(),
+        };
+        assert_eq!(host.user_data_dwords(), 12);
+        for &(hash, _, _) in &BUILTIN_COMPUTE {
+            let file = builtin_lookup(hash, "compute")
+                .unwrap_or_else(|| panic!("built-in SMH shader {hash} failed to compile/validate"));
+            assert!(!file.bytes.is_empty(), "{hash} produced empty DXIL");
+            assert!(
+                file.bindings.iter().all(|b| {
+                    (b.kind == 2 && b.space == USER_DATA_SPACE && b.lower == 0 && b.upper == 0)
+                        || (b.kind == 1 && b.space == SAMPLER_SPACE && b.lower == 0 && b.upper == 0)
+                }),
+                "{hash} bound unexpected resources: {:?}",
+                file.bindings
+            );
+            apply_file(file, &mut host).unwrap_or_else(|e| panic!("{hash} apply_file failed: {e}"));
+            assert_eq!(host.dxil, file.bytes);
+        }
+    }
+
+    #[test]
+    fn builtin_dispatch_x_divisor_only_matches_builtin_1ea7() {
+        assert_eq!(
+            builtin_dispatch_x_divisor(
+                "1ea7e2dbf731c8dc",
+                "compute",
+                Path::new("<builtin>/1ea7e2dbf731c8dc.compute.hlsl")
+            ),
+            32
+        );
+        assert_eq!(
+            builtin_dispatch_x_divisor(
+                "1ea7e2dbf731c8dc",
+                "compute",
+                Path::new("C:/custom/1ea7e2dbf731c8dc.compute.dxil")
+            ),
+            1
+        );
+        assert_eq!(
+            builtin_dispatch_x_divisor(
+                "4a05640ec16718ad",
+                "compute",
+                Path::new("<builtin>/4a05640ec16718ad.compute.hlsl")
+            ),
+            1
+        );
+        assert_eq!(
+            builtin_dispatch_x_divisor(
+                "1ea7e2dbf731c8dc",
+                "pixel",
+                Path::new("<builtin>/1ea7e2dbf731c8dc.compute.hlsl")
+            ),
+            1
+        );
     }
 }
 

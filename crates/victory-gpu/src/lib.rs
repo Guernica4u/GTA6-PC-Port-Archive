@@ -47,6 +47,8 @@ mod flashrec;
 mod bake;
 #[cfg(windows)]
 mod cores;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod diag_state;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -162,7 +164,7 @@ pub mod recomp_mem;
 mod texback;
 
 #[cfg(windows)]
-pub use cores::{title_named_processors, title_names_processors};
+pub use cores::{keep_on_other_cores, other_cpus_count, title_named_processors, title_names_processors};
 #[cfg(windows)]
 pub use host::on_failure;
 
@@ -204,6 +206,75 @@ pub fn frames_begun() -> u64 {
     frame::current()
 }
 
+/// Whether `VICTORY_PANEL_LOG=1` hitch logging is enabled (single relaxed load).
+#[inline]
+pub fn panel_log_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        host::panel::log_hitches_on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cold]
+fn log_stall_pair(op: &'static str, elapsed: std::time::Duration, arg1: usize, arg2: usize) {
+    #[cfg(windows)]
+    {
+        // SAFETY: plain GetCurrentThreadId query.
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        tracing::warn!(
+            op,
+            frame = frames_begun(),
+            ms = format_args!("{:.2}", elapsed.as_secs_f64() * 1e3),
+            tid,
+            arg1,
+            arg2,
+            "STALL_CALL"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (op, elapsed, arg1, arg2);
+    }
+}
+
+/// Lightweight RAII stall probe gated on [`panel_log_enabled`] (`VICTORY_PANEL_LOG=1`).
+/// Zero allocation and zero timer cost when disabled.
+pub struct StallProbe {
+    op: &'static str,
+    began: Option<std::time::Instant>,
+    arg1: usize,
+    arg2: usize,
+}
+
+impl StallProbe {
+    /// Starts timing `op` when `VICTORY_PANEL_LOG=1` is active.
+    #[inline]
+    pub fn begin(op: &'static str, arg1: usize, arg2: usize) -> Self {
+        Self {
+            op,
+            began: panel_log_enabled().then(std::time::Instant::now),
+            arg1,
+            arg2,
+        }
+    }
+}
+
+impl Drop for StallProbe {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(began) = self.began {
+            let elapsed = began.elapsed();
+            if elapsed >= std::time::Duration::from_millis(3) {
+                log_stall_pair(self.op, elapsed, self.arg1, self.arg2);
+            }
+        }
+    }
+}
+
 /// Begins collecting per-frame deltas (in ms) for automated benchmarks.
 pub fn bench_sample_begin() {
     frame::bench_sample_begin();
@@ -225,13 +296,37 @@ pub use soft::{
     Coming, SOFT_BATCH_ABORTED, SoftHooks, soft_abort_on_coming, soft_counts, soft_pages_level,
     soft_told, title_memory_asking, title_memory_coming,
     title_memory_coming_raced, title_memory_leaving, title_memory_soft, title_memory_soft_batch,
-    title_memory_soft_clear_bit, title_memory_soft_mapped, title_memory_soft_shown, title_memory_there,
+    title_memory_soft_batch_for_remap, title_memory_soft_clear_bit, title_memory_soft_mapped,
+    title_memory_soft_mapped_access, title_memory_soft_shown,
+    title_memory_soft_shown_batch, title_memory_soft_shown_batch_stamped, title_memory_there,
     title_memory_unchanged, use_soft_pages, use_soft_pages_batch, use_soft_pages_visit,
 };
 /// DirectStorage's bytes are at an address the title sees them at (counts,
 /// diagnostics builds: `late`).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use late::landed as title_memory_landed;
+#[cfg(windows)]
+pub fn watch_vp_active() -> bool {
+    watch::vp_active()
+}
+#[cfg(not(windows))]
+pub fn watch_vp_active() -> bool {
+    false
+}
+#[cfg(windows)]
+pub fn register_vp_done_wake(f: fn()) {
+    watch::register_vp_done_wake(f);
+}
+#[cfg(not(windows))]
+pub fn register_vp_done_wake(_f: fn()) {}
+#[cfg(windows)]
+pub fn is_address_mapped_view(addr: usize) -> Option<bool> {
+    watch::is_address_mapped_view(addr)
+}
+#[cfg(not(windows))]
+pub fn is_address_mapped_view(_addr: usize) -> Option<bool> {
+    None
+}
 #[cfg(windows)]
 pub use safecopy::read_bytes as safe_read_bytes;
 #[cfg(windows)]
@@ -243,6 +338,7 @@ pub use watch::{
     kernel_writing, pages_written_beside, title_memory_allocated, title_memory_freed, title_memory_reading,
     title_memory_reading_of, title_memory_remapped, title_memory_remapping, title_memory_remapping_of,
     title_memory_remapping_of_ranges, title_memory_soft_remapped_batch, title_memory_splitting,
+    title_memory_left_absent, title_memory_note_changing,
     title_memory_unmapping, title_memory_watched, title_memory_written, title_memory_gpu_only,
     title_memory_streamed, title_memory_write_combined, writing as kernel_will_write,
 };

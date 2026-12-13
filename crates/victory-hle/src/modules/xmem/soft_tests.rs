@@ -309,7 +309,7 @@ fn scattered_maps_are_made_when_touched() {
     assert_eq!(unsafe { word(cpu + PAGE).read_volatile() }, 41);
     assert_eq!(mapped_at(cpu + PAGE), Some(true));
     assert_eq!(state(cpu), MEM_RESERVE, "only the page touched");
-    assert!(map_now(cpu + PAGE), "mapped already");
+    assert!(map_now(cpu + PAGE, false), "mapped already");
     // Writes into the pages are told at these addresses.
     assert_eq!(shown_at(&pages[1..2], 0, 8), [(cpu + PAGE, 8)]);
     assert_eq!(shown_at(&pages[..1], 0, 8), [(cpu, 8)]);
@@ -830,7 +830,7 @@ fn a_view_that_cannot_be_unmapped_is_untouchable_and_tried_again() {
     assert!(within(|| title.is_finished()), "waits for what never goes");
     title.join().unwrap();
     assert_eq!(mapped_at(cpu), Some(false));
-    assert!(!map_now(cpu), "over the old view");
+    assert!(!map_now(cpu, false), "over the old view");
     assert_eq!(protection(cpu), PAGE_NOACCESS);
     // It can be unmapped again: by who touches the page.
     refuse(cpu, 0);
@@ -841,7 +841,7 @@ fn a_view_that_cannot_be_unmapped_is_untouchable_and_tried_again() {
     assert_eq!(touch(heap), 91);
     refuse(heap, u32::MAX);
     assert_eq!(copies(&[(heap as u64, 0, PAGE as u64)]), Some(true));
-    assert_eq!(protection(heap), PAGE_NOACCESS);
+    assert!(within(|| protection(heap) == PAGE_NOACCESS));
     refuse(heap, 0);
     assert_eq!(copies(&[(heap as u64, cpu as u64, PAGE as u64)]), Some(true));
     assert_eq!(touch(heap), 91);
@@ -1222,4 +1222,124 @@ fn the_titles_maps_into_its_pool_are_mapped_when_touched() {
     assert_eq!(through_table(pool), Some(9));
     assert!(title_maps(&[(pool, 0)]));
     assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+}
+
+#[test]
+fn pages_behind_for_dstorage_writes_mapped_and_unmapped_soft_pages() {
+    if off() {
+        return;
+    }
+    let _alone = alone();
+    let _aside = Aside::of(2);
+    let pages = allocate(2);
+    let cpu = reserve(2);
+    scatter(cpu, &pages);
+    let (at, len) = (cpu + 0x80, PAGE + 256);
+    // Touch only the first page so `e.mapped == true` on page 0 and `false` on page 1.
+    // SAFETY: table shows cpu; fault maps the first page.
+    let _ = unsafe { word(cpu).read_volatile() };
+    assert_eq!(mapped_at(cpu), Some(true));
+    assert_eq!(mapped_at(cpu + PAGE), Some(false));
+    assert!(behind_now(at, len).is_none());
+
+    let behind = behind_for_dstorage_now(at, len).expect("dstorage helper accepts mapped soft pages");
+    let wrote = behind.write(|out: &mut [u8]| {
+        out.fill(0x5A);
+        Ok::<usize, ()>(out.len())
+    });
+    assert_eq!(wrote, Some(Ok(())));
+    assert!(behind.still());
+    // SAFETY: mapped view reflects section write coherently without unguarding.
+    assert_eq!(unsafe { *(at as *const u8) }, 0x5A);
+    assert_eq!(through_table(cpu + PAGE), Some(u64::from_le_bytes([0x5A; 8])));
+
+    let _ = super::super::TOLD.take();
+    scatter(cpu, &[0; 2]);
+    settled();
+    assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+}
+
+#[test]
+fn coalesce_views_batch_merges_contiguous_section_runs_and_splits_gaps() {
+    use super::super::Section;
+    let sec_a = std::sync::Arc::new(Section {
+        handle: 0x111usize as _,
+        pages: 10,
+        window: std::sync::OnceLock::new(),
+        committed: Box::new([]),
+    });
+    let sec_b = std::sync::Arc::new(Section {
+        handle: 0x222usize as _,
+        pages: 10,
+        window: std::sync::OnceLock::new(),
+        committed: Box::new([]),
+    });
+    // Leak one ref of each dummy section so `Section::drop` never calls `CloseHandle` on fake OS handles.
+    let _ = std::sync::Arc::into_raw(sec_a.clone());
+    let _ = std::sync::Arc::into_raw(sec_b.clone());
+    let mk = |sec: &std::sync::Arc<Section>, idx: usize| {
+        Some(Slice { section: sec.clone(), index: idx })
+    };
+    let changed = vec![
+        (0x10_0000, None, mk(&sec_a, 4)),
+        (0x11_0000, None, mk(&sec_a, 5)),
+        (0x12_0000, None, mk(&sec_a, 7)), // discontiguous page index
+        (0x13_0000, None, None),          // removal ignored
+        (0x14_0000, None, mk(&sec_a, 8)), // address gap vs 0x12_0000
+        (0x15_0000, None, mk(&sec_b, 9)), // different section
+    ];
+    let got = coalesce_views_batch(&changed);
+    assert_eq!(
+        got,
+        vec![
+            (0x10_0000, 2 * PAGE, 0x111, (4 * PAGE) as u64),
+            (0x12_0000, PAGE, 0x111, (7 * PAGE) as u64),
+            (0x14_0000, PAGE, 0x111, (8 * PAGE) as u64),
+            (0x15_0000, PAGE, 0x222, (9 * PAGE) as u64),
+        ]
+    );
+}
+
+#[test]
+fn told_mapped_batch_waits_only_for_matching_active_mapping_slice_and_wakes() {
+    use super::super::Section;
+    let sec_busy = std::sync::Arc::new(Section {
+        handle: std::ptr::null_mut(),
+        pages: 8,
+        window: std::sync::OnceLock::new(),
+        committed: Box::new([]),
+    });
+    let sec_other = std::sync::Arc::new(Section {
+        handle: std::ptr::null_mut(),
+        pages: 8,
+        window: std::sync::OnceLock::new(),
+        committed: Box::new([]),
+    });
+    let slice_busy = Slice { section: sec_busy.clone(), index: 2 };
+    let slice_other = Slice { section: sec_other.clone(), index: 3 };
+
+    let active = MappingActiveGuard::enter(
+        std::sync::Arc::as_ptr(&sec_busy) as usize,
+        2,
+        0x20_0000,
+    );
+
+    // Disjoint slice returns immediately even while `MAPPING_NOW != 0`.
+    let disjoint = vec![(0x30_0000, None, Some(slice_other))];
+    told_mapped_batch(&disjoint);
+
+    // Matching `(section, index)` parks on `MAPPING_ACTIVE` Condvar and wakes on drop.
+    let matching = vec![(0x40_0000, None, Some(slice_busy))];
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started_tx = started.clone();
+    let handle = std::thread::spawn(move || {
+        started_tx.store(true, Ordering::Release);
+        told_mapped_batch(&matching);
+    });
+    while !started.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    drop(active);
+    handle.join().unwrap();
 }

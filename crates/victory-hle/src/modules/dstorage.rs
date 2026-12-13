@@ -940,17 +940,21 @@ fn workers() -> usize {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .unwrap_or_else(|| {
+            victory_gpu::other_cpus_count()
+                .map(|n| n.saturating_sub(4).max(4))
+                .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        })
 }
 
-/// Whether the workers run below normal priority (`VICTORY_DSTORAGE_PRIORITY=below`).
+/// Whether the workers run below normal priority (`VICTORY_DSTORAGE_PRIORITY=normal` opts out).
 /// The console inflates in hardware beside the CPU; here a worker per
 /// processor inflating zlib at world entry (4 GB in ten seconds, 14-20 ms a
 /// request) took the processors from the title's own threads. Below normal
 /// they still take every processor the title leaves idle.
 fn workers_below() -> bool {
     static BELOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *BELOW.get_or_init(|| std::env::var("VICTORY_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim() == "below"))
+    *BELOW.get_or_init(|| std::env::var("VICTORY_DSTORAGE_PRIORITY").ok().is_none_or(|v| v.trim() != "normal"))
 }
 
 /// `VICTORY_DSTORAGE_ORDER`: in which order the workers start the reads of
@@ -1036,6 +1040,7 @@ fn cost(request: &Request) -> u64 {
 }
 
 fn work(scheduler: &'static Scheduler) {
+    victory_gpu::keep_on_other_cores("dstorage");
     if workers_below() {
         // SAFETY: this thread's own priority.
         unsafe {
@@ -1787,10 +1792,13 @@ fn queue(this: QueueRef, command: Command) {
             wake(scheduler, added);
             continue;
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        {
+            let _stall = victory_gpu::StallProbe::begin("dstorage_queue_wait", id as usize, lane.capacity);
+            lanes = scheduler
+                .finished
+                .wait(lanes)
+                .unwrap_or_else(|e| e.into_inner());
+        }
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -2161,8 +2169,8 @@ fn into_destination(
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
         // Into the pages behind the address, if they are the table of streamed
-        // pages' and mapped nowhere there (`VICTORY_SOFT_WRITE_PAGES`).
-        if let Some(behind) = super::xmem::pages_behind(request.destination as usize, len) {
+        // pages' (`VICTORY_SOFT_WRITE_PAGES`), avoiding `kernel_writing` unguarding.
+        if let Some(behind) = super::xmem::pages_behind_for_dstorage(request.destination as usize, len) {
             match behind.write(&mut fill) {
                 Some(filled) if filled.is_err() || behind.still() => return filled,
                 Some(_) => {}

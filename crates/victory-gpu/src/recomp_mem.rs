@@ -34,6 +34,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(1);
 const BUCKETS: usize = 256;
 const BUCKET_SHIFT: u32 = 20;
 static BUCKET_GEN: [AtomicU64; BUCKETS] = [const { AtomicU64::new(1) }; BUCKETS];
+static ALL_BUCKETS_GEN: AtomicU64 = AtomicU64::new(1);
 /// Per-1-MiB VA bucket count of live page-isolated `cpu_access == 0` allocations
 /// whose `synced == true`. Lets `is_gpu_only_range_synced` fast-return `false`
 /// in one relaxed load for buckets with no synced sub-allocations.
@@ -63,6 +64,7 @@ fn bump_buckets(start: u64, end: u64) {
     for_each_bucket(start, end, |b| {
         BUCKET_GEN[b].fetch_add(1, Release);
     });
+    ALL_BUCKETS_GEN.fetch_add(1, Release);
 }
 
 #[inline]
@@ -77,9 +79,10 @@ fn adjust_synced_buckets(start: u64, end: u64, add: bool) {
 }
 
 /// Returns a monotonic generation token covering all 1 MiB buckets of
-/// `[start, start + len)` (up to 8 MiB), or `None` if wider than 8 buckets.
-/// Since each bucket counter only ever increases, their wrapping sum strictly
-/// changes whenever any touched bucket changes.
+/// `[start, start + len)` (up to 8 MiB), or a global bucket generation token
+/// (`ALL_BUCKETS_GEN`) if wider than 8 buckets. Since each bucket counter only
+/// ever increases, their wrapping sum strictly changes whenever any touched
+/// bucket changes.
 #[inline(always)]
 pub(crate) fn range_bucket_gen(start: u64, len: u64) -> Option<u64> {
     if len == 0 {
@@ -93,7 +96,7 @@ pub(crate) fn range_bucket_gen(start: u64, len: u64) -> Option<u64> {
         return Some(BUCKET_GEN[(b0 as usize) & (BUCKETS - 1)].load(Acquire));
     }
     if count > 8 {
-        return None;
+        return Some(ALL_BUCKETS_GEN.load(Acquire));
     }
     let mut sum = 0u64;
     for k in 0..count {
@@ -174,6 +177,7 @@ pub fn set_mode(mode: u8) {
     for b in &BUCKET_GEN {
         b.fetch_add(1, Release);
     }
+    ALL_BUCKETS_GEN.fetch_add(1, Release);
 }
 
 /// Returns the active classification mode.
@@ -753,6 +757,7 @@ mod tests {
         for b in &BUCKET_GEN {
             b.fetch_add(1, Release);
         }
+        ALL_BUCKETS_GEN.fetch_add(1, Release);
         ANY.store(false, Release);
         MODE.store(mode, Release);
         GENERATION.fetch_add(1, Release);
@@ -877,5 +882,22 @@ mod tests {
         // Freeing alloc 2 invalidates it immediately.
         on_free(0xd7000_4000);
         assert!(!is_gpu_only_range_synced(0xd7000_4000, 0x4000));
+    }
+
+    #[test]
+    fn range_bucket_gen_covers_wide_buffers_over_8_mib() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset(1);
+        let base = 0xd9000_0000u64;
+        let g0 = range_bucket_gen(base, 16 << 20);
+        assert!(g0.is_some());
+        on_alloc(base, 16 << 20, 0, 1);
+        let g1 = range_bucket_gen(base, 16 << 20);
+        assert!(g1.is_some());
+        assert_ne!(g0, g1);
+        on_free(base);
+        let g2 = range_bucket_gen(base, 16 << 20);
+        assert!(g2.is_some());
+        assert_ne!(g1, g2);
     }
 }

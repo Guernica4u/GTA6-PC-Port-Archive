@@ -25,9 +25,28 @@ const GRANULE: usize = 64 << 10;
 /// on; `0`: `std::alloc::System`). Decided once, at the first allocation.
 static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+#[cfg(windows)]
+const MI_OPTION_PURGE_DECOMMITS: std::ffi::c_int = 5;
+#[cfg(windows)]
+const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn mi_malloc(size: usize) -> *mut std::ffi::c_void;
+    fn mi_zalloc(size: usize) -> *mut std::ffi::c_void;
+    fn mi_realloc(p: *mut std::ffi::c_void, newsize: usize) -> *mut std::ffi::c_void;
+    fn mi_free(p: *mut std::ffi::c_void);
+    fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+}
+
+#[inline]
+const fn naturally_aligned(layout: Layout) -> bool {
+    layout.align() <= std::mem::size_of::<usize>()
+}
+
 fn state() -> u8 {
-    use std::sync::atomic::Ordering::Relaxed;
-    let state = ON.load(Relaxed);
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let state = ON.load(Acquire);
     if state & 1 != 0 {
         return state;
     }
@@ -40,10 +59,21 @@ fn state() -> u8 {
     }
     if !switched_off("VICTORY_MIMALLOC") {
         decided |= 8;
+        #[cfg(windows)]
+        if !switched_on("VICTORY_MIMALLOC_PURGE") {
+            // Keep committed mimalloc segments warm across bursts instead of decommitting
+            // back to Windows via `VirtualFree` on every frame-transient purge tick.
+            // SAFETY: valid constant option IDs and values for `libmimalloc-sys`.
+            unsafe {
+                mi_option_set(MI_OPTION_PURGE_DECOMMITS, 0);
+                mi_option_set(MI_OPTION_PURGE_DELAY, -1);
+            }
+        }
     }
-    // The first reader decides; every later call sees that.
-    let _ = ON.compare_exchange(0, decided, Relaxed, Relaxed);
-    ON.load(Relaxed)
+    // The first reader decides; every later call sees that (and Release/Acquire
+    // publishes the one-time mimalloc option setup above).
+    let _ = ON.compare_exchange(0, decided, Release, Relaxed);
+    ON.load(Acquire)
 }
 
 fn on() -> bool {
@@ -71,9 +101,9 @@ fn keeping() -> bool {
     state() & 4 != 0
 }
 
-/// `name=0` in the environment, read without allocating.
+/// `name=<expected>` in the environment, read without allocating.
 #[cfg(windows)]
-fn switched_off(name: &str) -> bool {
+fn env_is(name: &str, expected: u8) -> bool {
     use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
     // (Terminated: one zero more than the name's units.)
     let mut wide = [0u16; 64];
@@ -83,12 +113,29 @@ fn switched_off(name: &str) -> bool {
     let mut value = [0u16; 8];
     // SAFETY: a terminated name and a buffer of the size given.
     let n = unsafe { GetEnvironmentVariableW(wide.as_ptr(), value.as_mut_ptr(), value.len() as u32) };
-    n == 1 && value[0] == u16::from(b'0')
+    n == 1 && value[0] == u16::from(expected)
+}
+
+/// `name=0` in the environment, read without allocating.
+#[cfg(windows)]
+fn switched_off(name: &str) -> bool {
+    env_is(name, b'0')
+}
+
+/// `name=1` in the environment, read without allocating.
+#[cfg(windows)]
+fn switched_on(name: &str) -> bool {
+    env_is(name, b'1')
 }
 
 #[cfg(not(windows))]
 fn switched_off(_: &str) -> bool {
     true
+}
+
+#[cfg(not(windows))]
+fn switched_on(_: &str) -> bool {
+    false
 }
 
 /// The size a block of `size` bytes (at least [`BIG`]) is made at: rounded
@@ -188,8 +235,17 @@ fn direct(layout: &Layout) -> bool {
 unsafe fn backing_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
     #[cfg(windows)]
     if use_mimalloc() {
-        // SAFETY: the caller's contract, passed on.
-        return unsafe { if zeroed { MiMalloc.alloc_zeroed(layout) } else { MiMalloc.alloc(layout) } };
+        // SAFETY: the caller's contract, passed on; pointers for `align <= usize`
+        // come naturally aligned without calling `mi_malloc_aligned`.
+        return unsafe {
+            if naturally_aligned(layout) {
+                if zeroed { mi_zalloc(layout.size()).cast() } else { mi_malloc(layout.size()).cast() }
+            } else if zeroed {
+                MiMalloc.alloc_zeroed(layout)
+            } else {
+                MiMalloc.alloc(layout)
+            }
+        };
     }
     // SAFETY: the caller's contract, passed on.
     unsafe { if zeroed { System.alloc_zeroed(layout) } else { System.alloc(layout) } }
@@ -199,8 +255,10 @@ unsafe fn backing_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
 unsafe fn backing_dealloc(at: *mut u8, layout: Layout) {
     #[cfg(windows)]
     if use_mimalloc() {
-        // SAFETY: the caller's contract, passed on.
-        unsafe { MiMalloc.dealloc(at, layout) };
+        // SAFETY: the caller's contract, passed on; `mi_free` handles both
+        // regular and aligned mimalloc pointers without layout checks.
+        let _ = layout;
+        unsafe { mi_free(at.cast()) };
         return;
     }
     // SAFETY: the caller's contract, passed on.
@@ -211,8 +269,14 @@ unsafe fn backing_dealloc(at: *mut u8, layout: Layout) {
 unsafe fn backing_realloc(at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
     #[cfg(windows)]
     if use_mimalloc() {
-        // SAFETY: the caller's contract, passed on.
-        return unsafe { MiMalloc.realloc(at, layout, size) };
+        // SAFETY: the caller's contract, passed on; `realloc` preserves `layout.align()`.
+        return unsafe {
+            if naturally_aligned(layout) {
+                mi_realloc(at.cast(), size).cast()
+            } else {
+                MiMalloc.realloc(at, layout, size)
+            }
+        };
     }
     // SAFETY: the caller's contract, passed on.
     unsafe { System.realloc(at, layout, size) }
@@ -386,6 +450,32 @@ mod tests {
             let zeroed = alloc(Layout::from_size_align(BIG, 4096).unwrap(), true);
             assert!((0..BIG).step_by(4093).all(|i| *zeroed.add(i) == 0));
             dealloc(zeroed, Layout::from_size_align(BIG, 4096).unwrap());
+        }
+    }
+
+    #[test]
+    fn mimalloc_natural_alignment_and_realloc_work_across_medium_sizes() {
+        for align in [1usize, 4, 8, 16] {
+            for &size in &[24usize, 1536, 3072, 12288, 65536 + 1024, 384 * 1024] {
+                let layout = Layout::from_size_align(size, align).unwrap();
+                // SAFETY: non-zero valid layouts; each allocation is tracked to `dealloc`.
+                unsafe {
+                    let p = alloc(layout, true);
+                    assert!(!p.is_null());
+                    assert_eq!((p as usize) % align, 0, "align={align} size={size}");
+                    assert_eq!(*p, 0);
+                    assert_eq!(*p.add(size - 1), 0);
+                    *p = 0x5c;
+                    *p.add(size - 1) = 0xa3;
+                    let grown_size = size + 768;
+                    let grown = realloc(p, layout, grown_size);
+                    assert!(!grown.is_null());
+                    assert_eq!((grown as usize) % align, 0, "realloc align={align} size={grown_size}");
+                    assert_eq!(*grown, 0x5c);
+                    assert_eq!(*grown.add(size - 1), 0xa3);
+                    dealloc(grown, Layout::from_size_align(grown_size, align).unwrap());
+                }
+            }
         }
     }
 }

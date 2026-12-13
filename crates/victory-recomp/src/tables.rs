@@ -153,7 +153,7 @@ fn init_seen_for(start: u64, len: u64) -> *const AtomicU64 {
 
 /// Snapshot of the adopted descriptor heap loaded once per table fill.
 #[derive(Clone, Copy)]
-struct HeapView {
+pub(crate) struct HeapView {
     start: u64,
     len: u64,
     slots: *const AtomicU8,
@@ -188,10 +188,19 @@ fn load_heap_view(skip_same: bool) -> Option<HeapView> {
     Some(HeapView { start, len, slots, chunks, seen })
 }
 
+/// Loads `SKIP_SAME` and the current [`HeapView`] snapshot once for a whole
+/// descriptor-table bind batch (covering up to 4 root tables).
+#[inline(always)]
+pub(crate) fn load_heap_for_bind() -> (bool, Option<HeapView>) {
+    let skip_same = SKIP_SAME.load(Relaxed);
+    (skip_same, load_heap_view(skip_same))
+}
+
 // ---------------------------------------------------------------------------
 // Zero-TLS cache-line-padded sharded telemetry (no `LocalKey::try_with` or
 // cross-core cache-line bouncing on render threads).
 
+#[cfg(any(test, feature = "diagnostics"))]
 #[repr(align(64))]
 struct TableShard {
     gfx_tables: AtomicU64,
@@ -202,6 +211,7 @@ struct TableShard {
     cbv_marks_elided: AtomicU64,
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 impl TableShard {
     #[allow(clippy::declare_interior_mutable_const)]
     const ZERO: Self = Self {
@@ -214,8 +224,10 @@ impl TableShard {
     };
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 static SHARDS: [TableShard; 16] = [TableShard::ZERO; 16];
 
+#[cfg(any(test, feature = "diagnostics"))]
 #[inline(always)]
 fn shard() -> &'static TableShard {
     let stack_probe = 0u8;
@@ -225,43 +237,55 @@ fn shard() -> &'static TableShard {
 
 #[inline(always)]
 fn record_local(gfx: u64, cmp: u64, persistent: u64, written: u64, skipped: u64, cbv_elided: u64) {
-    let s = shard();
-    if gfx != 0 {
-        s.gfx_tables.fetch_add(gfx, Relaxed);
+    #[cfg(any(test, feature = "diagnostics"))]
+    {
+        let s = shard();
+        if gfx != 0 {
+            s.gfx_tables.fetch_add(gfx, Relaxed);
+        }
+        if cmp != 0 {
+            s.cmp_tables.fetch_add(cmp, Relaxed);
+        }
+        if persistent != 0 {
+            s.persistent_copies.fetch_add(persistent, Relaxed);
+        }
+        if written != 0 {
+            s.written.fetch_add(written, Relaxed);
+        }
+        if skipped != 0 {
+            s.skipped_same.fetch_add(skipped, Relaxed);
+        }
+        if cbv_elided != 0 {
+            s.cbv_marks_elided.fetch_add(cbv_elided, Relaxed);
+        }
     }
-    if cmp != 0 {
-        s.cmp_tables.fetch_add(cmp, Relaxed);
-    }
-    if persistent != 0 {
-        s.persistent_copies.fetch_add(persistent, Relaxed);
-    }
-    if written != 0 {
-        s.written.fetch_add(written, Relaxed);
-    }
-    if skipped != 0 {
-        s.skipped_same.fetch_add(skipped, Relaxed);
-    }
-    if cbv_elided != 0 {
-        s.cbv_marks_elided.fetch_add(cbv_elided, Relaxed);
-    }
+    #[cfg(not(any(test, feature = "diagnostics")))]
+    let _ = (gfx, cmp, persistent, written, skipped, cbv_elided);
 }
 
 pub(crate) fn table_stats() -> (u64, u64, u64, u64, u64, u64) {
-    let mut gfx = 0;
-    let mut cmp = 0;
-    let mut persistent = 0;
-    let mut written = 0;
-    let mut skipped = 0;
-    let mut cbv_elided = 0;
-    for s in &SHARDS {
-        gfx += s.gfx_tables.load(Relaxed);
-        cmp += s.cmp_tables.load(Relaxed);
-        persistent += s.persistent_copies.load(Relaxed);
-        written += s.written.load(Relaxed);
-        skipped += s.skipped_same.load(Relaxed);
-        cbv_elided += s.cbv_marks_elided.load(Relaxed);
+    #[cfg(any(test, feature = "diagnostics"))]
+    {
+        let mut gfx = 0;
+        let mut cmp = 0;
+        let mut persistent = 0;
+        let mut written = 0;
+        let mut skipped = 0;
+        let mut cbv_elided = 0;
+        for s in &SHARDS {
+            gfx += s.gfx_tables.load(Relaxed);
+            cmp += s.cmp_tables.load(Relaxed);
+            persistent += s.persistent_copies.load(Relaxed);
+            written += s.written.load(Relaxed);
+            skipped += s.skipped_same.load(Relaxed);
+            cbv_elided += s.cbv_marks_elided.load(Relaxed);
+        }
+        (gfx, cmp, persistent, written, skipped, cbv_elided)
     }
-    (gfx, cmp, persistent, written, skipped, cbv_elided)
+    #[cfg(not(any(test, feature = "diagnostics")))]
+    {
+        (0, 0, 0, 0, 0, 0)
+    }
 }
 
 /// `victory_gpu::descriptor::VIEW_TAG` (`b"vVIE"` in little-endian dword 0).
@@ -280,24 +304,32 @@ fn is_inline_cbv(rec: [u64; 4]) -> bool {
 /// `chunks`) because `descriptor::sync_heaps` never mirrors CBVs and every
 /// draw reads CBV words directly from title memory.
 ///
+/// When `SKIP_SAME` is `false` and `new_rec` is not an inline CBV, skips reading
+/// `dst`. When `MARK_CHUNK` is `false`, caller coalesces unconditional
+/// `chunks[c].store(1, Release)` across touched 128-slot chunks.
+///
 /// Returns `(written, mark_elided)`.
 ///
 /// # Safety
 /// Same invariants as [`write_32_in_heap`].
 #[inline(always)]
-unsafe fn write_32_cbv_in_heap(dst: *mut u8, src: *const u8, heap: HeapView) -> (bool, bool) {
+unsafe fn write_32_cbv_in_heap<const SKIP_SAME: bool, const MARK_CHUNK: bool>(
+    dst: *mut u8,
+    src: *const u8,
+    heap: HeapView,
+) -> (bool, bool) {
     // SAFETY: caller guarantees valid 32-byte unaligned src/dst and in-bounds slot.
     unsafe {
         let new_rec = (src as *const [u64; 4]).read_unaligned();
-        let old_rec = (dst as *const [u64; 4]).read_unaligned();
-        if is_inline_cbv(new_rec) && is_inline_cbv(old_rec) {
-            if new_rec != old_rec {
-                (dst as *mut [u64; 4]).write_unaligned(new_rec);
+        if SKIP_SAME && !heap.seen.is_null() {
+            let old_rec = (dst as *const [u64; 4]).read_unaligned();
+            if is_inline_cbv(new_rec) && is_inline_cbv(old_rec) {
+                if new_rec != old_rec {
+                    (dst as *mut [u64; 4]).write_unaligned(new_rec);
+                }
+                return (true, true);
             }
-            return (true, true);
-        }
-        let slot = ((dst as u64).wrapping_sub(heap.start) >> 5) as usize;
-        if !heap.seen.is_null() {
+            let slot = ((dst as u64).wrapping_sub(heap.start) >> 5) as usize;
             let word_ptr = &*heap.seen.add(slot >> 6);
             let bit = 1u64 << (slot & 63);
             if old_rec == new_rec && (word_ptr.load(Relaxed) & bit) != 0 {
@@ -305,26 +337,44 @@ unsafe fn write_32_cbv_in_heap(dst: *mut u8, src: *const u8, heap: HeapView) -> 
             }
             (dst as *mut [u64; 4]).write_unaligned(new_rec);
             (*heap.slots.add(slot)).store(1, Release);
-            (*heap.chunks.add(slot / CHUNK)).store(1, Release);
+            if MARK_CHUNK {
+                (*heap.chunks.add(slot / CHUNK)).store(1, Release);
+            }
             if (word_ptr.load(Relaxed) & bit) == 0 {
                 word_ptr.fetch_or(bit, Relaxed);
             }
             return (true, false);
         }
+        if is_inline_cbv(new_rec) {
+            let old_rec = (dst as *const [u64; 4]).read_unaligned();
+            if is_inline_cbv(old_rec) {
+                if new_rec != old_rec {
+                    (dst as *mut [u64; 4]).write_unaligned(new_rec);
+                }
+                return (true, true);
+            }
+        }
+        let slot = ((dst as u64).wrapping_sub(heap.start) >> 5) as usize;
         (dst as *mut [u64; 4]).write_unaligned(new_rec);
         (*heap.slots.add(slot)).store(1, Release);
-        (*heap.chunks.add(slot / CHUNK)).store(1, Release);
+        if MARK_CHUNK {
+            (*heap.chunks.add(slot / CHUNK)).store(1, Release);
+        }
         (true, false)
     }
 }
 
 #[inline(always)]
-unsafe fn write_32_cbv_checked(dst: *mut u8, src: *const u8, heap: Option<HeapView>) -> (bool, bool) {
+unsafe fn write_32_cbv_checked<const SKIP_SAME: bool>(
+    dst: *mut u8,
+    src: *const u8,
+    heap: Option<HeapView>,
+) -> (bool, bool) {
     if let Some(h) = heap {
         let off = (dst as u64).wrapping_sub(h.start);
         if off < h.len {
             // SAFETY: bounds checked above.
-            return unsafe { write_32_cbv_in_heap(dst, src, h) };
+            return unsafe { write_32_cbv_in_heap::<SKIP_SAME, true>(dst, src, h) };
         }
     }
     // SAFETY: caller guarantees valid 32-byte unaligned src/dst.
@@ -345,12 +395,16 @@ unsafe fn write_32_cbv_checked(dst: *mut u8, src: *const u8, heap: Option<HeapVi
 /// `src` and `dst` are valid for 32-byte unaligned reads/writes, and
 /// `(dst - heap.start) < heap.len`.
 #[inline(always)]
-unsafe fn write_32_in_heap(dst: *mut u8, src: *const u8, heap: HeapView) -> bool {
+unsafe fn write_32_in_heap<const SKIP_SAME: bool, const MARK_CHUNK: bool>(
+    dst: *mut u8,
+    src: *const u8,
+    heap: HeapView,
+) -> bool {
     // SAFETY: caller guarantees valid 32-byte unaligned src/dst and in-bounds slot.
     unsafe {
         let new_rec = (src as *const [u64; 4]).read_unaligned();
         let slot = ((dst as u64).wrapping_sub(heap.start) >> 5) as usize;
-        if !heap.seen.is_null() {
+        if SKIP_SAME && !heap.seen.is_null() {
             let word_ptr = &*heap.seen.add(slot >> 6);
             let bit = 1u64 << (slot & 63);
             let old_rec = (dst as *const [u64; 4]).read_unaligned();
@@ -359,7 +413,9 @@ unsafe fn write_32_in_heap(dst: *mut u8, src: *const u8, heap: HeapView) -> bool
             }
             (dst as *mut [u64; 4]).write_unaligned(new_rec);
             (*heap.slots.add(slot)).store(1, Release);
-            (*heap.chunks.add(slot / CHUNK)).store(1, Release);
+            if MARK_CHUNK {
+                (*heap.chunks.add(slot / CHUNK)).store(1, Release);
+            }
             if (word_ptr.load(Relaxed) & bit) == 0 {
                 word_ptr.fetch_or(bit, Relaxed);
             }
@@ -367,7 +423,9 @@ unsafe fn write_32_in_heap(dst: *mut u8, src: *const u8, heap: HeapView) -> bool
         }
         (dst as *mut [u64; 4]).write_unaligned(new_rec);
         (*heap.slots.add(slot)).store(1, Release);
-        (*heap.chunks.add(slot / CHUNK)).store(1, Release);
+        if MARK_CHUNK {
+            (*heap.chunks.add(slot / CHUNK)).store(1, Release);
+        }
         true
     }
 }
@@ -378,12 +436,16 @@ unsafe fn write_32_in_heap(dst: *mut u8, src: *const u8, heap: HeapView) -> bool
 /// # Safety
 /// `src` and `dst` are valid for 32-byte unaligned reads/writes.
 #[inline(always)]
-unsafe fn write_32_checked(dst: *mut u8, src: *const u8, heap: Option<HeapView>) -> bool {
+unsafe fn write_32_checked<const SKIP_SAME: bool>(
+    dst: *mut u8,
+    src: *const u8,
+    heap: Option<HeapView>,
+) -> bool {
     if let Some(h) = heap {
         let off = (dst as u64).wrapping_sub(h.start);
         if off < h.len {
             // SAFETY: bounds checked above.
-            return unsafe { write_32_in_heap(dst, src, h) };
+            return unsafe { write_32_in_heap::<SKIP_SAME, true>(dst, src, h) };
         }
     }
     // SAFETY: caller guarantees valid 32-byte unaligned src/dst.
@@ -411,20 +473,52 @@ fn null_desc_index(entry: u32) -> usize {
 /// byte count (missed by Ghidra's default prototype).
 type ResolveFn = unsafe extern "win64" fn(*mut u8, usize, *mut u8, usize) -> *mut u8;
 
+/// Coalesces unconditional `chunks[c].store(1, Release)` writes across slots of
+/// one descriptor-table fill without reading `chunks[c]` beforehand.
+struct ChunkFlusher {
+    chunks: *const AtomicU8,
+    start: u64,
+    last: usize,
+}
+
+impl ChunkFlusher {
+    #[inline(always)]
+    unsafe fn mark_dst(&mut self, dst: *mut u8) {
+        let chunk = (((dst as u64).wrapping_sub(self.start) >> 5) as usize) / CHUNK;
+        if chunk != self.last {
+            if self.last != usize::MAX {
+                // SAFETY: `self.last` came from a previous in-bounds slot.
+                unsafe { (*self.chunks.add(self.last)).store(1, Release) };
+            }
+            self.last = chunk;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn finish(self) {
+        if self.last != usize::MAX {
+            // SAFETY: `self.last` came from a valid in-bounds slot.
+            unsafe { (*self.chunks.add(self.last)).store(1, Release) };
+        }
+    }
+}
+
 /// Core clean-room implementation shared by graphics and compute descriptor-table
 /// fillers. `is_gfx` selects only which telemetry counter is incremented.
 ///
 /// # Safety
 /// `ctx`, `layout`, `table_dst`, and image globals must match the title's
 /// descriptor-table fill ABI.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn fill_descriptor_table(
+unsafe fn fill_descriptor_table_impl<const SKIP_SAME: bool>(
     ctx: *mut u8,
     layout: *const u8,
     table_dst: *mut u8,
     base: usize,
     tl: TableLayout,
     is_gfx: bool,
+    heap: Option<HeapView>,
 ) {
     // SAFETY: all pointer offsets are verified against `game_scarlett_master.exe` 1.0.2.1.
     unsafe {
@@ -436,8 +530,6 @@ unsafe fn fill_descriptor_table(
             return;
         }
 
-        let skip_same = SKIP_SAME.load(Relaxed);
-        let heap = load_heap_view(skip_same);
         // Fast path: if the maximum possible table span (0x8000 bytes, since
         // `dst_off = (entry >> 11) & 0x7FE0` <= 0x7FE0) lies wholly inside the
         // adopted heap, skip the per-record bounds check in all three loops.
@@ -445,6 +537,11 @@ unsafe fn fill_descriptor_table(
             let rel = (table_dst as u64).wrapping_sub(h.start);
             rel.checked_add(0x8000).is_some_and(|end| end <= h.len)
         });
+        let mut chunk_flusher = ChunkFlusher {
+            chunks: whole_in_heap.map_or(std::ptr::null(), |h| h.chunks),
+            start: whole_in_heap.map_or(0, |h| h.start),
+            last: usize::MAX,
+        };
 
         let base_ctx = ctx.wrapping_sub(tl.base_sub);
         let mut entries = layout.add(0x18) as *const u32;
@@ -459,10 +556,21 @@ unsafe fn fill_descriptor_table(
             let null_srv = (base + NULL_SRV_TABLE_RVA) as *const *const u8;
             let resolve_srv: ResolveFn = std::mem::transmute(base + tl.resolve_srv_rva);
 
-            for _ in 0..srv_count {
+            for idx in 0..srv_count {
                 let entry = *entries;
                 entries = entries.add(1);
                 let slot = (entry & 0x7ff) as usize;
+                #[cfg(target_arch = "x86_64")]
+                if idx + 1 < srv_count {
+                    let next_slot = (*entries & 0x7ff) as usize;
+                    let next_obj = *ptr_base.add(next_slot);
+                    if !next_obj.is_null() {
+                        core::arch::x86_64::_mm_prefetch(
+                            next_obj.add(0x18).cast::<i8>(),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
                 let dirty_ptr = dirty_base.add(slot);
                 let dirty_size = *dirty_ptr;
                 let obj_slot = ptr_base.add(slot);
@@ -481,8 +589,14 @@ unsafe fn fill_descriptor_table(
                 };
                 let dst = table_dst.add(((entry >> 11) & 0x7fe0) as usize);
                 let did_write = match whole_in_heap {
-                    Some(h) => write_32_in_heap(dst, src, h),
-                    None => write_32_checked(dst, src, heap),
+                    Some(h) => {
+                        let w = write_32_in_heap::<SKIP_SAME, false>(dst, src, h);
+                        if w {
+                            chunk_flusher.mark_dst(dst);
+                        }
+                        w
+                    }
+                    None => write_32_checked::<SKIP_SAME>(dst, src, heap),
                 };
                 written += u64::from(did_write);
                 skipped += u64::from(!did_write);
@@ -494,10 +608,20 @@ unsafe fn fill_descriptor_table(
             let ptr_base = ctx.wrapping_sub(tl.uav_ptr_sub) as *const *mut u8;
             let null_uav = (base + NULL_UAV_TABLE_RVA) as *const *const u8;
 
-            for _ in 0..uav_count {
+            for idx in 0..uav_count {
                 let entry = *entries;
                 entries = entries.add(1);
                 let slot = (entry & 0x7ff) as usize;
+                #[cfg(target_arch = "x86_64")]
+                if idx + 1 < uav_count {
+                    let next_obj = *ptr_base.add((*entries & 0x7ff) as usize);
+                    if !next_obj.is_null() {
+                        core::arch::x86_64::_mm_prefetch(
+                            next_obj.add(0x18).cast::<i8>(),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
                 let obj = *ptr_base.add(slot);
                 let src = if !obj.is_null() {
                     *(obj.add(0x18) as *const *const u8)
@@ -506,8 +630,14 @@ unsafe fn fill_descriptor_table(
                 };
                 let dst = table_dst.add(((entry >> 11) & 0x7fe0) as usize);
                 let did_write = match whole_in_heap {
-                    Some(h) => write_32_in_heap(dst, src, h),
-                    None => write_32_checked(dst, src, heap),
+                    Some(h) => {
+                        let w = write_32_in_heap::<SKIP_SAME, false>(dst, src, h);
+                        if w {
+                            chunk_flusher.mark_dst(dst);
+                        }
+                        w
+                    }
+                    None => write_32_checked::<SKIP_SAME>(dst, src, heap),
                 };
                 written += u64::from(did_write);
                 skipped += u64::from(!did_write);
@@ -521,10 +651,20 @@ unsafe fn fill_descriptor_table(
             let null_cbv = (base + NULL_CBV_PTR_RVA) as *const *const u8;
             let resolve_cbv: ResolveFn = std::mem::transmute(base + tl.resolve_cbv_rva);
 
-            for _ in 0..cbv_count {
+            for idx in 0..cbv_count {
                 let entry = *entries;
                 entries = entries.add(1);
                 let slot = (entry & 0x7ff) as usize;
+                #[cfg(target_arch = "x86_64")]
+                if idx + 1 < cbv_count {
+                    let next_obj = *ptr_base.add((*entries & 0x7ff) as usize);
+                    if !next_obj.is_null() {
+                        core::arch::x86_64::_mm_prefetch(
+                            next_obj.add(0x38).cast::<i8>(),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
                 let dirty_ptr = dirty_base.add(slot);
                 let dirty_size = *dirty_ptr;
                 let obj_slot = ptr_base.add(slot);
@@ -543,8 +683,14 @@ unsafe fn fill_descriptor_table(
                 };
                 let dst = table_dst.add(((entry >> 11) & 0x7fe0) as usize);
                 let (did_write, mark_elided) = match whole_in_heap {
-                    Some(h) => write_32_cbv_in_heap(dst, src, h),
-                    None => write_32_cbv_checked(dst, src, heap),
+                    Some(h) => {
+                        let (w, elided) = write_32_cbv_in_heap::<SKIP_SAME, false>(dst, src, h);
+                        if w && !elided {
+                            chunk_flusher.mark_dst(dst);
+                        }
+                        (w, elided)
+                    }
+                    None => write_32_cbv_checked::<SKIP_SAME>(dst, src, heap),
                 };
                 written += u64::from(did_write);
                 skipped += u64::from(!did_write);
@@ -552,7 +698,27 @@ unsafe fn fill_descriptor_table(
             }
         }
 
+        chunk_flusher.finish();
         record_local(u64::from(is_gfx), u64::from(!is_gfx), 0, written, skipped, cbv_elided);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn fill_descriptor_table(
+    ctx: *mut u8,
+    layout: *const u8,
+    table_dst: *mut u8,
+    base: usize,
+    tl: TableLayout,
+    is_gfx: bool,
+    skip_same: bool,
+    heap: Option<HeapView>,
+) {
+    if skip_same {
+        unsafe { fill_descriptor_table_impl::<true>(ctx, layout, table_dst, base, tl, is_gfx, heap) };
+    } else {
+        unsafe { fill_descriptor_table_impl::<false>(ctx, layout, table_dst, base, tl, is_gfx, heap) };
     }
 }
 
@@ -560,14 +726,44 @@ unsafe fn fill_descriptor_table(
 #[inline(always)]
 pub(crate) unsafe fn fill_graphics_direct(ctx: *mut u8, layout: *const u8, table_dst: *mut u8) {
     let base = IMAGE_BASE.load(Relaxed);
-    unsafe { fill_descriptor_table(ctx, layout, table_dst, base, GFX_LAYOUT, true) };
+    let (skip_same, heap) = load_heap_for_bind();
+    unsafe { fill_descriptor_table(ctx, layout, table_dst, base, GFX_LAYOUT, true, skip_same, heap) };
+}
+
+/// Direct Rust entry point reusing pre-loaded `(base, skip_same, heap)` across
+/// up to 4 root descriptor tables in a single bind call.
+#[inline(always)]
+pub(crate) unsafe fn fill_graphics_direct_with(
+    ctx: *mut u8,
+    layout: *const u8,
+    table_dst: *mut u8,
+    base: usize,
+    skip_same: bool,
+    heap: Option<HeapView>,
+) {
+    unsafe { fill_descriptor_table(ctx, layout, table_dst, base, GFX_LAYOUT, true, skip_same, heap) };
 }
 
 /// Direct Rust entry point for `recomp::render::vic_BindComputeDescriptorTables`.
 #[inline(always)]
 pub(crate) unsafe fn fill_compute_direct(ctx: *mut u8, layout: *const u8, table_dst: *mut u8) {
     let base = IMAGE_BASE.load(Relaxed);
-    unsafe { fill_descriptor_table(ctx, layout, table_dst, base, CMP_LAYOUT, false) };
+    let (skip_same, heap) = load_heap_for_bind();
+    unsafe { fill_descriptor_table(ctx, layout, table_dst, base, CMP_LAYOUT, false, skip_same, heap) };
+}
+
+/// Direct Rust entry point reusing pre-loaded `(base, skip_same, heap)` across
+/// compute root descriptor tables in a single bind call.
+#[inline(always)]
+pub(crate) unsafe fn fill_compute_direct_with(
+    ctx: *mut u8,
+    layout: *const u8,
+    table_dst: *mut u8,
+    base: usize,
+    skip_same: bool,
+    heap: Option<HeapView>,
+) {
+    unsafe { fill_descriptor_table(ctx, layout, table_dst, base, CMP_LAYOUT, false, skip_same, heap) };
 }
 
 /// Replacement for `vic_FillGraphicsDescriptorTable` (`+0x4d9efd0`).
@@ -593,8 +789,13 @@ unsafe fn copy_gated_record(dst: *mut u8, src: *const u8, base: usize) {
     unsafe {
         let dev = *((base + DEVICE_PTR_RVA) as *const *mut u8);
         if *dev.add(0x18) == 0 {
-            let heap = load_heap_view(SKIP_SAME.load(Relaxed));
-            let did_write = write_32_checked(dst, src, heap);
+            let skip_same = SKIP_SAME.load(Relaxed);
+            let heap = load_heap_view(skip_same);
+            let did_write = if skip_same {
+                write_32_checked::<true>(dst, src, heap)
+            } else {
+                write_32_checked::<false>(dst, src, heap)
+            };
             record_local(0, 0, 1, u64::from(did_write), u64::from(!did_write), 0);
         } else {
             let vtable = *(dev as *const *const usize);
@@ -797,18 +998,18 @@ mod tests {
         let dst = unsafe { heap_mem.as_mut_ptr().add(5 * 32) };
 
         // First write to slot 5: must write and mark even if slot was unseen.
-        assert!(unsafe { write_32_in_heap(dst, rec_a.as_ptr(), hv) });
+        assert!(unsafe { write_32_in_heap::<true, true>(dst, rec_a.as_ptr(), hv) });
         assert_eq!(&heap_mem[5 * 32..6 * 32], &rec_a);
         assert_eq!(slots[5].swap(0, Relaxed), 1);
         assert_eq!(chunks[0].swap(0, Relaxed), 1);
 
         // Second identical write to slot 5: elided (returns false, no re-mark).
-        assert!(!unsafe { write_32_in_heap(dst, rec_a.as_ptr(), hv) });
+        assert!(!unsafe { write_32_in_heap::<true, true>(dst, rec_a.as_ptr(), hv) });
         assert_eq!(slots[5].load(Relaxed), 0);
         assert_eq!(chunks[0].load(Relaxed), 0);
 
         // Changed write to slot 5: must write and re-mark.
-        assert!(unsafe { write_32_in_heap(dst, rec_b.as_ptr(), hv) });
+        assert!(unsafe { write_32_in_heap::<true, true>(dst, rec_b.as_ptr(), hv) });
         assert_eq!(&heap_mem[5 * 32..6 * 32], &rec_b);
         assert_eq!(slots[5].load(Relaxed), 1);
         assert_eq!(chunks[0].load(Relaxed), 1);
@@ -831,10 +1032,10 @@ mod tests {
         };
         let zero = [0u8; 32];
         let dst = heap_mem.as_mut_ptr();
-        assert!(unsafe { write_32_in_heap(dst, zero.as_ptr(), hv) });
+        assert!(unsafe { write_32_in_heap::<true, true>(dst, zero.as_ptr(), hv) });
         assert_eq!(slots[0].swap(0, Relaxed), 1);
         // Now second zero write IS elided.
-        assert!(!unsafe { write_32_in_heap(dst, zero.as_ptr(), hv) });
+        assert!(!unsafe { write_32_in_heap::<true, true>(dst, zero.as_ptr(), hv) });
         assert_eq!(slots[0].load(Relaxed), 0);
     }
 
@@ -995,7 +1196,8 @@ mod tests {
             SKIP_SAME.store(true, Release);
 
             let table_dst = heap_mem.as_mut_ptr().add(10 * 32);
-            fill_descriptor_table(ctx, layout.as_ptr(), table_dst, base, GFX_LAYOUT, true);
+            let (skip_same, hv) = load_heap_for_bind();
+            fill_descriptor_table(ctx, layout.as_ptr(), table_dst, base, GFX_LAYOUT, true, skip_same, hv);
 
             // Verify r9 (dirty size) and all 4 resolve args were passed accurately!
             assert_eq!(SAW_SRV_ARGS[0].load(Relaxed), ctx.wrapping_sub(GFX_LAYOUT.base_sub) as usize);
@@ -1022,7 +1224,7 @@ mod tests {
             assert_eq!(chunks[0].swap(0, Relaxed), 1);
 
             // Second identical call: all 5 writes elided, 0 marks set!
-            fill_descriptor_table(ctx, layout.as_ptr(), table_dst, base, GFX_LAYOUT, true);
+            fill_descriptor_table(ctx, layout.as_ptr(), table_dst, base, GFX_LAYOUT, true, skip_same, hv);
             for s in 10..15 {
                 assert_eq!(slots[s].load(Relaxed), 0, "slot {s} should be elided on identical rewrite");
             }
@@ -1160,7 +1362,7 @@ mod tests {
         unsafe {
             // Slot 0 currently empty -> writing CBV MUST mark slot & chunk.
             let dst0 = heap_mem.as_mut_ptr();
-            let (w, elided) = write_32_cbv_in_heap(dst0, cbv_a.as_ptr().cast(), heap);
+            let (w, elided) = write_32_cbv_in_heap::<false, true>(dst0, cbv_a.as_ptr().cast(), heap);
             assert!(w && !elided);
             assert_eq!((dst0 as *const [u64; 4]).read_unaligned(), cbv_a);
             assert_eq!(slots[0].load(Relaxed), 1);
@@ -1170,7 +1372,7 @@ mod tests {
             // update the 32-byte record AND elide marks.
             slots[0].store(0, Relaxed);
             chunks[0].store(0, Relaxed);
-            let (w, elided) = write_32_cbv_in_heap(dst0, cbv_b.as_ptr().cast(), heap);
+            let (w, elided) = write_32_cbv_in_heap::<false, true>(dst0, cbv_b.as_ptr().cast(), heap);
             assert!(w && elided);
             assert_eq!((dst0 as *const [u64; 4]).read_unaligned(), cbv_b);
             assert_eq!(slots[0].load(Relaxed), 0);
@@ -1180,11 +1382,60 @@ mod tests {
             // so sync_heaps sees the slot is no longer an SRV.
             let dst1 = heap_mem.as_mut_ptr().add(32);
             (dst1 as *mut [u64; 4]).write_unaligned(srv_a);
-            let (w, elided) = write_32_cbv_in_heap(dst1, cbv_b.as_ptr().cast(), heap);
+            let (w, elided) = write_32_cbv_in_heap::<false, true>(dst1, cbv_b.as_ptr().cast(), heap);
             assert!(w && !elided);
             assert_eq!((dst1 as *const [u64; 4]).read_unaligned(), cbv_b);
             assert_eq!(slots[1].load(Relaxed), 1);
             assert_eq!(chunks[0].load(Relaxed), 1);
         }
+    }
+
+    #[test]
+    fn fill_descriptor_table_coalesces_chunk_marks_across_128_slot_boundary() {
+        let mut ctx_buf = vec![0u8; 0x20000];
+        let ctx = unsafe { ctx_buf.as_mut_ptr().add(0x18000) };
+
+        let srv0 = [0x11u8; 32];
+        let srv1 = [0x22u8; 32];
+        let mut obj0 = [0usize; 8];
+        let mut obj1 = [0usize; 8];
+        obj0[0x18 / 8] = srv0.as_ptr() as usize;
+        obj1[0x18 / 8] = srv1.as_ptr() as usize;
+
+        unsafe {
+            *(ctx.wrapping_sub(GFX_LAYOUT.srv_ptr_sub) as *mut *mut u8) = obj0.as_mut_ptr().cast();
+            *(ctx.wrapping_sub(GFX_LAYOUT.srv_ptr_sub).add(8) as *mut *mut u8) = obj1.as_mut_ptr().cast();
+        }
+
+        // Write table starting at slot 126 so slot offset 0 -> slot 126 (chunk 0)
+        // and slot offset 2 -> slot 128 (chunk 1), testing ChunkFlusher flush
+        // across a 128-slot chunk boundary and final finish().
+        let mut layout = vec![0u8; 0x18 + 2 * 4];
+        layout[0x0b] = 2;
+        let entries = unsafe { layout.as_mut_ptr().add(0x18) as *mut u32 };
+        unsafe {
+            *entries.add(0) = 0; // dst offset 0 -> slot 126
+            *entries.add(1) = 1 | (2 << 16); // dst offset 2 -> slot 128
+        }
+
+        let mut heap_mem = vec![0u8; 0x10000];
+        let slots: Vec<AtomicU8> = (0..(heap_mem.len() / 32)).map(|_| AtomicU8::new(0)).collect();
+        let chunks: Vec<AtomicU8> = (0..(slots.len() / CHUNK)).map(|_| AtomicU8::new(0)).collect();
+        let hv = HeapView {
+            start: heap_mem.as_ptr() as u64,
+            len: heap_mem.len() as u64,
+            slots: slots.as_ptr(),
+            chunks: chunks.as_ptr(),
+            seen: std::ptr::null(),
+        };
+        let table_dst = unsafe { heap_mem.as_mut_ptr().add(126 * 32) };
+        unsafe {
+            fill_descriptor_table(ctx, layout.as_ptr(), table_dst, 0, GFX_LAYOUT, true, false, Some(hv));
+        }
+        assert_eq!(slots[126].load(Relaxed), 1);
+        assert_eq!(slots[128].load(Relaxed), 1);
+        assert_eq!(chunks[0].load(Relaxed), 1);
+        assert_eq!(chunks[1].load(Relaxed), 1);
+        assert_eq!(chunks[2].load(Relaxed), 0);
     }
 }

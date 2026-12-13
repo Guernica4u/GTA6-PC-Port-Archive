@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use super::{
     ALIASES_ASKED, ALIASES_DONE, ALIASES_MOVED, Costed, GROUP, Op, PAGE, Physical, Slice,
     arrange, async_aliases, lean, lift_thread, map, page_table, physical, port_on, reach,
-    run_ops, shown_mut, split, unmap, wait_aliases,
+    run_ops, shown_forget, shown_note, split, unmap, wait_aliases,
 };
 
 /// Whether this path runs: the software page table is off.
@@ -263,7 +263,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         match there {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
-                    shown_mut().forget(op.at, size, &slice);
+                    shown_forget(op.at, size, &slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
@@ -293,7 +293,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         match op.slice {
             Some(slice) if done => {
                 // As in `map`.
-                shown_mut().note(op.at, PAGE, &slice);
+                shown_note(op.at, PAGE, &slice);
                 victory_gpu::title_memory_remapped(op.at, PAGE);
                 victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
                 physical.views.insert(op.at, (PAGE, slice));

@@ -442,7 +442,7 @@ pub(crate) struct HostPipeline {
     #[cfg(feature = "diagnostics")]
     pub(crate) any_watched: bool,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -536,6 +536,14 @@ impl HostPipeline {
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
+                let root_dwords = if stages.len() == 1
+                    && visibility == D3D12_SHADER_VISIBILITY_ALL
+                    && dwords <= 32
+                {
+                    dwords.next_multiple_of(4)
+                } else {
+                    dwords
+                };
                 stage.user_data = Some((params.len() as u32, dwords));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -543,7 +551,7 @@ impl HostPipeline {
                         Constants: D3D12_ROOT_CONSTANTS {
                             ShaderRegister: 0,
                             RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
+                            Num32BitValues: root_dwords,
                         },
                     },
                     ShaderVisibility: visibility,
@@ -727,7 +735,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: Arc::from(format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -789,7 +797,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: Arc::from(format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -940,7 +948,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: Arc::from(format!("{shaders:?}")),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),

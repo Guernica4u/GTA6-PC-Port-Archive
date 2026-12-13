@@ -75,6 +75,9 @@ pub(crate) struct Pending {
     /// Whether first use / compile time is written into `early-pipelines.txt`
     /// and `slow-pipelines.txt`. `false` for ephemeral debug twins (wireframe).
     record_used: bool,
+    /// Shared masked twin slot on the owning `Pipeline` so early boot workers
+    /// can pre-warm needed `PixelMask` variants right after base translation.
+    masked_slot: Option<Arc<OnceLock<Option<Arc<Pending>>>>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -85,11 +88,26 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        Self::new_with_replace(
+        Self::new_with_replace_masked(
             shaders,
             graphics,
             |h, s| crate::shader_replace::key_digest(h, s).copied(),
             true,
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_masked(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        masked_slot: Option<Arc<OnceLock<Option<Arc<Pending>>>>>,
+    ) -> Pending {
+        Self::new_with_replace_masked(
+            shaders,
+            graphics,
+            |h, s| crate::shader_replace::key_digest(h, s).copied(),
+            true,
+            masked_slot,
         )
     }
 
@@ -97,19 +115,31 @@ impl Pending {
     /// normal async workers and caches in memory, but never pollutes
     /// `early-pipelines.txt` or `slow-pipelines.txt`.
     pub(crate) fn new_ephemeral(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        Self::new_with_replace(
+        Self::new_with_replace_masked(
             shaders,
             graphics,
             |h, s| crate::shader_replace::key_digest(h, s).copied(),
             false,
+            None,
         )
     }
 
+    #[cfg(test)]
     fn new_with_replace(
         shaders: Vec<Arc<Shader>>,
         graphics: Option<Box<GraphicsState>>,
         replace_lookup: impl Fn(&str, &str) -> Option<[u8; 32]>,
         record_used: bool,
+    ) -> Pending {
+        Self::new_with_replace_masked(shaders, graphics, replace_lookup, record_used, None)
+    }
+
+    fn new_with_replace_masked(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        replace_lookup: impl Fn(&str, &str) -> Option<[u8; 32]>,
+        record_used: bool,
+        masked_slot: Option<Arc<OnceLock<Option<Arc<Pending>>>>>,
     ) -> Pending {
         let title_key = super::known::title_key_for_shaders(&shaders, graphics.as_deref());
         let key = super::known::warm_key_for_shaders(&title_key, &shaders, replace_lookup);
@@ -124,6 +154,7 @@ impl Pending {
             screen: !shaders.iter().any(|s| s.stage == "mesh")
                 && graphics.as_ref().is_some_and(|g| g.screen_pass()),
             record_used,
+            masked_slot,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -255,6 +286,19 @@ impl Pending {
                 }
                 made
             };
+            let position_row = if made.is_some()
+                && let Some(slot) = &self.masked_slot
+                && slot.get().is_none()
+            {
+                Some(
+                    self.shaders
+                        .iter()
+                        .find(|s| matches!(s.stage, "vertex" | "mesh"))
+                        .and_then(|before| before.translation_made()?.position_row),
+                )
+            } else {
+                None
+            };
             let backed_on_disk = super::library::take_last_backed();
             if made.is_some()
                 && should_release_unasked(self.computes(), self.screen, release_unasked_on(), backed_on_disk)
@@ -286,6 +330,38 @@ impl Pending {
                     }
                 }
                 let _ = self.made.set(made);
+            }
+            if let Some(pos_row) = position_row
+                && let Some(slot) = &self.masked_slot
+                && slot.get().is_none()
+                && !crate::live::WIREFRAME.get()
+                && let Some(ps_idx) = self.shaders.iter().position(|s| s.stage == "pixel")
+            {
+                let mask = victory_shader::emit::PixelMask { position_row: pos_row };
+                let g_desc = self.graphics.as_deref().map(|g| g.describe()).unwrap_or_default();
+                let masked_title_key = super::known::title_key_from_parts(
+                    self.shaders.iter().enumerate().map(|(idx, s)| {
+                        let m = if idx == ps_idx { Some(mask) } else { s.mask };
+                        (s.stage, s.hash.as_str(), m)
+                    }),
+                    &g_desc,
+                );
+                if super::library::wanted_early(&masked_title_key) {
+                    let masked_arc = slot
+                        .get_or_init(|| {
+                            let mut shaders = self.shaders.clone();
+                            shaders[ps_idx] = shaders[ps_idx].masked(mask);
+                            let graphics = self.graphics.as_deref().map(|g| Box::new(g.clone()));
+                            Some(Arc::new(Pending::new(shaders, graphics)))
+                        })
+                        .clone();
+                    if let Some(masked_p) = masked_arc
+                        && masked_p.made.get().is_none()
+                    {
+                        super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+                        start(&masked_p, EARLY);
+                    }
+                }
             }
         }
         let (lock, done) = &DONE;
@@ -986,7 +1062,7 @@ fn wait(p: &Pending, frame: u64) {
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
     } else if waited >= Duration::from_millis(50)
-        || (crate::host::panel::log_hitches_on() && waited >= Duration::from_millis(15))
+        || (crate::host::panel::log_hitches_on() && waited >= Duration::from_millis(3))
     {
         tracing::info!(
             ms = waited.as_millis() as u64,

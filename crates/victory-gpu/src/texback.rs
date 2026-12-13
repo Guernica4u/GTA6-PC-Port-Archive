@@ -232,6 +232,34 @@ pub(crate) fn remapped(at: usize, len: usize) {
     remapped_by_at(at, len);
 }
 
+/// Batched [`remapped`] locking `TICKETS` once for all `runs`.
+pub(crate) fn remapped_batch(runs: &[(usize, usize)]) {
+    if runs.is_empty() {
+        return;
+    }
+    if crate::soft::streaming_1155() {
+        for &(at, len) in runs {
+            if len > 0 {
+                legacy::remapped(at, len);
+            }
+        }
+        return;
+    }
+    if !TRACKING.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    for &(at, len) in runs {
+        if len == 0 {
+            continue;
+        }
+        let end = at.saturating_add(len);
+        let from = at.saturating_sub(tickets.longest);
+        let keys: Vec<(usize, u64)> = tickets.by_at.range((from, 0)..(end, 0)).map(|(k, _)| *k).collect();
+        invalidate_in(&mut tickets, keys, |ticket| at < ticket.end && ticket.at < end);
+    }
+}
+
 /// [`remapped`] in [`TICKETS`].
 fn remapped_by_at(at: usize, len: usize) {
     if !TRACKING.load(Ordering::Relaxed) {

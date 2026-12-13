@@ -551,25 +551,29 @@ pub fn log_periodic(frames: f64) {
 /// ran.
 pub fn log_summary() {
     let s = stats_snapshot();
-    if s.gfx_tables + s.cmp_tables + s.persistent_copies + s.ring_fast_allocs + s.ring_slow_allocs + s.ring_page_incs + s.mem_allocs == 0 {
-        return;
+    if s.gfx_tables + s.cmp_tables + s.persistent_copies + s.ring_fast_allocs + s.ring_slow_allocs + s.ring_page_incs + s.mem_allocs != 0 {
+        let total_desc = s.descriptors_written + s.descriptors_skipped_same;
+        let skip_pct = if total_desc > 0 { (s.descriptors_skipped_same as f64 * 100.0) / total_desc as f64 } else { 0.0 };
+        tracing::info!(
+            gfx_tables = s.gfx_tables,
+            cmp_tables = s.cmp_tables,
+            persistent_copies = s.persistent_copies,
+            descriptors_written = s.descriptors_written,
+            descriptors_skipped_same = s.descriptors_skipped_same,
+            skip_pct = format_args!("{skip_pct:.1}%"),
+            ring_fast_allocs = s.ring_fast_allocs,
+            ring_slow_allocs = s.ring_slow_allocs,
+            ring_page_incs = s.ring_page_incs,
+            mem_allocs = s.mem_allocs,
+            mem_frees = s.mem_frees,
+            "surgical recomp summary"
+        );
     }
-    let total_desc = s.descriptors_written + s.descriptors_skipped_same;
-    let skip_pct = if total_desc > 0 { (s.descriptors_skipped_same as f64 * 100.0) / total_desc as f64 } else { 0.0 };
-    tracing::info!(
-        gfx_tables = s.gfx_tables,
-        cmp_tables = s.cmp_tables,
-        persistent_copies = s.persistent_copies,
-        descriptors_written = s.descriptors_written,
-        descriptors_skipped_same = s.descriptors_skipped_same,
-        skip_pct = format_args!("{skip_pct:.1}%"),
-        ring_fast_allocs = s.ring_fast_allocs,
-        ring_slow_allocs = s.ring_slow_allocs,
-        ring_page_incs = s.ring_page_incs,
-        mem_allocs = s.mem_allocs,
-        mem_frees = s.mem_frees,
-        "surgical recomp summary"
-    );
+    #[cfg(feature = "diagnostics")]
+    if sync::cs_futex_active() {
+        let (cs_barges, cs_waits, cs_wakes) = sync::cs_futex_stats();
+        tracing::info!(cs_barges, cs_waits, cs_wakes, "surgical recomp [sync] futex summary");
+    }
 }
 
 /// Applies all requested surgical recompilations to the title image at
@@ -677,8 +681,11 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { sync::apply(base, size, &mut pool) };
         applied.sync_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [sync]: {replaced} of 13 lock/MPMC/RWLock/streaming-bit functions replaced in Rust");
-            tracing::info!(replaced, "surgical recomp [sync]: active");
+            let cs_futex = sync::cs_futex_active();
+            println!(
+                "surgical recomp [sync]: {replaced} of 16 lock/MPMC/RWLock/streaming-bit functions replaced in Rust (cs_futex={cs_futex})"
+            );
+            tracing::info!(replaced, cs_futex, "surgical recomp [sync]: active");
         }
     }
     if cfg.render {
@@ -731,7 +738,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { core_rt::apply(base, size, &mut pool) };
         applied.core_rt_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [core_rt]: {replaced} of 11 core bitset/task/anim/weak-ref functions replaced in Rust");
+            println!("surgical recomp [core_rt]: {replaced} of 13 core bitset/task/anim/weak-ref functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [core_rt]: active");
         }
     }
@@ -946,7 +953,7 @@ mod tests {
             panic!("RVA {rva:#x} not found in any PE section");
         };
 
-        // Verify all 78 surgical recomp target prologues match bit-for-bit at their RVAs.
+        // Verify all 81 surgical recomp target prologues match bit-for-bit at their RVAs.
         for (name, rva, expected) in [
             ("vic_FillGraphicsDescriptorTable", tables::GFX_TABLE_FILL_RVA, tables::GFX_PROLOGUE),
             ("vic_FillComputeDescriptorTable", tables::CMP_TABLE_FILL_RVA, tables::CMP_PROLOGUE),
@@ -965,6 +972,9 @@ mod tests {
             ("vic_FreeResourceMemoryFromHeap0or2", mem::FREE_HEAP0OR2_RVA, mem::FREE_HEAP0OR2_PROLOGUE),
             ("vic_CriticalSectionLock", sync::CRIT_SECTION_LOCK_RVA, sync::CRIT_SECTION_LOCK_PROLOGUE),
             ("SYNC_UnlockCriticalSection", sync::CRIT_SECTION_UNLOCK_RVA, sync::CRIT_SECTION_UNLOCK_PROLOGUE),
+            ("SYNC_LockCriticalSectionIfInit", sync::CRIT_SECTION_LOCK_IF_INIT_RVA, sync::CRIT_SECTION_LOCK_IF_INIT_PROLOGUE),
+            ("SYNC_UnlockCriticalSectionIfInit", sync::CRIT_SECTION_UNLOCK_IF_INIT_RVA, sync::CRIT_SECTION_UNLOCK_IF_INIT_PROLOGUE),
+            ("SYNC_TryLockCriticalSection", sync::CRIT_SECTION_TRY_LOCK_RVA, sync::CRIT_SECTION_TRY_LOCK_PROLOGUE),
             ("vic_MpmcPriorityPop", sync::MPMC_PRIORITY_POP_RVA, sync::MPMC_PRIORITY_POP_PROLOGUE),
             ("SYNC_PushMpmcPriorityQueue", sync::MPMC_PRIORITY_PUSH_RVA, sync::MPMC_PRIORITY_PUSH_PROLOGUE),
             ("vic_MpmcDrainQueue", sync::MPMC_DRAIN_QUEUE_RVA, sync::MPMC_DRAIN_QUEUE_PROLOGUE),
@@ -1021,6 +1031,8 @@ mod tests {
             ("ANIM_CheckClipStateActiveBase", core_rt::ANIM_CHECK_CLIP_ACTIVE_BASE_RVA, core_rt::ANIM_CHECK_CLIP_ACTIVE_BASE_PROLOGUE),
             ("RAGE_UnlinkPoolListNode", core_rt::UNLINK_POOL_LIST_NODE_RVA, core_rt::UNLINK_POOL_LIST_NODE_PROLOGUE),
             ("RAGE_AddWeakRefNodeToObject", core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_RVA, core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_PROLOGUE),
+            ("ANIM_MarkBoneSubtreeA", core_rt::ANIM_MARK_BONE_SUBTREE_A_RVA, core_rt::ANIM_MARK_BONE_SUBTREE_PROLOGUE),
+            ("ANIM_MarkBoneSubtreeB", core_rt::ANIM_MARK_BONE_SUBTREE_B_RVA, core_rt::ANIM_MARK_BONE_SUBTREE_PROLOGUE),
             ("JOB_AllocDependencySlotRing", jobs::ALLOC_DEPENDENCY_SLOT_RING_RVA, jobs::ALLOC_DEPENDENCY_SLOT_RING_PROLOGUE),
             ("JOB_EnqueueLockFreeNode16", jobs::ENQUEUE_LOCK_FREE_NODE16_RVA, jobs::ENQUEUE_LOCK_FREE_NODE16_PROLOGUE),
             ("STREAM_FindOrCreateResourceSlot", stream_gc::STREAM_FIND_OR_CREATE_SLOT_RVA, stream_gc::STREAM_FIND_OR_CREATE_SLOT_PROLOGUE),

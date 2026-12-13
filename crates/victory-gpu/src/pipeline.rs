@@ -171,6 +171,12 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Host `Dispatch(x, 1, 1)` X-group divisor required by a built-in override
+    /// that packs multiple title threadgroups per wave (`1` otherwise).
+    pub(crate) dispatch_x_divisor: u32,
+    /// Cached `SV_Position` output row parsed from the translated vertex/mesh
+    /// DXIL so masked pixel pipeline setup skips redundant bitcode scans.
+    pub(crate) position_row: Option<u32>,
 }
 
 #[cfg(windows)]
@@ -198,8 +204,16 @@ impl Shader {
                 }
                 if self.mask.is_none()
                     && let Ok(t) = &mut done
+                    && let Some(applied) = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host)
                 {
-                    let _ = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                    t.dispatch_x_divisor =
+                        crate::shader_replace::builtin_dispatch_x_divisor(&self.hash, self.stage, applied);
+                }
+                if self.mask.is_none()
+                    && matches!(self.stage, "vertex" | "mesh")
+                    && let Ok(t) = &mut done
+                {
+                    t.position_row = victory_shader::emit::position_row(&t.host.dxil);
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -263,7 +277,7 @@ fn program_names_come_from_the_container() {
 #[cfg(windows)]
 impl Shader {
     /// The translation if it is made, without making it.
-    fn translation_made(&self) -> Option<&Translated> {
+    pub(super) fn translation_made(&self) -> Option<&Translated> {
         self.translated.get()?.as_ref()
     }
 
@@ -343,6 +357,8 @@ fn translate(container: &[u8], mask: Option<victory_shader::emit::PixelMask>) ->
         stores,
         stores_by_address,
         picks: Default::default(),
+        dispatch_x_divisor: 1,
+        position_row: None,
     })
 }
 
@@ -543,7 +559,7 @@ struct Pipeline {
     #[cfg(windows)]
     host: Arc<make::Pending>,
     #[cfg(windows)]
-    masked: OnceLock<Option<Arc<make::Pending>>>,
+    masked: Arc<OnceLock<Option<Arc<make::Pending>>>>,
     /// Lazy `D3D12_FILL_MODE_WIREFRAME` twin for 3D depth-tested geometry
     /// when live `VICTORY_WIREFRAME` is toggled on in F1.
     #[cfg(windows)]
@@ -650,7 +666,7 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
             let before = p.shaders.iter().find(|s| matches!(s.stage, "vertex" | "mesh"));
             // (Not on this thread: a stage not translated yet leaves it for a later draw.)
             let position_row = match (ps, before) {
-                (Some(_), Some(before)) => victory_shader::emit::position_row(&before.translation_made()?.host.dxil),
+                (Some(_), Some(before)) => before.translation_made()?.position_row,
                 _ => None,
             };
             p.masked
@@ -790,7 +806,17 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let has_mask_pair = graphics.is_some()
+        && shaders.iter().any(|s| s.stage == "pixel")
+        && shaders.iter().any(|s| matches!(s.stage, "vertex" | "mesh"));
+    #[cfg(windows)]
+    let masked = Arc::new(OnceLock::new());
+    #[cfg(windows)]
+    let host = Arc::new(make::Pending::new_with_masked(
+        shaders.clone(),
+        graphics,
+        has_mask_pair.then(|| masked.clone()),
+    ));
     #[cfg(windows)]
     known::note(host.title_key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
@@ -810,7 +836,7 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
-        masked: OnceLock::new(),
+        masked,
         #[cfg(windows)]
         wireframe: OnceLock::new(),
         #[cfg(windows)]

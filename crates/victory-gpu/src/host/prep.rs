@@ -432,11 +432,13 @@ impl SubmissionPrep {
                 }
             }
             Phase::Planning => {
-                let began = Instant::now();
+                let began = victory_core::logging::stats_enabled().then(Instant::now);
                 while *p == Phase::Planning {
                     p = self.moved.wait(p).unwrap_or_else(|e| e.into_inner());
                 }
-                stat_add(S_LANE_WAIT_NS, began.elapsed().as_nanos() as u64);
+                if let Some(began) = began {
+                    stat_add(S_LANE_WAIT_NS, began.elapsed().as_nanos() as u64);
+                }
             }
             Phase::Asking | Phase::Copying | Phase::Done | Phase::Cancelled => {}
         }
@@ -457,11 +459,13 @@ impl SubmissionPrep {
                 stat_add(S_CANCELLED, 1);
             }
             Phase::Planning | Phase::Asking | Phase::Copying => {
-                let began = Instant::now();
+                let began = victory_core::logging::stats_enabled().then(Instant::now);
                 while matches!(*p, Phase::Planning | Phase::Asking | Phase::Copying) {
                     p = self.moved.wait(p).unwrap_or_else(|e| e.into_inner());
                 }
-                stat_add(S_LANE_WAIT_NS, began.elapsed().as_nanos() as u64);
+                if let Some(began) = began {
+                    stat_add(S_LANE_WAIT_NS, began.elapsed().as_nanos() as u64);
+                }
             }
             Phase::Done | Phase::Cancelled => {}
         }
@@ -571,7 +575,7 @@ fn enqueue(prep: Arc<SubmissionPrep>) {
 }
 
 fn worker_loop() {
-    crate::cores::keep_helper_on_fast_cores("victory-prep");
+    crate::cores::keep_on_other_cores("victory-prep");
     crate::queue::no_drain_here();
     let pool = pool();
     loop {
@@ -628,7 +632,7 @@ fn plan_steps(
 
 /// Runs the `Planning`, `Asking`, and `Copying` stages for one submission.
 fn run_prep(prep: &SubmissionPrep) {
-    let started = Instant::now();
+    let started = victory_core::logging::stats_enabled().then(Instant::now);
     // Claim `Queued -> Planning`.
     {
         let mut p = prep.phase.lock().unwrap_or_else(|e| e.into_inner());
@@ -778,6 +782,7 @@ fn run_prep(prep: &SubmissionPrep) {
                 write_shadows: Vec::new(),
                 given: f.front.given.clone(),
                 textures: Vec::new(),
+                big_spans: f.front.big_spans.clone(),
                 #[cfg(feature = "diagnostics")]
                 exact: Vec::new(),
             })
@@ -806,7 +811,9 @@ fn run_prep(prep: &SubmissionPrep) {
         *p = Phase::Done;
         prep.moved.notify_all();
         stat_add(S_DONE, 1);
-        stat_add(S_WORKER_US, started.elapsed().as_micros() as u64);
+        if let Some(started) = started {
+            stat_add(S_WORKER_US, started.elapsed().as_micros() as u64);
+        }
         return;
     }
 
@@ -849,32 +856,82 @@ fn run_prep(prep: &SubmissionPrep) {
         // Skip multi-megabyte buffers in R2 early copy so a background worker
         // never holds `try_early_lock` across a huge upload while `victory-submit`
         // stalls on `EARLY_WAIT`.
-        const MAX_R2_SPAN_BYTES: usize = 4 << 20;
+        const MAX_R2_SPAN_BYTES: usize = 512 << 10;
         crate::watch::with_local_ahead(&covered, || {
             if prep.stop.load(Ordering::Relaxed) {
                 return;
             }
+            let peeked_spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = if let Some(ref given) = peeked_given {
+                let seen: super::ByCopy<()> = copy_spans
+                    .iter()
+                    .map(|(shadow, _, _)| (Arc::as_ptr(shadow) as usize, ()))
+                    .collect();
+                let mut by_shadow: super::ByCopy<(Arc<crate::shadow::Shadow>, usize, usize)> = super::ByCopy::default();
+                for (shadow, from, to) in given.iter() {
+                    let (from, to) = (*from as usize, *to as usize);
+                    if to <= from {
+                        continue;
+                    }
+                    let key = Arc::as_ptr(shadow) as usize;
+                    if seen.contains_key(&key) {
+                        continue;
+                    }
+                    by_shadow
+                        .entry(key)
+                        .and_modify(|e| {
+                            e.1 = e.1.min(from);
+                            e.2 = e.2.max(to);
+                        })
+                        .or_insert_with(|| (shadow.clone(), from, to));
+                }
+                let mut extra: Vec<_> = by_shadow
+                    .into_values()
+                    .filter(|(shadow, from, to)| {
+                        to - from <= MAX_R2_SPAN_BYTES
+                            && !super::touches(&air, *from, *to)
+                            && !shadow.nothing_new_fast(*from, *to - *from)
+                    })
+                    .collect();
+                super::longest_first(&mut extra);
+                extra
+            } else {
+                Vec::new()
+            };
             // Pre-guard any eligible soft-table spans once for this R2 early-copy
-            // batch so `shadow.update()` does not issue uncoalesced per-span
-            // `guard_soft_aliases` / `VirtualProtect` calls.
-            let soft_sr: Vec<(usize, usize)> = copy_spans
-                .iter()
-                .filter(|(shadow, from, to)| {
-                    to.saturating_sub(*from) <= MAX_R2_SPAN_BYTES
-                        && !super::touches(&air, *from, *to)
-                        && crate::soft::any(*from, *to)
-                        && !shadow.nothing_new_fast(*from, *to - *from)
-                })
-                .map(|(_, from, to)| (*from, *to))
-                .collect();
+            // batch (including peeked heap sweeps) so `shadow.update()` does not
+            // issue uncoalesced per-span `guard_soft_aliases` / `VirtualProtect` calls.
+            let skip_soft_guard = crate::watch::vp_active();
+            let soft_sr: Vec<(usize, usize)> = if skip_soft_guard {
+                Vec::new()
+            } else {
+                copy_spans
+                    .iter()
+                    .chain(peeked_spans.iter())
+                    .filter(|(shadow, from, to)| {
+                        to.saturating_sub(*from) <= MAX_R2_SPAN_BYTES
+                            && !super::touches(&air, *from, *to)
+                            && crate::soft::any(*from, *to)
+                            && !shadow.nothing_new_fast(*from, *to - *from)
+                    })
+                    .map(|(_, from, to)| (*from, *to))
+                    .collect()
+            };
             let _soft_preguarded = (!soft_sr.is_empty() && !prep.stop.load(Ordering::Relaxed))
                 .then(|| crate::soft::guard_views_ranges_scoped_inline(&soft_sr));
             // 3a. Buffer shadows that no active flight holds.
-            for (shadow, from, to) in copy_spans {
+            for (shadow, from, to) in copy_spans.into_iter().chain(peeked_spans) {
                 if prep.stop.load(Ordering::Relaxed) {
                     break;
                 }
                 if to.saturating_sub(from) > MAX_R2_SPAN_BYTES {
+                    shadows_held += 1;
+                    continue;
+                }
+                if (skip_soft_guard && crate::soft::any(from, to))
+                    || (!crate::soft::any(from, to)
+                        && shadow.asked_ahead()
+                        && !crate::watch::ahead_covers(&covered, from, to))
+                {
                     shadows_held += 1;
                     continue;
                 }
@@ -919,7 +976,9 @@ fn run_prep(prep: &SubmissionPrep) {
     prep.moved.notify_all();
     drop(p);
     stat_add(S_DONE, 1);
-    stat_add(S_WORKER_US, started.elapsed().as_micros() as u64);
+    if let Some(started) = started {
+        stat_add(S_WORKER_US, started.elapsed().as_micros() as u64);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -961,11 +1020,23 @@ impl Turn {
     /// what is brought up to date in front of the steps, and asked about.
     /// `air`: what flights in the air may write; `reuse_fills`: whether fills
     /// copied early are used.
+    #[cfg(test)]
     fn of(
         lists: &[TurnList],
         whole: &[(&Arc<crate::shadow::Shadow>, usize, usize)],
         air: &[(usize, usize)],
         reuse_fills: bool,
+    ) -> Turn {
+        let mut asked_cache = std::collections::HashMap::<usize, bool, std::hash::BuildHasherDefault<crate::host::AddressHash>>::default();
+        Self::of_cached(lists, whole, air, reuse_fills, &mut asked_cache)
+    }
+
+    fn of_cached(
+        lists: &[TurnList],
+        whole: &[(&Arc<crate::shadow::Shadow>, usize, usize)],
+        air: &[(usize, usize)],
+        reuse_fills: bool,
+        asked_cache: &mut std::collections::HashMap<usize, bool, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     ) -> Turn {
         const PAGE: usize = crate::watch::PAGE;
         let mut turn = Turn::default();
@@ -1051,13 +1122,22 @@ impl Turn {
             let front_part = list.prep.as_ref().is_some_and(|(_, part)| *part == 0);
             let early = at.filter(|_| front_part).and_then(asked);
             turn.any |= early.is_some();
-            for (shadow, from, to) in list.front.whole.iter().filter(|w| w.0.asked_ahead()) {
-                record_span(early, Arc::as_ptr(shadow) as usize, *from, *to);
-            }
-            for g in &list.front.given {
-                for (shadow, from, to) in g.iter() {
-                    if shadow.asked_ahead() {
-                        record_span(early, Arc::as_ptr(shadow) as usize, *from as usize, *to as usize);
+            if early.is_some() {
+                for (shadow, from, to) in list.front.whole.iter().filter(|w| {
+                    *asked_cache
+                        .entry(Arc::as_ptr(&w.0) as usize)
+                        .or_insert_with(|| w.0.asked_ahead())
+                }) {
+                    record_span(early, Arc::as_ptr(shadow) as usize, *from, *to);
+                }
+                for g in &list.front.given {
+                    for (shadow, from, to) in g.iter() {
+                        if *asked_cache
+                            .entry(Arc::as_ptr(shadow) as usize)
+                            .or_insert_with(|| shadow.asked_ahead())
+                        {
+                            record_span(early, Arc::as_ptr(shadow) as usize, *from as usize, *to as usize);
+                        }
                     }
                 }
             }
@@ -1081,7 +1161,11 @@ impl Turn {
             // before that write.
             saw_title_write |= list.writes_title;
         }
-        for &(shadow, from, to) in whole.iter().filter(|w| w.0.asked_ahead()) {
+        for &(shadow, from, to) in whole.iter().filter(|w| {
+            *asked_cache
+                .entry(Arc::as_ptr(w.0) as usize)
+                .or_insert_with(|| w.0.asked_ahead())
+        }) {
             if from >= to || crate::watch::skipped_by_kernel(from, to) {
                 continue;
             }
@@ -1184,7 +1268,7 @@ impl TurnPrep {
             .iter()
             .zip(folded)
             .map(|(list, front)| {
-                let deferred = list.deferred();
+                let deferred = list.deferred_read();
                 TurnList {
                     prep: list.prep(),
                     id: list.id(),
@@ -1196,7 +1280,9 @@ impl TurnPrep {
                 }
             })
             .collect();
-        let Turn { covered: valid_covered, missing: missing_ranges, fills: valid_fills, any } = Turn::of(&lists, whole, air, reuse_copy);
+        let mut asked_cache = std::collections::HashMap::<usize, bool, std::hash::BuildHasherDefault<crate::host::AddressHash>>::default();
+        let Turn { covered: valid_covered, missing: missing_ranges, fills: valid_fills, any } =
+            Turn::of_cached(&lists, whole, air, reuse_copy, &mut asked_cache);
         if !any {
             return None;
         }
@@ -1204,7 +1290,15 @@ impl TurnPrep {
         if !reuse_ask {
             // `Mode::Check`: verify `valid_covered` against the kernel at the
             // turn and still perform the full `all_ranges` ask on the lane.
-            let all_ranges: Vec<(usize, usize)> = whole.iter().filter(|w| w.0.asked_ahead()).map(|w| (w.1, w.2)).collect();
+            let all_ranges: Vec<(usize, usize)> = whole
+                .iter()
+                .filter(|w| {
+                    *asked_cache
+                        .entry(Arc::as_ptr(w.0) as usize)
+                        .or_insert_with(|| w.0.asked_ahead())
+                })
+                .map(|w| (w.1, w.2))
+                .collect();
             let stats = crate::watch::install_early_and_ask(&valid_covered, &all_ranges, true);
             stat_add(S_ASK_REUSED, stats.reused_ranges);
             stat_add(S_ASK_MISSING, stats.missing_ranges);

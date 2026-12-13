@@ -46,6 +46,7 @@ use windows::Win32::Graphics::Dxgi::{
 pub(super) struct Pending {
     pub(super) swap_chain: IDXGISwapChain3,
     pub(super) allow_tearing: bool,
+    pub(super) frame: u64,
     pub(super) generated: bool,
     pub(super) dlss_generated: bool,
 }
@@ -59,6 +60,9 @@ unsafe impl Send for Pending {}
 pub(super) struct Done {
     pub(super) status: windows::core::HRESULT,
     pub(super) finished_at: std::time::Instant,
+    pub(super) frame: u64,
+    pub(super) elapsed_us: u64,
+    pub(super) snapshot: Option<super::panel::PresentSnapshot>,
     pub(super) generated: bool,
     pub(super) dlss_generated: bool,
 }
@@ -262,6 +266,11 @@ pub(super) fn note_present_status(status: windows::core::HRESULT) {
 /// present, and nanoseconds it waited.
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Nanoseconds `victory-submit` waited inside `reserve_pipelined` / `take_all_previous`.
+pub(super) fn reserve_wait_ns_total() -> u64 {
+    STATS[3].load(Ordering::Relaxed)
+}
+
 fn enabled(setting: Option<&str>, late_free_present: bool, send_stage_on: bool) -> bool {
     if !late_free_present || !send_stage_on {
         return false;
@@ -371,12 +380,33 @@ fn run_present(job: Pending) -> Done {
     // `victory-send` runs no subsequent `ExecuteCommandLists` until `Present`
     // returns.
     let (status, finished_at, elapsed) = unsafe { present_now(&job.swap_chain, job.allow_tearing) };
+    crate::hdr::probe_after_present(&job.swap_chain);
     note_present_status(status);
+    let elapsed_us = elapsed.as_micros() as u64;
+    let slow_threshold_us = if status == windows::Win32::Foundation::S_OK {
+        15_000
+    } else {
+        20_000
+    };
+    if crate::panel_log_enabled() && elapsed_us >= slow_threshold_us {
+        tracing::info!(
+            target: "victory_gpu::perf",
+            frame = job.frame,
+            present_ms = format_args!("{:.2}", elapsed_us as f64 / 1e3),
+            status = format_args!("{:#010x}", status.0 as u32),
+            allow_tearing = job.allow_tearing,
+            "PRESENT_SLOW_LAG"
+        );
+    }
+    let snapshot = super::panel::capture_present_snapshot(finished_at, job.frame, elapsed_us);
     STATS[0].fetch_add(1, Ordering::Relaxed);
     STATS[1].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
     Done {
         status,
         finished_at,
+        frame: job.frame,
+        elapsed_us,
+        snapshot,
         generated: job.generated,
         dlss_generated: job.dlss_generated,
     }

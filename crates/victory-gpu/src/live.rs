@@ -367,7 +367,7 @@ pub(crate) static OCCLUSION_FAR: LiveBool =
 pub(crate) static SNAPSHOT_UAV_TABLES: LiveBool =
     LiveBool::new("VICTORY_SNAPSHOT_UAV_TABLES", || std::env::var_os("VICTORY_SNAPSHOT_UAV_TABLES").is_none_or(|v| v != "0"));
 /// A big list translated by several threads (`crate::list::thin`
-/// `Recording::split`; `VICTORY_THIN_SPLIT=1`; off by default): with
+/// `Recording::split`; `VICTORY_THIN_SPLIT`, on by default unless `0`): with
 /// [`crate::list::thin`]'s `SPLIT_MIN` or more pieces of a closed direct list
 /// (without `EXTERNAL`/HWRT ops) queued behind its translating thread, another
 /// thread takes the later ones into a list of ours of its own, begun with what
@@ -375,7 +375,7 @@ pub(crate) static SNAPSHOT_UAV_TABLES: LiveBool =
 /// `crate::draw::checkpoint`). Its host lists run right after the first part's,
 /// in recording order.
 pub(crate) static THIN_SPLIT: LiveBool =
-    LiveBool::new("VICTORY_THIN_SPLIT", || std::env::var_os("VICTORY_THIN_SPLIT").is_some_and(|v| v == "1"));
+    LiveBool::new("VICTORY_THIN_SPLIT", || std::env::var_os("VICTORY_THIN_SPLIT").is_none_or(|v| v != "0"));
 /// What the title set, followed from a list's words, compared with the
 /// translating thread's state where each piece begins: the evidence that
 /// [`THIN_SPLIT`] begins its parts right (`VICTORY_THIN_SPLIT_CHECK=1`; off
@@ -1240,7 +1240,7 @@ pub(crate) fn entries() -> &'static [Entry] {
         Entry {
             group: "Pipelines",
             label: "Thin: split the big list across threads",
-            description: "Experimental (off by default; VICTORY_THIN_SPLIT=1): when a closed direct list (without HWRT/external ops) has 4 or more pieces waiting behind its translating thread, spare threads take balanced slices of the tail into host lists that run in recording order, up to VICTORY_THIN_SPLIT_PARTS (default 8). Lowers the 'thin' wait on mega-lists.",
+            description: "On by default (VICTORY_THIN_SPLIT=0 disables): when a closed direct list (without HWRT/external ops) has 20 or more pieces waiting behind its translating thread, another thread takes the second half into a host list that runs in recording order (VICTORY_THIN_SPLIT_PARTS, default 2). Lowers the 'thin' wait on giant lists.",
             kind: Kind::Bool(&THIN_SPLIT),
             apply: None,
         },

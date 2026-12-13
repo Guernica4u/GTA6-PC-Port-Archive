@@ -270,6 +270,16 @@ fn pixel(format: i32) -> Option<Pixel> {
     })
 }
 
+/// Whether `VICTORY_REC` frame recording is currently armed/recording on presents.
+pub(crate) fn active_for_present() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("VICTORY_REC").is_some_and(|v| v == "0")) {
+        return false;
+    }
+    look();
+    STATE.load(Relaxed) == RECORDING
+}
+
 /// Looks at the key, and while recording records the read-back of `texture`
 /// (in the copy-source state), which shows the title's texture `of`.
 pub(crate) fn take(

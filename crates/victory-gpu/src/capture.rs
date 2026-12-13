@@ -231,6 +231,14 @@ pub(crate) fn present_plan(frame: u64) -> (bool, bool) {
     (save, save || listed(frame))
 }
 
+/// Side-effect-free check for whether capture wants the synchronous slow present path.
+pub(crate) fn active_for_present(frame: u64) -> bool {
+    MARK_PENDING.load(Relaxed)
+        || MARKED_FRAME.load(Relaxed) == frame
+        || folder().is_some()
+        || listed(frame)
+}
+
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     save_as(&frame_name(n), width, height, pitch, bgra, rows);

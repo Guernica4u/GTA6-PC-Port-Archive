@@ -247,7 +247,7 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
         std::thread::Builder::new()
             .name("victory-aside".into())
             .spawn(move || {
-                crate::cores::keep_on_fast_cores("victory-aside");
+                crate::cores::keep_on_other_cores("victory-aside");
                 jobs.into_iter().for_each(|job| job())
             })
             .ok()
@@ -274,12 +274,14 @@ pub(crate) const fn textures_switch() -> bool {
 /// carries: the write of the queue it was handed as, whether its host copy
 /// held its bytes already (they are in a list before: shown after this
 /// one), and whether a look again found it changed (looked at again in the
-/// next frame).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// next frame), and any detached staging state prepared off the list path.
+#[derive(Clone)]
 pub(crate) struct HandedSlot {
     pub(crate) write: u64,
     pub(crate) same: bool,
     pub(crate) soon: bool,
+    pub(crate) prepared: Option<Arc<crate::texture::PreparedStaging>>,
+    pub(crate) there: Option<u64>,
 }
 
 /// Slots the texture pass beside the lists left to them, in the order they
@@ -323,9 +325,9 @@ impl Handed {
 
     /// Those of [`Handed::take`] a list has served (or found served).
     pub(crate) fn release(&mut self, slots: &[(u32, HandedSlot)]) {
-        for &(index, slot) in slots {
-            if self.serving.get(&index) == Some(&slot.write) {
-                self.serving.remove(&index);
+        for (index, slot) in slots {
+            if self.serving.get(index) == Some(&slot.write) {
+                self.serving.remove(index);
             }
         }
     }
@@ -333,9 +335,9 @@ impl Handed {
     /// Those of [`Handed::take`] a list did not get to: first again.
     pub(crate) fn put_back(&mut self, slots: &[(u32, HandedSlot)]) {
         self.release(slots);
-        for &(index, slot) in slots.iter().rev() {
-            if self.slots.insert(index, slot).is_none() {
-                self.order.push_front(index);
+        for (index, slot) in slots.iter().rev() {
+            if self.slots.insert(*index, slot.clone()).is_none() {
+                self.order.push_front(*index);
             }
         }
     }
@@ -366,8 +368,10 @@ pub(crate) fn texture_pass(heap: usize) -> bool {
         std::thread::Builder::new()
             .name("victory-textures".into())
             .spawn(|| {
-                crate::cores::keep_on_fast_cores("victory-textures");
+                crate::cores::keep_on_other_cores("victory-textures");
                 loop {
+                    #[cfg(all(windows, feature = "diagnostics"))]
+                    crate::diag_state::set_textures(crate::diag_state::WorkerBusyState::Idle);
                     let heap = {
                         let mut jobs = TEXTURE_JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
                         while jobs.is_empty() {
@@ -375,6 +379,8 @@ pub(crate) fn texture_pass(heap: usize) -> bool {
                         }
                         jobs.remove(0)
                     };
+                    #[cfg(all(windows, feature = "diagnostics"))]
+                    crate::diag_state::set_textures(crate::diag_state::WorkerBusyState::Active);
                     let _aside = crate::timeline::span("beside: the heap's textures");
                     // (A panic ends this pass, not the thread.)
                     let _ = std::panic::catch_unwind(|| crate::draw::aside_texture_pass(heap));
@@ -474,7 +480,13 @@ mod tests {
     /// what a list did not get to comes first again.
     #[test]
     fn slots_handed_back_come_first_in_order_and_once() {
-        let slot = |write| HandedSlot { write, same: false, soon: false };
+        let slot = |write| HandedSlot {
+            write,
+            same: false,
+            soon: false,
+            prepared: None,
+            there: None,
+        };
         let mut handed = Handed::default();
         handed.hand(5, slot(1));
         handed.hand(3, slot(2));
@@ -482,7 +494,7 @@ mod tests {
         assert_eq!(handed.len(), 2);
         assert!(handed.holds(5, 3) && !handed.holds(5, 1) && !handed.holds(9, 1));
         let taken = handed.take(1);
-        assert_eq!(taken, vec![(5, slot(3))]);
+        assert!(taken.len() == 1 && taken[0].0 == 5 && taken[0].1.write == 3 && !taken[0].1.same && !taken[0].1.soon);
         // (Served by a list now: still not the pass's.)
         assert!(handed.holds(5, 3) && handed.len() == 1);
         handed.hand(7, slot(4));

@@ -48,8 +48,17 @@ pub(crate) fn on() -> bool {
 /// be asked for (it is `asked + 1` then). A round asked for and not begun
 /// yet (`asked >= done + 2`: the one before it is not done) begins after
 /// now; with `asked == done + 1` round `asked` may be running already.
+#[cfg(test)]
 pub(crate) fn round_after(asked: u64, done: u64) -> (u64, bool) {
     if asked >= done + 2 { (asked, false) } else { (asked + 1, true) }
+}
+
+/// Variant of [`round_after`] when [`SYNC_ROUNDS`] coalesces multiple pending
+/// rounds into one worker pass and tracks `running` (the highest round already
+/// begun) explicitly: any `asked > running` has not started yet.
+#[cfg(windows)]
+pub(crate) fn round_after_running(asked: u64, running: u64) -> (u64, bool) {
+    if asked > running { (asked, false) } else { (asked + 1, true) }
 }
 
 thread_local! {
@@ -218,6 +227,53 @@ mod tests {
         for (call, round) in given {
             if let Some(&at) = began.get(&round) {
                 assert!(at > call, "round {round} began at {at}, before the call at {call}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn coalesced_running_rounds_still_begin_after_the_call() {
+        let (mut asked, mut done, mut running) = (0u64, 0u64, 0u64);
+        let mut began: std::collections::HashMap<u64, u64> = Default::default();
+        let mut given: Vec<(u64, u64)> = Vec::new();
+        let mut target: Option<u64> = None;
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        for call in 1..5000u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            match seed % 4 {
+                0 => {
+                    let (round, ask) = round_after_running(asked, running);
+                    if ask {
+                        asked += 1;
+                    }
+                    given.push((call, round));
+                }
+                1 => {
+                    asked += 1;
+                }
+                2 => {
+                    if let Some(t) = target.take() {
+                        done = done.max(t);
+                    }
+                }
+                _ => {
+                    if target.is_none() && asked > done {
+                        let t = asked;
+                        running = t;
+                        target = Some(t);
+                        for r in (done + 1)..=t {
+                            began.insert(r, call);
+                        }
+                    }
+                }
+            }
+        }
+        for (call, round) in given {
+            if let Some(&at) = began.get(&round) {
+                assert!(at > call, "coalesced round {round} began at {at}, before the call at {call}");
             }
         }
     }

@@ -119,15 +119,73 @@ impl HostHeap {
 
 /// What is known of a record a list's tables hold, in that recording of the
 /// list ([`HostHeap::make_listed`]).
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Listed {
+    pub(crate) ready_epoch: u64,
+    pub(crate) ready_tested: usize,
+    pub(crate) tabled_slot: u32,
     pub(crate) kind: Option<victory_shader::native::ResourceType>,
     pub(crate) texture: bool,
-    /// Read at this epoch of the list ([`crate::host::HostList::epoch`]) with
-    /// this depth target tested: up to date; and whether it is that target's.
-    pub(crate) ready: (u64, usize, bool),
-    /// The title's slot last noted for it, and whether the draw read it.
-    pub(crate) tabled: Option<(u32, bool)>,
+    /// Bit 0: `ready` depth match; bit 1: `tabled` present; bit 2: `tabled` was read.
+    pub(crate) flags: u8,
+}
+
+impl Listed {
+    const FLAG_READY_DEPTH: u8 = 1 << 0;
+    const FLAG_TABLED_SOME: u8 = 1 << 1;
+    const FLAG_TABLED_READ: u8 = 1 << 2;
+
+    #[inline]
+    pub(crate) const fn new(kind: Option<victory_shader::native::ResourceType>, texture: bool) -> Self {
+        const {
+            assert!(std::mem::size_of::<Listed>() == 24);
+        };
+        Self {
+            ready_epoch: 0,
+            ready_tested: 0,
+            tabled_slot: 0,
+            kind,
+            texture,
+            flags: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn ready(self) -> (u64, usize, bool) {
+        (self.ready_epoch, self.ready_tested, self.flags & Self::FLAG_READY_DEPTH != 0)
+    }
+
+    #[inline]
+    pub(crate) const fn set_ready(&mut self, epoch: u64, tested: usize, depth: bool) {
+        self.ready_epoch = epoch;
+        self.ready_tested = tested;
+        if depth {
+            self.flags |= Self::FLAG_READY_DEPTH;
+        } else {
+            self.flags &= !Self::FLAG_READY_DEPTH;
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn tabled(self) -> Option<(u32, bool)> {
+        if self.flags & Self::FLAG_TABLED_SOME != 0 {
+            Some((self.tabled_slot, self.flags & Self::FLAG_TABLED_READ != 0))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn set_tabled(&mut self, slot: u32, was_read: bool) {
+        self.tabled_slot = slot;
+        self.flags |= Self::FLAG_TABLED_SOME;
+        if was_read {
+            self.flags |= Self::FLAG_TABLED_READ;
+        } else {
+            self.flags &= !Self::FLAG_TABLED_READ;
+        }
+    }
 }
 
 /// Where [`HostHeap::make_listed`] copied a fresh-table descriptor from.
@@ -246,7 +304,7 @@ impl ListViews {
         }
         let mut old = Vec::with_capacity(self.made.len());
         old.extend(self.made.drain().map(|(_, entry)| entry));
-        crate::host::later(move || drop(old));
+        crate::host::drop_later(old);
     }
 
     pub(super) fn new() -> Option<ListViews> {
@@ -383,8 +441,8 @@ pub(crate) fn mirror_cache_view_with<R>(key: u64, f: impl FnOnce(&View) -> R) ->
     MIRROR_CACHE.with(|cache| {
         let cache = cache.borrow();
         let cache = cache.as_ref()?;
-        let entry = cache.made.get(&key)?;
-        Some(f(&entry.6))
+        let hot = cache.made.get(&key)?;
+        Some(f(&cache.cold_at(hot.place).view))
     })
 }
 
@@ -473,20 +531,85 @@ pub(super) fn mirror_cache_range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-pub(super) struct MirrorCache {
+pub(super) struct MirrorHot {
+    pub(super) place: u32,
+    pub(super) size: u32,
+    pub(super) verified_epoch: std::cell::Cell<u64>,
+    pub(super) kept: Kept,
+    pub(super) view_kind: Option<victory_shader::native::ResourceType>,
+    pub(super) flags: u8,
+}
+
+impl MirrorHot {
+    const FLAG_TWINNED: u8 = 1 << 0;
+    const FLAG_TLAS: u8 = 1 << 1;
+
+    #[inline]
+    pub(super) fn new(
+        place: u32,
+        meta_size: u32,
+        twinned: bool,
+        tlas: bool,
+        epoch: u64,
+        kept: Kept,
+        view_kind: Option<victory_shader::native::ResourceType>,
+    ) -> Self {
+        const {
+            assert!(std::mem::size_of::<MirrorHot>() <= 32);
+        };
+        let size = if kept.is_some() { meta_size } else { 0 };
+        let mut flags = 0u8;
+        if twinned {
+            flags |= Self::FLAG_TWINNED;
+        }
+        if tlas {
+            flags |= Self::FLAG_TLAS;
+        }
+        Self {
+            place,
+            size,
+            verified_epoch: std::cell::Cell::new(epoch),
+            kept,
+            view_kind,
+            flags,
+        }
+    }
+
+    #[inline]
+    pub(super) fn twinned(&self) -> bool {
+        self.flags & Self::FLAG_TWINNED != 0
+    }
+
+    #[inline]
+    pub(super) fn is_tlas(&self) -> bool {
+        self.flags & Self::FLAG_TLAS != 0
+    }
+}
+
+pub(super) struct MirrorCold {
+    pub(super) made_at: (u64, u64, u64),
+    pub(super) meta: BufferMeta,
+    pub(super) view: View,
+}
+
+pub(crate) struct MirrorCache {
     pub(super) heap: ID3D12DescriptorHeap,
     pub(super) start: usize,
     pub(super) step: usize,
-    /// Record -> (place, whether a twin was made, scoped copies stamp,
-    /// last verified global `copies_changed()` epoch, what it keeps, cached
-    /// buffer metadata, cached View).
+    /// Record -> compact hot metadata kept inside HashMap buckets; cold
+    /// `made_at`, `BufferMeta`, and `View` live in `cold` indexed by `place >> 1`.
     pub(super) made: std::collections::HashMap<
         u64,
-        (u32, bool, (u64, u64, u64), std::cell::Cell<u64>, Kept, BufferMeta, View),
+        MirrorHot,
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
+    pub(super) cold: Vec<MirrorCold>,
     /// The frame it was last begun anew in.
     pub(super) begun: u64,
+    /// Per-thread staggered expiry period so worker threads never flush in lockstep.
+    pub(super) max_frames: u64,
+    /// Per-thread initial stagger offset preserved across global [`MIRROR_ROUND`] resets.
+    stagger_offset: u64,
     /// [`MIRROR_ROUND`] when it was begun anew.
     pub(super) round: u64,
 }
@@ -497,9 +620,9 @@ pub(super) static MIRROR_ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic
 
 /// Has every thread's [`MirrorCache`] begin anew at its next use, letting go
 /// of the host copies its views keep. Each of the twelve translating threads
-/// keeps up to 32,768 views for up to 240 frames (10 s), and a window of
-/// title memory one of them keeps is not let go (`crate::shadow::let_go_idle`
-/// sees it held): with the commit running out, that is 10 s more of windows.
+/// keeps up to 32,768 views for staggered windows of ~180-300 frames, so a
+/// window of title memory one of them keeps is eventually let go while avoiding
+/// lockstep multi-thread flushes.
 pub(crate) fn mirror_caches_anew() {
     MIRROR_ROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -511,13 +634,13 @@ impl MirrorCache {
     /// 64,000 (play-1127-1010), the rest made again (`make_twinned`, a
     /// seventh of the translating threads' time).
     pub(super) const SLOTS: u32 = 65536;
-    /// Frames after which a cache is begun anew whether full or not, so the
-    /// host copies its views keep are not held long after the title let
-    /// them go.
-    pub(super) const FRAMES: u64 = 240;
 
     pub(super) fn new() -> Option<Self> {
+        static NEXT_STAGGER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let host = host()?;
+        let slot = NEXT_STAGGER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stagger_offset = (slot * 13) % 120;
+        let max_frames = 180 + (slot * 23) % 120;
         // SAFETY: plain object creation.
         unsafe {
             let heap: ID3D12DescriptorHeap = host
@@ -535,10 +658,23 @@ impl MirrorCache {
                 start,
                 step,
                 made: Default::default(),
-                begun: crate::frame::current(),
+                cold: Vec::new(),
+                begun: crate::frame::current().saturating_sub(stagger_offset),
+                max_frames,
+                stagger_offset,
                 round: MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed),
             })
         }
+    }
+
+    pub(super) fn expired(&self, frame: u64) -> bool {
+        frame >= self.begun + self.max_frames
+    }
+
+    pub(super) fn reset_for_round(&mut self, frame: u64, round: u64) {
+        self.round = round;
+        self.begun = frame.saturating_sub(self.stagger_offset);
+        self.begin_anew();
     }
 
     /// Empties the cache, keeping the map's room. Taking the map left it with
@@ -546,14 +682,35 @@ impl MirrorCache {
     /// rehashing each time on the translating thread (`reserve_rehash`, with
     /// the page faults of its fresh tables: 1.4% of the process, all of it on
     /// the lists' critical path, in a CPU profile of open-world play). What
-    /// the views keep is still let go later, off this thread.
+    /// the views keep is still let go later on `victory-drop`, collecting only
+    /// `ID3D12Resource` handles so the drained `Vec` stays small in mimalloc.
+    #[inline]
+    pub(super) fn cold_at(&self, place: u32) -> &MirrorCold {
+        &self.cold[(place as usize) >> 1]
+    }
+
+    pub(super) fn insert_or_update(&mut self, key: u64, hot: MirrorHot, cold: MirrorCold) -> &MirrorHot {
+        let idx = (hot.place as usize) >> 1;
+        if idx < self.cold.len() {
+            self.cold[idx] = cold;
+        } else {
+            debug_assert_eq!(idx, self.cold.len());
+            self.cold.push(cold);
+        }
+        self.made.entry(key).insert_entry(hot).into_mut()
+    }
+
     pub(super) fn begin_anew(&mut self) {
         if self.made.is_empty() {
+            self.cold.clear();
             return;
         }
-        let mut old = Vec::with_capacity(self.made.len());
-        old.extend(self.made.drain().map(|(_, entry)| entry));
-        crate::host::later(move || drop(old));
+        const {
+            assert!(!std::mem::needs_drop::<MirrorCold>());
+        };
+        let old: Vec<ID3D12Resource> = self.made.drain().filter_map(|(_, entry)| entry.kept).collect();
+        self.cold.clear();
+        crate::host::drop_later(old);
     }
 
     pub(super) fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -669,19 +826,17 @@ pub(super) fn made_view_with(
         // Memory short ([`mirror_caches_anew`]): begun anew first.
         let round = MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed);
         if cache.round != round {
-            cache.round = round;
-            cache.begun = crate::frame::current();
-            cache.begin_anew();
+            cache.reset_for_round(crate::frame::current(), round);
         }
         let epoch = crate::shadow::copies_changed();
         let mut computed_stamp: Option<(u64, u64, u64)> = None;
-        if let Some((place, twinned, made_at, verified_epoch, kept, _, _)) = cache.made.get(&key) {
-            let valid = if verified_epoch.get() == epoch {
+        if let Some(hot) = cache.made.get(&key) {
+            let valid = if hot.verified_epoch.get() == epoch {
                 true
             } else if let Some(s) = crate::shadow::copies_stamp(address, len.max(1)) {
                 computed_stamp = Some(s);
-                if s == *made_at {
-                    verified_epoch.set(epoch);
+                if s == cache.cold_at(hot.place).made_at {
+                    hot.verified_epoch.set(epoch);
                     true
                 } else {
                     false
@@ -690,13 +845,14 @@ pub(super) fn made_view_with(
                 return make_staged(keep);
             };
             if valid {
-                copy(cache.slot(*place), dst);
-                if *twinned && let Some(dst_twin) = dst_twin {
-                    copy(cache.slot(*place + 1), dst_twin);
+                let twinned = hot.twinned();
+                copy(cache.slot(hot.place), dst);
+                if twinned && let Some(dst_twin) = dst_twin {
+                    copy(cache.slot(hot.place + 1), dst_twin);
                 }
                 bump(&MIRROR_HITS, 4);
-                keep(KeepIt::Lent(kept.as_ref()));
-                return MadeIn::Direct { twinned: *twinned };
+                keep(KeepIt::Lent(hot.kept.as_ref()));
+                return MadeIn::Direct { twinned };
             }
         }
         let stamp = match computed_stamp {
@@ -709,11 +865,11 @@ pub(super) fn made_view_with(
         // Full, or old: begun anew (what it kept goes with it, let go on the
         // thread of things let go later).
         let frame = crate::frame::current();
-        if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS || frame >= cache.begun + MirrorCache::FRAMES {
+        if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS || cache.expired(frame) {
             cache.begun = frame;
             cache.begin_anew();
         }
-        let place = cache.made.get(&key).map_or(2 * cache.made.len() as u32, |e| e.0);
+        let place = cache.made.get(&key).map_or(2 * cache.made.len() as u32, |h| h.place);
         let Some(kept) = with_own_twin(cache.slot(place + 1), || make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))) else {
             return MadeIn::None;
         };
@@ -724,12 +880,22 @@ pub(super) fn made_view_with(
             copy(cache.slot(place + 1), dst_twin);
         }
         // (The cache keeps the reference made; the slot is lent it.)
-        let entry = cache
-            .made
-            .entry(key)
-            .insert_entry((place, twinned, stamp, std::cell::Cell::new(epoch), kept, meta, view.clone()))
-            .into_mut();
-        keep(KeepIt::Lent(entry.4.as_ref()));
+        let hot = MirrorHot::new(
+            place,
+            meta.size,
+            twinned,
+            super::tlas_view_va(view).is_some(),
+            epoch,
+            kept,
+            crate::draw::view_kind(view),
+        );
+        let cold = MirrorCold {
+            made_at: stamp,
+            meta,
+            view: view.clone(),
+        };
+        let entry = cache.insert_or_update(key, hot, cold);
+        keep(KeepIt::Lent(entry.kept.as_ref()));
         MadeIn::Direct { twinned }
     })
 }

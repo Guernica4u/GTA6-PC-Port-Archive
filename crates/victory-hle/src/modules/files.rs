@@ -535,6 +535,7 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    let _stall = victory_gpu::StallProbe::begin("file_read", len as usize, 0);
     super::xmem::before_kernel_write(buffer as usize, len as usize);
     before_overlapped(overlapped);
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);

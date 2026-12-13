@@ -364,6 +364,8 @@ fn lane_priority() -> bool {
 enum Part {
     /// The submitting thread.
     Lane,
+    /// Worker pool `victory-submit` blocks on during every `refresh_each` flush.
+    Wide,
     /// One it or the title waits for.
     Helper,
     /// One whose work nothing waits for at once.
@@ -374,16 +376,22 @@ enum Part {
 fn part_of(what: &str) -> Part {
     match what {
         "victory-submit" => Part::Lane,
-        "victory-textures" | "victory-list" => Part::Beside,
+        "victory-wide" | "victory-list-urgent" => Part::Wide,
+        "victory-textures" | "victory-list" | "victory-stood-watch" => Part::Beside,
         _ => Part::Helper,
     }
+}
+
+/// Whether `part` receives the dedicated lane CPU set rather than the shared helper pool.
+const fn uses_lane_core(part: Part) -> bool {
+    matches!(part, Part::Lane)
 }
 
 /// The priority of a thread that is `part` (Windows' numbers: 0 normal,
 /// 1 above, 2 highest).
 fn priority_of(part: Part, raised: bool) -> i32 {
     match (part, raised) {
-        (Part::Lane, true) => 2,
+        (Part::Lane | Part::Wide, true) => 2,
         (Part::Lane, false) | (Part::Helper, true) => 1,
         _ => 0,
     }
@@ -420,7 +428,7 @@ pub(crate) fn settle() {
     let raised = lane_priority();
     for &(thread, part) in ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         let sets = match &one {
-            Some((own, _)) if part == Part::Lane => own,
+            Some((own, _)) if uses_lane_core(part) => own,
             _ => &helpers,
         };
         // (No sets, where the processors are all alike: any processor.)
@@ -599,6 +607,54 @@ pub(crate) fn list_other_cpus() -> Option<usize> {
     let sets = cpu_sets();
     let own = list_sets(&sets, &fast_of(&sets), true, stage());
     (!own.is_empty()).then_some(own.len())
+}
+
+/// Public count of non-fast logical CPUs (e.g. CCD1 on a dual-CCD X3D CPU)
+/// when non-fast isolation is active.
+pub fn other_cpus_count() -> Option<usize> {
+    list_other_cpus()
+}
+
+/// Pins the current background thread onto the non-fast CPU complex/class
+/// (both `SetThreadSelectedCpuSets` and `SetThreadAffinityMask`) so background
+/// decoders/mappers cannot preempt the title or `victory-submit` on CCD0.
+pub fn keep_on_other_cores(what: &'static str) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadAffinityMask, SetThreadSelectedCpuSets,
+    };
+    if !list_other() {
+        return;
+    }
+    static OTHER: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
+    let (own, hard_mask) = OTHER.get_or_init(|| {
+        let sets = cpu_sets();
+        let own = list_sets(&sets, &fast_of(&sets), true, stage());
+        let mask = mask_of_sets(&own);
+        (own, mask)
+    });
+    if own.is_empty() && *hard_mask == 0 {
+        return;
+    }
+    // SAFETY: our current thread's pseudo handle and valid cached CPU set IDs / affinity mask.
+    unsafe {
+        if *hard_mask != 0 {
+            SetThreadAffinityMask(GetCurrentThread(), *hard_mask);
+        }
+        if !own.is_empty() {
+            SetThreadSelectedCpuSets(GetCurrentThread(), own.as_ptr(), own.len() as u32);
+        }
+    }
+    static LOGGED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if !logged.contains(&what) {
+        logged.push(what);
+        tracing::info!(
+            what,
+            mask = format_args!("{hard_mask:#x}"),
+            cpus = own.len(),
+            "pinned background worker off fast cores (VICTORY_LIST_OTHER)"
+        );
+    }
 }
 
 /// Group-0 logical processor affinity bitmask for the given CPU set IDs.
@@ -943,8 +999,14 @@ mod tests {
 
     #[test]
     fn the_lane_stands_level_with_the_titles_workers() {
+        assert_eq!(part_of("victory-wide"), Part::Wide);
+        assert_eq!(part_of("victory-list-urgent"), Part::Wide);
+        assert!(uses_lane_core(Part::Lane));
+        assert!(!uses_lane_core(Part::Wide));
+        assert!(!uses_lane_core(Part::Helper));
+        assert!(!uses_lane_core(Part::Beside));
         let of = |what| priority_of(part_of(what), true);
-        assert_eq!((of("victory-submit"), of("victory-wide"), of("victory-land")), (2, 1, 1));
+        assert_eq!((of("victory-submit"), of("victory-wide"), of("victory-list-urgent"), of("victory-land")), (2, 2, 2, 1));
         assert_eq!((of("victory-relay"), of("victory-heap-sync"), of("victory-textures")), (1, 1, 0));
         let before = |what| priority_of(part_of(what), false);
         assert_eq!((before("victory-submit"), before("victory-wide")), (1, 0));

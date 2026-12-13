@@ -93,6 +93,12 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Whether `resource`'s host copy currently has an upload on the ahead copy queue.
+pub(crate) fn pending(resource: This) -> bool {
+    crate::resource::made_copy(resource)
+        .is_some_and(|c| c.ahead.load(std::sync::atomic::Ordering::Acquire) == PENDING)
+}
+
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
 pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
@@ -422,6 +428,7 @@ pub(crate) fn listed(copy: &HostTexture) {
     }
     STATS[5].fetch_add(1, Relaxed);
     promote_serials(&[copy.serial]);
+    let _stall = crate::StallProbe::begin("ahead_listed", copy.serial as usize, 0);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
@@ -539,7 +546,7 @@ impl Worker {
     }
 
     fn work(mut self) {
-        crate::cores::keep_helper_on_fast_cores("uploads-ahead");
+        crate::cores::keep_on_other_cores("uploads-ahead");
         let mut value = 0u64;
         let mut next_slot = 0usize;
         let mut pending: Option<PendingBatch> = None;
@@ -587,7 +594,7 @@ impl Worker {
                         self.finish_pending(done);
                     }
                 }
-                job.staging.refresh();
+                job.staging.refresh_background();
             }
             let (staged, unstaged): (Vec<_>, Vec<_>) = jobs
                 .into_iter()

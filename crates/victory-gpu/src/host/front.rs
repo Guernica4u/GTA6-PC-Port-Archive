@@ -4,19 +4,68 @@
 
 use super::*;
 
+const BIG_SPAN_SHADOW_MIN: u64 = 16 << 20;
+const BIG_SPAN_NEAR_GAP: usize = 512 << 10;
+const BIG_SPAN_MAX: usize = 8;
+
+fn merge_big_span(spans: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let pos = spans.partition_point(|s| s.0 < from);
+    spans.insert(pos, (from, to));
+    let mut write = 0usize;
+    for read in 1..spans.len() {
+        let (a, b) = spans[read];
+        if a <= spans[write].1.saturating_add(BIG_SPAN_NEAR_GAP) {
+            spans[write].1 = spans[write].1.max(b);
+        } else {
+            write += 1;
+            spans[write] = (a, b);
+        }
+    }
+    spans.truncate(write + 1);
+    if spans.len() > BIG_SPAN_MAX {
+        let lo = spans[0].0;
+        let hi = spans.last().map_or(lo, |s| s.1);
+        spans[0] = (lo, hi);
+        spans.truncate(1);
+    }
+}
+
+fn add_big_span(
+    big_spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    from: usize,
+    to: usize,
+) {
+    if shadow.span().1 < BIG_SPAN_SHADOW_MIN || from >= to {
+        return;
+    }
+    let key = std::sync::Arc::as_ptr(shadow) as usize;
+    if let Some((_, spans)) = big_spans
+        .iter_mut()
+        .find(|(s, _)| std::sync::Arc::as_ptr(s) as usize == key)
+    {
+        merge_big_span(spans, from, to);
+    } else {
+        big_spans.push((shadow.clone(), vec![(from, to)]));
+    }
+}
+
 /// Incremental [`ListFront`] accumulator maintained on [`Deferred`] during
 /// parallel command-list recording (`defer_refresh`, `defer_gpu_write`,
 /// `defer_texture`), avoiding O(steps) rescanning on `victory-submit`.
 pub(super) struct FrontAcc {
     copies: Vec<(usize, usize, usize, bool)>,
-    copies_at: ByCopy<usize>,
     copies_last: usize,
     whole: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    whole_at: ByCopy<usize>,
     whole_last: usize,
+    index: ByCopy<(u32, u32)>,
     write_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     write_shadows_at: ByCopy<()>,
     textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+    big_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     #[cfg(feature = "diagnostics")]
     exact: Vec<(usize, usize)>,
     /// Set if `put_refreshes` spliced steps out of order; falls back to
@@ -28,14 +77,14 @@ impl Default for FrontAcc {
     fn default() -> Self {
         Self {
             copies: Vec::new(),
-            copies_at: ByCopy::default(),
             copies_last: usize::MAX,
             whole: Vec::new(),
-            whole_at: ByCopy::default(),
             whole_last: usize::MAX,
+            index: ByCopy::default(),
             write_shadows: Vec::new(),
             write_shadows_at: ByCopy::default(),
             textures: Vec::new(),
+            big_spans: Vec::new(),
             #[cfg(feature = "diagnostics")]
             exact: Vec::new(),
             dirty: false,
@@ -70,30 +119,46 @@ impl FrontAcc {
             }
         }
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let wi = if self
+        let whole_hit = self
             .whole
             .get(self.whole_last)
             .is_some_and(|w| std::sync::Arc::as_ptr(&w.0) as usize == key)
-        {
-            self.whole_last
-        } else {
-            *self.whole_at.entry(key).or_insert_with(|| {
-                self.whole.push((shadow.clone(), usize::MAX, 0));
-                self.whole.len() - 1
-            })
+            .then_some(self.whole_last);
+        let copies_hit = self
+            .copies
+            .get(self.copies_last)
+            .is_some_and(|c| c.0 == key)
+            .then_some(self.copies_last);
+        let (wi, ci) = match (whole_hit, copies_hit) {
+            (Some(wi), Some(ci)) => (wi, ci),
+            _ => {
+                let entry = self.index.entry(key).or_insert((u32::MAX, u32::MAX));
+                let wi = if let Some(wi) = whole_hit {
+                    wi
+                } else {
+                    if entry.0 == u32::MAX {
+                        self.whole.push((shadow.clone(), usize::MAX, 0));
+                        entry.0 = (self.whole.len() - 1) as u32;
+                    }
+                    entry.0 as usize
+                };
+                let ci = if let Some(ci) = copies_hit {
+                    ci
+                } else {
+                    if entry.1 == u32::MAX {
+                        self.copies.push((key, usize::MAX, 0, false));
+                        entry.1 = (self.copies.len() - 1) as u32;
+                    }
+                    entry.1 as usize
+                };
+                (wi, ci)
+            }
         };
         self.whole_last = wi;
         let w = &mut self.whole[wi];
         (w.1, w.2) = (w.1.min(from), w.2.max(to));
+        add_big_span(&mut self.big_spans, shadow, from, to);
 
-        let ci = if self.copies.get(self.copies_last).is_some_and(|c| c.0 == key) {
-            self.copies_last
-        } else {
-            *self.copies_at.entry(key).or_insert_with(|| {
-                self.copies.push((key, usize::MAX, 0, false));
-                self.copies.len() - 1
-            })
-        };
         self.copies_last = ci;
         let c = &mut self.copies[ci];
         if before_write || !c.3 {
@@ -103,7 +168,9 @@ impl FrontAcc {
 
     #[inline]
     pub(super) fn is_written(&self, key: usize) -> bool {
-        self.copies_at.get(&key).is_some_and(|&ci| self.copies[ci].3)
+        self.index
+            .get(&key)
+            .is_some_and(|&(_, ci)| ci != u32::MAX && self.copies[ci as usize].3)
     }
 
     #[inline]
@@ -118,10 +185,12 @@ impl FrontAcc {
         let ci = if self.copies.get(self.copies_last).is_some_and(|c| c.0 == key) {
             self.copies_last
         } else {
-            *self.copies_at.entry(key).or_insert_with(|| {
+            let entry = self.index.entry(key).or_insert((u32::MAX, u32::MAX));
+            if entry.1 == u32::MAX {
                 self.copies.push((key, usize::MAX, 0, false));
-                self.copies.len() - 1
-            })
+                entry.1 = (self.copies.len() - 1) as u32;
+            }
+            entry.1 as usize
         };
         self.copies_last = ci;
         self.copies[ci].3 = true;
@@ -150,20 +219,16 @@ impl FrontAcc {
         if self.copies.capacity() > cap_most {
             self.copies.shrink_to(cap_most);
         }
-        self.copies_at.clear();
-        if self.copies_at.capacity() > cap_most {
-            self.copies_at.shrink_to(cap_most);
-        }
         self.copies_last = usize::MAX;
         self.whole.clear();
         if self.whole.capacity() > cap_most {
             self.whole.shrink_to(cap_most);
         }
-        self.whole_at.clear();
-        if self.whole_at.capacity() > cap_most {
-            self.whole_at.shrink_to(cap_most);
-        }
         self.whole_last = usize::MAX;
+        self.index.clear();
+        if self.index.capacity() > cap_most {
+            self.index.shrink_to(cap_most);
+        }
         self.write_shadows.clear();
         if self.write_shadows.capacity() > cap_most {
             self.write_shadows.shrink_to(cap_most);
@@ -176,6 +241,7 @@ impl FrontAcc {
         if self.textures.capacity() > cap_most {
             self.textures.shrink_to(cap_most);
         }
+        self.big_spans.clear();
         #[cfg(feature = "diagnostics")]
         {
             self.exact.clear();
@@ -205,6 +271,7 @@ impl FrontAcc {
             write_shadows: self.write_shadows.clone(),
             given: given.to_vec(),
             textures: if textures { self.textures.clone() } else { Vec::new() },
+            big_spans: self.big_spans.clone(),
             #[cfg(feature = "diagnostics")]
             exact: self.exact.clone(),
         }
@@ -288,6 +355,8 @@ pub(super) struct ListFront {
     pub(super) given: Vec<std::sync::Arc<Vec<aside::Refresh>>>,
     /// The textures to bring up to date, in order.
     pub(super) textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// Up to 8 disjoint sub-spans (`512 KiB` merge gap) for shadows `>= 16 MiB`.
+    pub(super) big_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     /// Diagnostics ([`ASK_COVER`]): the title ranges of its refreshes of
     /// copies asked about ahead, those that touch the one before joined.
     #[cfg(feature = "diagnostics")]
@@ -371,6 +440,7 @@ pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut write_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
     let mut write_shadows_at: ByCopy<()> = ByCopy::default();
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
+    let mut big_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
     #[cfg(feature = "diagnostics")]
     let mut exact: Vec<(usize, usize)> = Vec::new();
     for step in steps {
@@ -396,6 +466,7 @@ pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
                 whole_last = wi;
                 let w = &mut whole[wi];
                 (w.1, w.2) = (w.1.min(*from), w.2.max(to));
+                add_big_span(&mut big_spans, shadow, *from, to);
 
                 let ci = if copies.get(copies_last).is_some_and(|c| c.0 == key) {
                     copies_last
@@ -445,6 +516,7 @@ pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
         write_shadows,
         given: Vec::new(),
         textures: staged,
+        big_spans,
         #[cfg(feature = "diagnostics")]
         exact,
     }
@@ -509,6 +581,77 @@ pub(super) fn join_whole(fronts: &[ListFront]) -> Vec<(&std::sync::Arc<crate::sh
         }
     }
     out
+}
+
+/// Builds the write-watch ask ranges across `fronts`, keeping up to `8` disjoint
+/// sub-spans (merging gaps `<= 512 KiB`) for `>= 16 MiB` shadows and filtering out
+/// GPU-only synced sub-ranges so `ZwGetWriteWatch` avoids giant 174-256 MiB hulls.
+pub(super) fn join_ask_ranges(fronts: &[ListFront]) -> Vec<(usize, usize)> {
+    let whole = join_whole(fronts);
+    join_ask_ranges_with_whole(fronts, &whole)
+}
+
+/// [`join_ask_ranges`] reusing a precomputed [`join_whole`] slice.
+pub(super) fn join_ask_ranges_with_whole(
+    fronts: &[ListFront],
+    whole: &[(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut big: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+    for front in fronts {
+        for (shadow, spans) in &front.big_spans {
+            if !shadow.asked_ahead() {
+                continue;
+            }
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let dst = if let Some((_, d)) = big.iter_mut().find(|(k, _)| *k == key) {
+                d
+            } else {
+                big.push((key, Vec::new()));
+                &mut big.last_mut().unwrap().1
+            };
+            for &(from, to) in spans {
+                merge_big_span(dst, from, to);
+            }
+        }
+        for g in &front.given {
+            for (shadow, from, to) in g.iter() {
+                if shadow.span().1 < BIG_SPAN_SHADOW_MIN || !shadow.asked_ahead() {
+                    continue;
+                }
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let dst = if let Some((_, d)) = big.iter_mut().find(|(k, _)| *k == key) {
+                    d
+                } else {
+                    big.push((key, Vec::new()));
+                    &mut big.last_mut().unwrap().1
+                };
+                merge_big_span(dst, *from as usize, *to as usize);
+            }
+        }
+    }
+    let mut ranges = Vec::with_capacity(whole.len() + big.len() * 4);
+    for &(shadow, from, to) in whole {
+        if !shadow.asked_ahead() {
+            continue;
+        }
+        if shadow.span().1 >= BIG_SPAN_SHADOW_MIN
+            && let Some((_, spans)) = big
+                .iter()
+                .find(|(k, _)| *k == std::sync::Arc::as_ptr(shadow) as usize)
+            && !spans.is_empty()
+        {
+            for &(sf, st) in spans {
+                if !crate::recomp_mem::is_gpu_only_range_synced(sf as u64, (st - sf) as u64) {
+                    ranges.push((sf, st));
+                }
+            }
+            continue;
+        }
+        if !crate::recomp_mem::is_gpu_only_range_synced(from as u64, (to - from) as u64) {
+            ranges.push((from, to));
+        }
+    }
+    ranges
 }
 
 /// Fold submission lists per copy on helper threads while waiting for flights
@@ -1031,5 +1174,28 @@ mod front_tests {
                 .collect();
             assert_eq!(joined, want_front);
         }
+    }
+
+    #[test]
+    fn merge_big_span_preserves_up_to_8_disjoint_and_collapses_at_9() {
+        let mut spans = Vec::new();
+        let mib = 1 << 20;
+        // Two spans within 512 KiB merge into one.
+        super::merge_big_span(&mut spans, 0x1000, 0x2000);
+        super::merge_big_span(&mut spans, 0x2000 + (256 << 10), 0x3000 + (256 << 10));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0], (0x1000, 0x3000 + (256 << 10)));
+
+        // Eight islands spaced > 512 KiB apart stay separate.
+        spans.clear();
+        for i in 0..8usize {
+            let base = i * 4 * mib;
+            super::merge_big_span(&mut spans, base, base + 4096);
+        }
+        assert_eq!(spans.len(), 8);
+
+        // A 9th disjoint island collapses to `[min, max]`.
+        super::merge_big_span(&mut spans, 8 * 4 * mib, 8 * 4 * mib + 4096);
+        assert_eq!(spans, vec![(0, 8 * 4 * mib + 4096)]);
     }
 }

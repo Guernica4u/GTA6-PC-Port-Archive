@@ -200,13 +200,24 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    #[inline(always)]
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
         let byte = self.pos / 8;
+        let bit = self.pos % 8;
+        if let Some(chunk) = self.data.get(byte..byte + 8) {
+            let v = u64::from_be_bytes(chunk.try_into().unwrap());
+            return (v << bit >> 32) as u32;
+        }
+        self.peek32_tail(byte, bit)
+    }
+
+    #[cold]
+    fn peek32_tail(&self, byte: usize, bit: usize) -> u32 {
+        let mut v = 0u64;
         for i in 0..5 {
             v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
         }
-        (v << (24 + self.pos % 8) >> 32) as u32
+        (v << (24 + bit) >> 32) as u32
     }
 
     fn read(&mut self, n: u32) -> u32 {
@@ -235,26 +246,51 @@ impl Bits<'_> {
     }
 }
 
+const VLC_LUT_BITS: u32 = 9;
+const VLC_LUT_SIZE: usize = 1 << VLC_LUT_BITS;
+
 /// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
 /// handed out in table order, each the next free one of its length.
 struct Vlc {
     /// Left-aligned code, length, symbol; sorted by code.
     codes: Vec<(u32, u8, i32)>,
+    /// Primary `VLC_LUT_BITS`-bit lookup table `(symbol as i16, len)`.
+    /// `len == 0` delegates to `read_slow` (`codes.partition_point`).
+    lut: Box<[(i16, u8); VLC_LUT_SIZE]>,
 }
 
 impl Vlc {
     fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
         let mut code = 0u64;
         let mut codes = Vec::new();
+        let mut lut = Box::new([(0i16, 0u8); VLC_LUT_SIZE]);
         for (symbol, len) in entries {
-            codes.push((code as u32, len, symbol));
+            let code_u32 = code as u32;
+            codes.push((code_u32, len, symbol));
+            if len > 0 && u32::from(len) <= VLC_LUT_BITS {
+                debug_assert!(symbol >= i32::from(i16::MIN) && symbol <= i32::from(i16::MAX));
+                let start = (code_u32 >> (32 - VLC_LUT_BITS)) as usize;
+                let count = 1usize << (VLC_LUT_BITS - u32::from(len));
+                lut[start..start + count].fill((symbol as i16, len));
+            }
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        Vlc { codes, lut }
     }
 
+    #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
+        let (sym, len) = self.lut[(v >> (32 - VLC_LUT_BITS)) as usize];
+        if len != 0 {
+            bits.pos += len as usize;
+            return i32::from(sym);
+        }
+        self.read_slow(bits, v)
+    }
+
+    #[cold]
+    fn read_slow(&self, bits: &mut Bits, v: u32) -> i32 {
         let i = self.codes.partition_point(|c| c.0 <= v) - 1;
         let (_, len, symbol) = self.codes[i];
         bits.pos += len as usize;
@@ -669,9 +705,31 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        for i in 0..FRAME_SAMPLES {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
+        let base = out.len();
+        let total = FRAME_SAMPLES * self.channels;
+        out.resize(base + total, 0);
+        let dst = &mut out[base..];
+        match self.channels {
+            1 => {
+                let s0 = &self.ch[0].out[..FRAME_SAMPLES];
+                for (d, &s) in dst.iter_mut().zip(s0) {
+                    *d = to_i16(s);
+                }
+            }
+            2 => {
+                let s0 = &self.ch[0].out[..FRAME_SAMPLES];
+                let s1 = &self.ch[1].out[..FRAME_SAMPLES];
+                for ((d, &a), &b) in dst.chunks_exact_mut(2).zip(s0).zip(s1) {
+                    d[0] = to_i16(a);
+                    d[1] = to_i16(b);
+                }
+            }
+            c => {
+                for i in 0..FRAME_SAMPLES {
+                    for ch in 0..c {
+                        dst[i * c + ch] = to_i16(self.ch[ch].out[i]);
+                    }
+                }
             }
         }
         for c in 0..self.channels {
@@ -1137,7 +1195,7 @@ impl Decoder {
                 for band in 0..self.num_bands {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp = ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = pow10_div20(exp);
                     for (t, &c) in tmp[sfb[band]..end].iter_mut().zip(&ch.coeffs[sfb[band]..end]) {
                         *t = c * quant;
                     }
@@ -1218,8 +1276,35 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
     }
 }
 
+#[inline]
+fn pow10_div20(exp: i32) -> f32 {
+    static LUT: OnceLock<[f32; 1025]> = OnceLock::new();
+    let lut = LUT.get_or_init(|| std::array::from_fn(|i| 10f32.powf((i as i32 - 512) as f32 / 20.0)));
+    if (-512..=512).contains(&exp) {
+        lut[(exp + 512) as usize]
+    } else {
+        10f32.powf(exp as f32 / 20.0)
+    }
+}
+
+#[inline(always)]
 fn to_i16(v: f32) -> i16 {
-    (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+    let x = v * 32768.0;
+    if !(x > -32768.5 && x < 32767.5) {
+        if x.is_nan() {
+            return 0;
+        }
+        return if x <= -32768.5 { i16::MIN } else { i16::MAX };
+    }
+    let t = x as i32;
+    let frac = x - (t as f32);
+    let mut i = t;
+    if frac >= 0.5 {
+        i += 1;
+    } else if frac <= -0.5 {
+        i -= 1;
+    }
+    i as i16
 }
 
 #[cfg(test)]
@@ -1877,6 +1962,71 @@ mod tests {
                 best.1
             );
             assert!(errors == 0 && snr > 40.0);
+        }
+    }
+
+    #[test]
+    fn lut_and_scalar_fast_paths_match_reference() {
+        let c = codes();
+        let pattern: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(73).wrapping_add(19)).collect();
+        // Verify Bits::peek32 fast path vs tail byte loop across all bit offsets near data end.
+        for bit in 0..(pattern.len() * 8) {
+            let b = Bits { data: &pattern, pos: bit, end: pattern.len() * 8 };
+            assert_eq!(b.peek32(), b.peek32_tail(bit / 8, bit % 8), "peek32 bit={bit}");
+        }
+        // Verify Vlc::read (9-bit LUT + slow fallback) matches partition_point across every table & bit offset.
+        for table in [&c.scale, &c.scale_rl, &c.coef[0], &c.coef[1], &c.vec4, &c.vec2, &c.vec1] {
+            for pos in 0..((pattern.len() - 6) * 8) {
+                let mut b_fast = Bits { data: &pattern, pos, end: pattern.len() * 8 };
+                let mut b_slow = Bits { data: &pattern, pos, end: pattern.len() * 8 };
+                let got = table.read(&mut b_fast);
+                let v = b_slow.peek32();
+                let exp = table.read_slow(&mut b_slow, v);
+                assert_eq!((got, b_fast.pos), (exp, b_slow.pos));
+            }
+        }
+        // Verify to_i16 matches (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16 on edge and grid values.
+        let to_i16_ref = |v: f32| (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+        let edges = [
+            f32::NAN,
+            -f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -2.0,
+            -1.0001,
+            -32768.5 / 32768.0,
+            -32768.496 / 32768.0,
+            -1.0,
+            -32767.5 / 32768.0,
+            -0.5,
+            -0.50000006,
+            -0.49999997,
+            -0.5 / 32768.0,
+            -0.49999997 / 32768.0,
+            -0.0,
+            0.0,
+            0.49999997 / 32768.0,
+            0.5 / 32768.0,
+            0.49999997,
+            0.5,
+            0.50000006,
+            32766.5 / 32768.0,
+            32767.0 / 32768.0,
+            32767.498 / 32768.0,
+            32767.5 / 32768.0,
+            1.0,
+            2.0,
+        ];
+        for v in edges {
+            assert_eq!(to_i16(v), to_i16_ref(v), "edge v={v:?}");
+        }
+        for step in -34_000..=34_000 {
+            let v = (step as f32 * 0.5) / 32768.0;
+            assert_eq!(to_i16(v), to_i16_ref(v), "half-step v={v:?}");
+        }
+        // Verify pow10_div20 LUT vs 10f32.powf across in-range and out-of-range exponents.
+        for exp in -600..=600 {
+            assert_eq!(pow10_div20(exp).to_bits(), 10f32.powf(exp as f32 / 20.0).to_bits(), "exp={exp}");
         }
     }
 }

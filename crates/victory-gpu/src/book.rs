@@ -86,6 +86,18 @@ pub(crate) fn checks() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_CHECK").is_some_and(|v| v != "0"))
 }
 
+/// Heavy per-slot/per-draw forensics (`BEFORE`, `HostHeap::written`,
+/// `book::root`, upload history notes): active under `DRED=on`/`light` or
+/// `VICTORY_SLOT_CHECK`, skipped under lightweight `VICTORY_D3D12_DRED=faults`.
+pub(crate) fn deep_book() -> bool {
+    #[cfg(test)]
+    if FORCED.load(Ordering::Relaxed) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && (crate::host::dred_on() || crate::host::dred_light() || checks()))
+}
+
 fn with<T>(f: impl FnOnce(&mut Book) -> T) -> T {
     f(BOOK.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Book::default))
 }

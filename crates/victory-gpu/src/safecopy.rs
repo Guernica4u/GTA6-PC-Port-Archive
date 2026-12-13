@@ -30,26 +30,31 @@ std::arch::global_asm!(
     "mov rsi, rdx",
     "mov rcx, r8",
     "victory_safe_copy_at:",
-    // Under the limit ([`small_copy`]): 32-byte SSE2 moves, then 8-byte ones
-    // and single bytes, all inside the fault range, so a fault leaves through
-    // the failing exit as one in `rep movsb` does. `rep movsb` starts slowly
-    // on Zen 2: 256-byte pieces went 3.9-6.0 GB/s against memcpy's 15-16 GB/s
-    // (Darner's copy_costs on a Ryzen 7 3700X); from 4 KiB it is as fast as
-    // anything (memory bound).
+    // Under the limit ([`small_copy`]): 64-byte AVX2 moves, optional 32-byte tail,
+    // then 8-byte ones and single bytes, all inside the fault range, so a fault
+    // leaves through the failing exit as one in `rep movsb` does.
     "cmp rcx, r9",
     "jae 17f",
+    "cmp rcx, 64",
+    "jb 12f",
+    "11:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "vmovdqu ymmword ptr [rdi + 32], ymm1",
+    "add rsi, 64",
+    "add rdi, 64",
+    "sub rcx, 64",
+    "cmp rcx, 64",
+    "jae 11b",
+    "12:",
     "cmp rcx, 32",
     "jb 13f",
-    "12:",
-    "movdqu xmm0, xmmword ptr [rsi]",
-    "movdqu xmm1, xmmword ptr [rsi + 16]",
-    "movdqu xmmword ptr [rdi], xmm0",
-    "movdqu xmmword ptr [rdi + 16], xmm1",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
     "add rsi, 32",
     "add rdi, 32",
     "sub rcx, 32",
-    "cmp rcx, 32",
-    "jae 12b",
     "13:",
     "cmp rcx, 8",
     "jb 15f",
@@ -75,11 +80,13 @@ std::arch::global_asm!(
     "17:",
     "rep movsb",
     "victory_safe_copy_after:",
+    "vzeroupper",
     "mov eax, 1",
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
     "victory_safe_copy_failed:",
+    "vzeroupper",
     "xor eax, eax",
     "mov rsi, r10",
     "mov rdi, r11",
@@ -184,12 +191,15 @@ std::arch::global_asm!(
     ".globl victory_safe_changed_after",
     ".globl victory_safe_changed_failed",
     // rcx title memory, rdx what was last seen there, r8 records of 32
-    // bytes, r9 a bit per record (zeroed by the caller): each record of
-    // title memory is read once; where it differs from the one last seen it
-    // goes over that one, and then its bit is set. eax: whether all could
-    // be read (where one could not, those before it are done).
+    // bytes, r9 a bit per record (zeroed by the caller), [rsp + 40] optional
+    // *mut u64 for tail-only `VIEW_TAG` (`0x45495676`) records skipped; each
+    // record of title memory is read once; where it differs from the one last
+    // seen it goes over that one, and then (unless skipped as a tail-only
+    // change on an existing `VIEW_TAG` slot) its bit is set. eax: whether all
+    // could be read (where one could not, those before it are done).
     "victory_safe_changed:",
     "xor r10d, r10d",
+    "xor r11d, r11d",
     "test r8, r8",
     "jz 3f",
     "2:",
@@ -200,6 +210,17 @@ std::arch::global_asm!(
     "vpmovmskb eax, ymm1",
     "cmp eax, -1",
     "je 4f",
+    "and eax, 0xfff",
+    "cmp eax, 0xfff",
+    "jne 5f",
+    "cmp dword ptr [rdx], 0x45495676",
+    "jne 5f",
+    "cmp qword ptr [rsp + 40], 0",
+    "je 5f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "inc r11",
+    "jmp 4f",
+    "5:",
     "vmovdqu ymmword ptr [rdx], ymm0",
     "bts qword ptr [r9], r10",
     "4:",
@@ -210,10 +231,20 @@ std::arch::global_asm!(
     "jb 2b",
     "3:",
     "vzeroupper",
+    "mov rax, qword ptr [rsp + 40]",
+    "test rax, rax",
+    "jz 6f",
+    "mov qword ptr [rax], r11",
+    "6:",
     "mov eax, 1",
     "ret",
     "victory_safe_changed_failed:",
     "vzeroupper",
+    "mov rax, qword ptr [rsp + 40]",
+    "test rax, rax",
+    "jz 7f",
+    "mov qword ptr [rax], r11",
+    "7:",
     "xor eax, eax",
     "ret",
 );
@@ -231,7 +262,7 @@ unsafe extern "system" {
     fn victory_safe_merge_at();
     fn victory_safe_merge_after();
     fn victory_safe_merge_failed();
-    fn victory_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
+    fn victory_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64, tails_kept: *mut u64) -> u32;
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
@@ -247,11 +278,31 @@ unsafe extern "system" {
 /// `seen` holds `records * 32` bytes of ours that nothing else reads or
 /// writes meanwhile, and `bits` at least `records.div_ceil(64)` words, all
 /// 0; `title` is as [`copy`]'s source. [`on`] must have been asked.
+#[cfg(test)]
 pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bits: &mut [u64]) -> bool {
+    // SAFETY: delegated to caller; no tail filtering requested.
+    unsafe { changed_with_tails(title, seen, records, bits, None) }
+}
+
+/// Like [`changed`], optionally skipping 32-byte records whose first 12 bytes
+/// match `seen` (`VIEW_TAG` + index + generation) and only changed in their
+/// trailing 20 bytes (`tails_kept` incremented by the count skipped, matching
+/// [`crate::descriptor::host::changed_records`]).
+///
+/// # Safety
+/// Same requirements as [`changed`].
+pub(crate) unsafe fn changed_with_tails(
+    title: *const u8,
+    seen: *mut u8,
+    records: usize,
+    bits: &mut [u64],
+    tails_kept: Option<&mut u64>,
+) -> bool {
     assert!(bits.len() >= records.div_ceil(64));
+    let tails_ptr = tails_kept.map_or(std::ptr::null_mut(), std::ptr::from_mut);
     // SAFETY: a fault reading title memory leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
+    unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr(), tails_ptr) != 0 }
 }
 
 /// What [`merge`] did.
@@ -473,11 +524,9 @@ unsafe fn copy_with_limit(dst: *mut u8, src: *const u8, len: usize, limit: usize
     unsafe { victory_safe_copy(dst, src, len, limit) != 0 }
 }
 
-/// The small-copy limit unless `VICTORY_SMALL_COPY_KB` says otherwise: 1024
-/// bytes, Darner's measured value (`rep movsb` copied 256-byte pieces at
-/// 3.9-6.0 GB/s against a plain memcpy's 15-16 GB/s; from 4 KiB the two were
-/// alike, on a Ryzen 7 3700X).
-const SMALL_COPY_DEFAULT: usize = 1024;
+/// The small-copy limit unless `VICTORY_SMALL_COPY_KB` says otherwise: 4096
+/// bytes so copies under 4 KiB use 64-byte AVX2 moves instead of `rep movsb`.
+const SMALL_COPY_DEFAULT: usize = 4096;
 
 /// Copies under this many bytes go by SSE2 moves, the rest by `rep movsb`
 /// (`VICTORY_SMALL_COPY_KB=<KiB>`, at least 16, `0`: all by `rep movsb`, as
@@ -643,6 +692,30 @@ mod tests {
                 assert!(copy_with_limit(b.0, a.0, 4096, limit), "limit {limit}");
                 VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
                 assert!(copy_with_limit(b.0, a.0, 8192, limit), "limit {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_small_copy_boundaries_match_all_alignments() {
+        assert!(on());
+        let (a, b) = (Pages::new(1 << 15), Pages::new(1 << 15));
+        a.fill();
+        let mut lens: Vec<usize> = (0..=64).collect();
+        lens.extend([96, 127, 128, 1024, 4095, 4096, 8192]);
+        for len in lens {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2)] {
+                for limit in [SMALL_COPY_DEFAULT, usize::MAX] {
+                    // SAFETY: `a` and `b` have 32 KiB committed; `da + len` and `sa + len` are < 10 KiB.
+                    unsafe {
+                        std::ptr::write_bytes(b.0, 0xCC, b.1);
+                        assert!(copy_with_limit(b.0.add(da), a.0.add(sa), len, limit));
+                        let to = std::slice::from_raw_parts(b.0, b.1);
+                        let from = std::slice::from_raw_parts(a.0, a.1);
+                        assert_eq!(to[da..da + len], from[sa..sa + len], "len={len} limit={limit}");
+                        assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xCC));
+                    }
+                }
             }
         }
     }
@@ -1022,5 +1095,46 @@ mod tests {
         let merged = unsafe { merge(at as *mut u8, now.as_ptr(), held.as_mut_ptr(), 4096, false) };
         assert!(!merged.there);
         assert!(guarded(at), "the merge's fault cleared the guard flag");
+    }
+
+    #[test]
+    fn changed_with_tails_skips_view_tag_tail_only_updates() {
+        assert!(on());
+        let tag = crate::descriptor::VIEW_TAG.to_le_bytes();
+        let make_rec = |tagged: bool, id: u8| {
+            let mut rec = [0u8; 32];
+            if tagged {
+                rec[..4].copy_from_slice(&tag);
+            }
+            rec[4] = id;
+            rec[8] = 1;
+            rec
+        };
+        let initial: Vec<u8> = [make_rec(true, 1), make_rec(true, 2), make_rec(false, 3), make_rec(true, 4)].concat();
+        let mut seen = initial.clone();
+        let mut title = initial.clone();
+        // Record 0: VIEW_TAG, tail-only change (bytes 12..32) -> skipped when tail filter is on.
+        title[12..32].fill(0xAA);
+        // Record 1: VIEW_TAG, head change (byte 4) -> reported.
+        title[32 + 4] = 9;
+        // Record 2: non-VIEW_TAG, tail-only change -> reported.
+        title[64 + 16] = 0x55;
+        // Record 3: unchanged -> ignored.
+
+        let mut bits = [0u64; 1];
+        let mut kept = 999u64;
+        // SAFETY: valid buffers for 4 records of 32 bytes each.
+        assert!(unsafe { changed_with_tails(title.as_ptr(), seen.as_mut_ptr(), 4, &mut bits, Some(&mut kept)) });
+        assert_eq!(kept, 1, "only VIEW_TAG tail-only slot should be skipped");
+        assert_eq!(bits[0], 0b0110, "slots 1 and 2 must be flagged; slots 0 and 3 must not");
+        assert_eq!(seen, title, "seen must still reflect all 32 bytes including tail");
+
+        // Without tail filtering (`None`), a VIEW_TAG tail-only update must set its bit.
+        let mut seen2 = initial;
+        let mut bits2 = [0u64; 1];
+        // SAFETY: valid buffers for 4 records of 32 bytes each.
+        assert!(unsafe { changed(title.as_ptr(), seen2.as_mut_ptr(), 4, &mut bits2) });
+        assert_eq!(bits2[0], 0b0111);
+        assert_eq!(seen2, title);
     }
 }

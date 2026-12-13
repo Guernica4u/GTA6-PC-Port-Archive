@@ -28,8 +28,8 @@
 //! originally Darner `host/hdr.rs`) (GPL-3.0-or-later); output tracking, the
 //! title's plane colour spaces, metadata and SDR tone mapping are this fork's.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT};
@@ -53,6 +53,51 @@ static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Whether the presented PQ picture is tone-mapped to SDR (the monitor is not
 /// in HDR mode).
 static TONEMAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Last monitor HDR state observed by [`Output::look`] or [`probe_after_present`]:
+/// `0 = unprobed`, `1 = SDR`, `2 = HDR`.
+static PROBED_MONITOR_HDR: AtomicU8 = AtomicU8::new(0);
+static LAST_PROBE: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[inline]
+fn record_probed_monitor_hdr(hdr: bool, at: Instant) {
+    PROBED_MONITOR_HDR.store(if hdr { 2 } else { 1 }, Ordering::Release);
+    if let Ok(mut last) = LAST_PROBE.try_lock() {
+        *last = Some(at);
+    }
+}
+
+/// Refreshes the monitor's Windows HDR state off `victory-submit`'s critical
+/// path right after a deferred `Present` finishes, throttled to once every
+/// `10s` (`1s` while HDR is active).
+pub(crate) fn probe_after_present(swap_chain: &IDXGISwapChain3) {
+    if !hdr_requested() {
+        return;
+    }
+    let state = PROBED_MONITOR_HDR.load(Ordering::Acquire);
+    let interval = if state == 2 { RECHECK } else { Duration::from_secs(10) };
+    {
+        let Ok(mut last) = LAST_PROBE.try_lock() else {
+            return;
+        };
+        if last.is_some_and(|t| t.elapsed() < interval) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let _stall = crate::StallProbe::begin("hdr_probe", 0, 0);
+    // SAFETY: live swap chain serialized by `present_stage` around `Present`.
+    let desc = unsafe {
+        swap_chain
+            .GetContainingOutput()
+            .ok()
+            .and_then(|o| o.cast::<IDXGIOutput6>().ok())
+            .and_then(|o| o.GetDesc1().ok())
+    };
+    if let Some(d) = desc {
+        let hdr = d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        PROBED_MONITOR_HDR.store(if hdr { 2 } else { 1 }, Ordering::Release);
+    }
+}
 
 /// What `VICTORY_HDR10` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -426,8 +471,9 @@ impl Output {
         }
         let first = self.checked.is_none();
         let moved = monitor != self.monitor && !first;
+        let now = Instant::now();
         self.monitor = monitor;
-        self.checked = Some(Instant::now());
+        self.checked = Some(now);
         // SAFETY: a live swap chain of ours; `GetContainingOutput` gives the
         // monitor most of its window is on.
         let desc = unsafe {
@@ -444,6 +490,7 @@ impl Output {
             None if first => (display_info().is_some(), self.luminance),
             None => (self.monitor_hdr, self.luminance),
         };
+        record_probed_monitor_hdr(hdr, now);
         let changed = hdr != self.monitor_hdr || lum != self.luminance;
         if changed || moved {
             if self.ever || hdr {
@@ -465,8 +512,9 @@ impl Output {
 
     /// Fast read-only plan lookup that never touches `IDXGISwapChain3` while an
     /// asynchronous `Present` may be in flight on another thread. Returns `None`
-    /// whenever a periodic monitor check or colour-space update is due.
-    #[cfg(not(feature = "diagnostics"))]
+    /// only on the first check, when the window moves monitors, when
+    /// [`probe_after_present`] sees Windows HDR mode change, or when the
+    /// swap-chain colour space / plan changes.
     pub(crate) fn cached_plan(
         &self,
         hwnd: HWND,
@@ -476,14 +524,14 @@ impl Output {
         if !hdr_requested() {
             return Some(Plan::default());
         }
+        self.checked?;
         // SAFETY: a window of ours; NEAREST always gives a monitor.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
-        let interval = if !self.monitor_hdr && !self.ever {
-            Duration::from_secs(10)
-        } else {
-            RECHECK
-        };
-        if monitor != self.monitor || !self.checked.is_some_and(|t| t.elapsed() < interval) {
+        if monitor != self.monitor {
+            return None;
+        }
+        let probed = PROBED_MONITOR_HDR.load(Ordering::Acquire);
+        if probed != 0 && (probed == 2) != self.monitor_hdr {
             return None;
         }
         let pq = picture == Encoding::Pq;

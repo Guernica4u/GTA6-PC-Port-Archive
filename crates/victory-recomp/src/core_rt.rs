@@ -40,6 +40,8 @@ pub const ANIM_CHECK_CLIP_ACTIVE_DISPATCH_RVA: usize = 0x4f9_7ea0;
 pub const ANIM_CHECK_CLIP_ACTIVE_BASE_RVA: usize = 0x4f9_7ff0;
 pub const UNLINK_POOL_LIST_NODE_RVA: usize = 0x50c_b0e0;
 pub const ADD_WEAK_REF_NODE_TO_OBJECT_RVA: usize = 0x50c_af90;
+pub const ANIM_MARK_BONE_SUBTREE_A_RVA: usize = 0x4ec_8fa0;
+pub const ANIM_MARK_BONE_SUBTREE_B_RVA: usize = 0x4da_cb30;
 
 const TLS_BITSET_CTX_OFFSET: usize = 0x128;
 const PLANE_GUARD_MASKS_RVA: usize = 0x764_a8c0;
@@ -113,6 +115,11 @@ pub(crate) const UNLINK_POOL_LIST_NODE_PROLOGUE: &[u8] = &[
 pub(crate) const ADD_WEAK_REF_NODE_TO_OBJECT_PROLOGUE: &[u8] = &[
     0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x8d,
     0x0d, 0xaf, 0x43, 0xaf,
+];
+
+pub(crate) const ANIM_MARK_BONE_SUBTREE_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+    0xec, 0x30, 0x45, 0x89,
 ];
 
 // ---------------------------------------------------------------------------
@@ -659,6 +666,427 @@ pub extern "win64" fn recomp_add_weak_ref_node_to_object(obj: *mut u8, target: u
     }
 }
 
+// ---------------------------------------------------------------------------
+// 5. O(N) skeleton subtree marking (`+0x4ec8fa0`, `+0x4dacb30`).
+
+#[cfg(test)]
+#[inline(always)]
+unsafe fn skel_part_index(skel: *const u8, bone: i32) -> i32 {
+    // SAFETY: verified against `sub_144EC90D0` (`+0x4ec90d0`).
+    unsafe {
+        let n_parts = (skel.add(0x14) as *const i32).read();
+        let mut sum = 0i32;
+        for idx in 0..n_parts {
+            let part = (skel.add(0x18 + 8 * (idx as usize)) as *const *const u8).read();
+            let cnt = i32::from((part.add(0x6c) as *const u16).read());
+            sum += cnt;
+            if sum > bone {
+                return idx;
+            }
+        }
+        -1
+    }
+}
+
+#[cfg(test)]
+#[inline(always)]
+unsafe fn bone_parent(skel: *const u8, idx: i32) -> i32 {
+    // SAFETY: verified against `sub_144DA5A50` (`+0x4da5a50`).
+    unsafe {
+        let base_count = (skel.add(0x1d0) as *const i32).read();
+        let (table, base_idx) = if idx < base_count {
+            let part0 = (skel.add(0x18) as *const *const u8).read();
+            ((part0.add(0x40) as *const *const i16).read(), 0)
+        } else {
+            ((skel.add(0x198) as *const *const i16).read(), base_count)
+        };
+        i32::from(table.offset((idx - base_idx) as isize).read())
+    }
+}
+
+#[inline(always)]
+unsafe fn parent_fast(idx: i32, base_count: i32, table0: *const i16, table1: *const i16) -> i32 {
+    // SAFETY: caller ensures `idx` is a valid bone index and `table0`/`table1` are hoisted from `skel`.
+    unsafe {
+        if idx < base_count {
+            i32::from(table0.offset(idx as isize).read())
+        } else {
+            i32::from(table1.offset((idx - base_count) as isize).read())
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn compute_loop_limit(
+    skel: *const u8,
+    part0: *const u8,
+    bone_count: i32,
+    a2: i32,
+    check_part: bool,
+) -> i32 {
+    if !check_part {
+        return bone_count;
+    }
+    // SAFETY: `skel + 0x14` is `n_parts`; `part0 + 0x6c` is `part0_bones` when `n_parts > 0`.
+    unsafe {
+        let n_parts = (skel.add(0x14) as *const i32).read();
+        if n_parts > 0 {
+            let part0_bones = i32::from((part0.add(0x6c) as *const u16).read());
+            if part0_bones > a2 {
+                return bone_count.min(part0_bones);
+            }
+        }
+    }
+    bone_count
+}
+
+#[inline(always)]
+unsafe fn leaf_bases(root: *mut u8, skel: *const u8, bone_count: i32) -> (*mut u8, *mut u32) {
+    // SAFETY: verified instruction-by-instruction against `sub_144EC9110` /
+    // `sub_144DACC50` / `sub_144DACD30`.
+    unsafe {
+        let flags_base = (root.add(0x1c8) as *const *mut u8).read();
+        let row_idx = (skel.add(0x1d8) as *const i32).read() as isize;
+        let bit_buf = (skel as *const *mut u8).read();
+        let words_base = bit_buf
+            .offset(96 * row_idx + 4 * (bone_count as isize) + 0x30)
+            as *mut u32;
+        (flags_base, words_base)
+    }
+}
+
+#[inline(always)]
+unsafe fn mark_bone_leaf_inline<const SET_MODE: bool>(
+    flags_base: *mut u8,
+    words_base: *mut u32,
+    bone_idx: u32,
+    mask: u8,
+) {
+    // SAFETY: verified instruction-by-instruction against `sub_144EC9110` (`SET_MODE=true`),
+    // `sub_144DACC50` (`SET_MODE=false`), `sub_144DACD30`, `sub_144DACD10`,
+    // `sub_144F43DD0`, and `sub_140007D30`.
+    unsafe {
+        let word_ptr = words_base.add((bone_idx >> 5) as usize);
+        let bit_mask: u32 = 1u32 << (bone_idx & 31);
+        let v7_bool = (*word_ptr & bit_mask) != 0;
+        let flag_ptr = flags_base.add((bone_idx as usize) * 6 + 5);
+        let orig_flag = *flag_ptr;
+        let mut flag = orig_flag;
+        if (flag != 0) != v7_bool {
+            flag = (flag & 0xfe) | u8::from(v7_bool);
+        }
+        if SET_MODE {
+            flag |= mask;
+            if !v7_bool {
+                *word_ptr |= bit_mask;
+            }
+        } else {
+            flag &= !mask;
+            if flag == 0 && v7_bool {
+                *word_ptr &= !bit_mask;
+            }
+        }
+        if flag != orig_flag {
+            *flag_ptr = flag;
+        }
+    }
+}
+
+struct SubtreeContext {
+    bone_count: i32,
+    base_count: i32,
+    table0: *const i16,
+    table1: *const i16,
+    marked: *mut u64,
+    not_desc: *mut u64,
+    bitset_limit: usize,
+}
+
+#[inline(always)]
+unsafe fn check_descendant_bitset(sc: &SubtreeContext, bone: i32, p: i32, a2: i32) -> bool {
+    #[inline(always)]
+    unsafe fn bit_get(bits: *const u64, idx: usize) -> bool {
+        // SAFETY: caller guarantees `idx < bitset_limit`.
+        unsafe { ((*bits.add(idx >> 6)) >> (idx & 63)) & 1 != 0 }
+    }
+    #[inline(always)]
+    unsafe fn bit_set(bits: *mut u64, idx: usize) {
+        // SAFETY: caller guarantees `idx < bitset_limit`.
+        unsafe {
+            *bits.add(idx >> 6) |= 1u64 << (idx & 63);
+        }
+    }
+
+    // SAFETY: caller guarantees `0 <= bone < bitset_limit`, `a2 >= 0`, and valid parent tables.
+    unsafe {
+        if p == -1 {
+            bit_set(sc.not_desc, bone as usize);
+            return false;
+        }
+        if p == a2 {
+            bit_set(sc.marked, bone as usize);
+            return true;
+        }
+        if p >= 0 && (p as usize) < sc.bitset_limit {
+            let pi = p as usize;
+            if bit_get(sc.marked, pi) {
+                bit_set(sc.marked, bone as usize);
+                return true;
+            }
+            if bit_get(sc.not_desc, pi) {
+                bit_set(sc.not_desc, bone as usize);
+                return false;
+            }
+            let mut trail = [std::mem::MaybeUninit::<u16>::uninit(); 64];
+            trail[0].write(bone as u16);
+            let mut trail_len = 1usize;
+            let mut cur = p;
+            let mut steps = 0i32;
+            let max_steps = sc.bone_count.max(1);
+            let outcome = loop {
+                if cur == -1 {
+                    break false;
+                }
+                if cur == a2 {
+                    break true;
+                }
+                if cur >= 0 && (cur as usize) < sc.bitset_limit {
+                    let ci = cur as usize;
+                    if bit_get(sc.marked, ci) {
+                        break true;
+                    }
+                    if bit_get(sc.not_desc, ci) {
+                        break false;
+                    }
+                    if trail_len < trail.len() {
+                        trail[trail_len].write(cur as u16);
+                        trail_len += 1;
+                    }
+                }
+                steps += 1;
+                if steps >= max_steps {
+                    break false;
+                }
+                cur = parent_fast(cur, sc.base_count, sc.table0, sc.table1);
+            };
+            let dst = if outcome { sc.marked } else { sc.not_desc };
+            for slot in &trail[..trail_len] {
+                // SAFETY: `0..trail_len` elements were initialized above.
+                bit_set(dst, usize::from(slot.assume_init()));
+            }
+            return outcome;
+        }
+        let mut cur = p;
+        let mut steps = 0i32;
+        let max_steps = sc.bone_count.max(1);
+        let outcome = loop {
+            if cur == -1 {
+                break false;
+            }
+            if cur == a2 {
+                break true;
+            }
+            if cur >= 0 && (cur as usize) < sc.bitset_limit {
+                let ci = cur as usize;
+                if bit_get(sc.marked, ci) {
+                    break true;
+                }
+                if bit_get(sc.not_desc, ci) {
+                    break false;
+                }
+            }
+            steps += 1;
+            if steps >= max_steps {
+                break false;
+            }
+            cur = parent_fast(cur, sc.base_count, sc.table0, sc.table1);
+        };
+        let dst = if outcome { sc.marked } else { sc.not_desc };
+        bit_set(dst, bone as usize);
+        outcome
+    }
+}
+
+#[inline(always)]
+unsafe fn mark_bone_subtree_scan<C>(
+    ctx: &mut C,
+    sc: &SubtreeContext,
+    mut bone: i32,
+    a2: i32,
+    arg3: u32,
+    limit: i32,
+    mut on_bone: impl FnMut(&mut C, u32, u32),
+) {
+    let fast_limit = limit.min(sc.bitset_limit as i32);
+    // SAFETY: caller ensures `marked`/`not_desc` cover `bitset_limit` bits and parent tables are valid.
+    unsafe {
+        if a2 >= 0 {
+            if (a2 as usize) < sc.bitset_limit {
+                *sc.marked.add((a2 as usize) >> 6) |= 1u64 << ((a2 as usize) & 63);
+            }
+            if bone >= 0 {
+                let split_end = sc.base_count.max(0).min(fast_limit);
+                while bone < split_end {
+                    let p = i32::from(sc.table0.offset(bone as isize).read());
+                    if check_descendant_bitset(sc, bone, p, a2) {
+                        on_bone(ctx, bone as u32, arg3);
+                    }
+                    bone = bone.wrapping_add(1);
+                }
+                while bone < fast_limit {
+                    let p = i32::from(sc.table1.offset((bone - sc.base_count) as isize).read());
+                    if check_descendant_bitset(sc, bone, p, a2) {
+                        on_bone(ctx, bone as u32, arg3);
+                    }
+                    bone = bone.wrapping_add(1);
+                }
+            }
+        }
+        while bone < limit {
+            let is_desc = if bone >= 0 && (bone as usize) < sc.bitset_limit && a2 >= 0 {
+                let p = parent_fast(bone, sc.base_count, sc.table0, sc.table1);
+                check_descendant_bitset(sc, bone, p, a2)
+            } else {
+                let mut cur = parent_fast(bone, sc.base_count, sc.table0, sc.table1);
+                let mut steps = 0i32;
+                let max_steps = sc.bone_count.max(1);
+                loop {
+                    if cur == -1 {
+                        break false;
+                    }
+                    if cur == a2 {
+                        break true;
+                    }
+                    steps += 1;
+                    if steps >= max_steps {
+                        break false;
+                    }
+                    cur = parent_fast(cur, sc.base_count, sc.table0, sc.table1);
+                }
+            };
+            if is_desc {
+                on_bone(ctx, bone as u32, arg3);
+            }
+            bone = bone.wrapping_add(1);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn mark_bone_subtree_with<C>(
+    a1: *mut u8,
+    a2: i32,
+    a3: u32,
+    make_ctx: impl FnOnce(*mut u8, *const u8, i32) -> C,
+    mut on_bone: impl FnMut(&mut C, u32, u32),
+) {
+    use std::mem::MaybeUninit;
+    const SMALL_MAX: usize = 256;
+    const BITSET_MAX: usize = 2048;
+
+    // SAFETY: verified instruction-by-instruction against `+0x4ec8fa0` and `+0x4dacb30`.
+    unsafe {
+        let mut root = a1;
+        loop {
+            let next = (root.add(0x4a0) as *const *mut u8).read();
+            if next.is_null() {
+                break;
+            }
+            root = next;
+        }
+        let holder = (root.add(0x100) as *const *const u8).read();
+        let skel = (holder.add(0x1a0) as *const *const u8).read();
+        let bone_count = (skel.add(0x1d4) as *const i32).read();
+        if bone_count <= a2 {
+            return;
+        }
+        let mut ctx = make_ctx(root, skel, bone_count);
+        on_bone(&mut ctx, a2 as u32, a3);
+        let check_part = (a3 as u8) == 2;
+        let arg3 = if check_part { 2 } else { a3 };
+        let bone = a2.wrapping_add(1);
+        if bone >= bone_count {
+            return;
+        }
+        let base_count = (skel.add(0x1d0) as *const i32).read();
+        let part0 = (skel.add(0x18) as *const *const u8).read();
+        let table0 = if base_count > 0 {
+            (part0.add(0x40) as *const *const i16).read()
+        } else {
+            std::ptr::null()
+        };
+        let table1 = (skel.add(0x198) as *const *const i16).read();
+        let limit = compute_loop_limit(skel, part0, bone_count, a2, check_part);
+        if bone >= limit {
+            return;
+        }
+
+        let bitset_limit = (bone_count.max(0) as usize).min(BITSET_MAX);
+        if bitset_limit <= SMALL_MAX {
+            let mut marked = [0u64; 4];
+            let mut not_desc = [0u64; 4];
+            let sc = SubtreeContext {
+                bone_count,
+                base_count,
+                table0,
+                table1,
+                marked: marked.as_mut_ptr(),
+                not_desc: not_desc.as_mut_ptr(),
+                bitset_limit,
+            };
+            mark_bone_subtree_scan(&mut ctx, &sc, bone, a2, arg3, limit, on_bone);
+        } else {
+            let mut marked = [MaybeUninit::<u64>::uninit(); 32];
+            let mut not_desc = [MaybeUninit::<u64>::uninit(); 32];
+            let words = (bitset_limit + 63) >> 6;
+            for w in 0..words {
+                marked[w].write(0);
+                not_desc[w].write(0);
+            }
+            let sc = SubtreeContext {
+                bone_count,
+                base_count,
+                table0,
+                table1,
+                marked: marked.as_mut_ptr().cast::<u64>(),
+                not_desc: not_desc.as_mut_ptr().cast::<u64>(),
+                bitset_limit,
+            };
+            mark_bone_subtree_scan(&mut ctx, &sc, bone, a2, arg3, limit, on_bone);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn mark_bone_subtree_inline<const SET_MODE: bool>(a1: *mut u8, a2: i32, a3: u32) {
+    // SAFETY: delegated to caller matching `ANIM_MarkBoneSubtree{A,B}` ABI.
+    unsafe {
+        mark_bone_subtree_with(
+            a1,
+            a2,
+            a3,
+            |root, skel, bone_count| leaf_bases(root, skel, bone_count),
+            |&mut (flags_base, words_base), bone_idx, val| {
+                mark_bone_leaf_inline::<SET_MODE>(flags_base, words_base, bone_idx, val as u8);
+            },
+        );
+    }
+}
+
+/// Replacement for `ANIM_MarkBoneSubtreeA` (`+0x4ec8fa0`): memoizes ancestor
+/// queries in O(N) stack bitsets and inlines `ANIM_MarkBoneLeafA` directly.
+pub extern "win64" fn recomp_anim_mark_bone_subtree_a(a1: *mut u8, a2: i32, a3: u32) {
+    // SAFETY: verified instruction-by-instruction against `sub_144EC8FA0` + `sub_144EC9110`.
+    unsafe { mark_bone_subtree_inline::<true>(a1, a2, a3) };
+}
+
+/// Replacement for `ANIM_MarkBoneSubtreeB` (`+0x4dacb30`): memoizes ancestor
+/// queries in O(N) stack bitsets and inlines `ANIM_MarkBoneLeafB` directly.
+pub extern "win64" fn recomp_anim_mark_bone_subtree_b(a1: *mut u8, a2: i32, a3: u32) {
+    // SAFETY: verified instruction-by-instruction against `sub_144DACB30` + `sub_144DACC50`.
+    unsafe { mark_bone_subtree_inline::<false>(a1, a2, a3) };
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
@@ -729,6 +1157,18 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: ADD_WEAK_REF_NODE_TO_OBJECT_RVA,
             prologue: ADD_WEAK_REF_NODE_TO_OBJECT_PROLOGUE,
             replacement: recomp_add_weak_ref_node_to_object as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_MarkBoneSubtreeA",
+            offset: ANIM_MARK_BONE_SUBTREE_A_RVA,
+            prologue: ANIM_MARK_BONE_SUBTREE_PROLOGUE,
+            replacement: recomp_anim_mark_bone_subtree_a as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ANIM_MarkBoneSubtreeB",
+            offset: ANIM_MARK_BONE_SUBTREE_B_RVA,
+            prologue: ANIM_MARK_BONE_SUBTREE_PROLOGUE,
+            replacement: recomp_anim_mark_bone_subtree_b as *const () as usize,
         },
     ];
 
@@ -837,5 +1277,307 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn anim_mark_bone_subtree_matches_reference_ancestor_walk() {
+        const LOG_PTR_OFF: usize = 0x4b0;
+
+        extern "win64" fn record_mark(root: *mut u8, bone: u32, a3: u32) {
+            // SAFETY: test-allocated `root` places a `Vec<(u32, u32)>` pointer at `LOG_PTR_OFF`.
+            unsafe {
+                let log = (root.add(LOG_PTR_OFF) as *const *mut Vec<(u32, u32)>).read();
+                (*log).push((bone, a3));
+            }
+        }
+
+        fn build_skel(
+            base_parents: &[i16],
+            ext_parents: &[i16],
+            part_counts: &[u16],
+        ) -> (Vec<u8>, Vec<Vec<u8>>, Vec<i16>, Vec<i16>) {
+            let bp = base_parents.to_vec();
+            let ep = ext_parents.to_vec();
+            let mut parts: Vec<Vec<u8>> = part_counts
+                .iter()
+                .map(|&cnt| {
+                    let mut p = vec![0u8; 0x80];
+                    // SAFETY: within `p`.
+                    unsafe { (p.as_mut_ptr().add(0x6c) as *mut u16).write(cnt) };
+                    p
+                })
+                .collect();
+            if parts.is_empty() {
+                parts.push(vec![0u8; 0x80]);
+            }
+            // SAFETY: within `parts[0]`.
+            unsafe { (parts[0].as_mut_ptr().add(0x40) as *mut *const i16).write(bp.as_ptr()) };
+
+            let mut skel = vec![0u8; 0x200];
+            let total_bones = (bp.len() + ep.len()) as i32;
+            // SAFETY: offsets match `sub_144EC8FA0` / `sub_144DA5A50` layout.
+            unsafe {
+                (skel.as_mut_ptr().add(0x14) as *mut i32).write(part_counts.len() as i32);
+                for (i, part) in parts.iter().enumerate() {
+                    (skel.as_mut_ptr().add(0x18 + 8 * i) as *mut *const u8).write(part.as_ptr());
+                }
+                (skel.as_mut_ptr().add(0x198) as *mut *const i16).write(ep.as_ptr());
+                (skel.as_mut_ptr().add(0x1d0) as *mut i32).write(bp.len() as i32);
+                (skel.as_mut_ptr().add(0x1d4) as *mut i32).write(total_bones);
+            }
+            (skel, parts, bp, ep)
+        }
+
+        unsafe fn ref_walk(a1: *mut u8, a2: i32, a3: u32, log: &mut Vec<(u32, u32)>) {
+            unsafe {
+                let mut root = a1;
+                while !(root.add(0x4a0) as *const *mut u8).read().is_null() {
+                    root = (root.add(0x4a0) as *const *mut u8).read();
+                }
+                let holder = (root.add(0x100) as *const *const u8).read();
+                let skel = (holder.add(0x1a0) as *const *const u8).read();
+                let mut bone_count = (skel.add(0x1d4) as *const i32).read();
+                if bone_count <= a2 {
+                    return;
+                }
+                log.push((a2 as u32, a3));
+                let part_a2 = skel_part_index(skel, a2);
+                let mut bone = a2 + 1;
+                while bone < bone_count {
+                    if (a3 as u8) == 2 {
+                        let p0 = (skel.add(0x18) as *const *const u8).read();
+                        if i32::from((p0.add(0x6c) as *const u16).read()) > a2
+                            && skel_part_index(skel, bone) != part_a2
+                        {
+                            break;
+                        }
+                    }
+                    let mut cur = bone;
+                    let is_desc = loop {
+                        cur = bone_parent(skel, cur);
+                        if cur == -1 {
+                            break false;
+                        }
+                        if cur == a2 {
+                            break true;
+                        }
+                    };
+                    if is_desc {
+                        log.push((bone as u32, if (a3 as u8) == 2 { 2 } else { a3 }));
+                        bone_count = (skel.add(0x1d4) as *const i32).read();
+                    }
+                    bone += 1;
+                }
+            }
+        }
+
+        let check = |parents: &[i16], base_n: usize, parts: &[u16], root_bone: i32, a3: u32| {
+            let (base_p, ext_p) = parents.split_at(base_n);
+            let (skel, _parts, _bp, _ep) = build_skel(base_p, ext_p, parts);
+            let mut holder = vec![0u8; 0x200];
+            let mut root = vec![0u8; 0x500];
+            let mut child = vec![0u8; 0x500];
+            let mut got = Vec::new();
+            let mut expected = Vec::new();
+            // SAFETY: pointers remain valid for the duration of both calls.
+            unsafe {
+                (holder.as_mut_ptr().add(0x1a0) as *mut *const u8).write(skel.as_ptr());
+                (root.as_mut_ptr().add(0x100) as *mut *const u8).write(holder.as_ptr());
+                (child.as_mut_ptr().add(0x4a0) as *mut *mut u8).write(root.as_mut_ptr());
+                (root.as_mut_ptr().add(LOG_PTR_OFF) as *mut *mut Vec<(u32, u32)>).write(&mut got);
+                mark_bone_subtree_with(
+                    child.as_mut_ptr(),
+                    root_bone,
+                    a3,
+                    |r, _, _| r,
+                    |&mut r, bone, arg3| record_mark(r, bone, arg3),
+                );
+                ref_walk(child.as_mut_ptr(), root_bone, a3, &mut expected);
+            }
+            assert_eq!(got, expected, "mismatch for root_bone={root_bone}, a3={a3}");
+        };
+
+        // Case 1: Topological multi-branch skeleton spanning base (0..6) and extended (6..10) across 2 parts.
+        let topo = [-1i16, 0, 1, 1, 0, 4, 2, 6, 3, 5];
+        for r in 0..topo.len() as i32 {
+            check(&topo, 6, &[5, 5], r, 2);
+            check(&topo, 6, &[5, 5], r, 1);
+        }
+
+        // Case 2: Non-topological parents (`parent[1] = 4`, `parent[4] = 2`) forcing ancestor trail memoization.
+        let non_topo = [-1i16, 4, 0, 1, 2, 0, 3, 5];
+        for r in 0..non_topo.len() as i32 {
+            check(&non_topo, 6, &[8], r, 2);
+            check(&non_topo, 6, &[8], r, 0x102); // low byte == 2 preserves exact arg3 behavior
+        }
+
+        // Case 3: Out-of-bounds root bone index triggers early return.
+        check(&topo, 6, &[5, 5], topo.len() as i32, 2);
+
+        // Case 4: Multi-part (3 parts) a3 == 2 covers both r < part0_bones and r >= part0_bones.
+        for r in 0..topo.len() as i32 {
+            check(&topo, 6, &[4, 3, 3], r, 2);
+            check(&topo, 6, &[4, 3, 3], r, 1);
+        }
+
+        // Case 5: n_parts == 0 with a3 == 2 falls through to full bone_count.
+        for r in 0..topo.len() as i32 {
+            check(&topo, 6, &[], r, 2);
+        }
+
+        // Case 6: base_n == 0 (all extended bones) with a3 == 1 and a3 == 2.
+        for r in 0..topo.len() as i32 {
+            check(&topo, 0, &[4, 3, 3], r, 1);
+            check(&topo, 0, &[4, 3, 3], r, 2);
+        }
+
+        // Case 7: Large skeletons covering <= 256 (`[u64; 4]` path) and > 256
+        // (`[MaybeUninit<u64>; 32]` path), including out-of-order parents
+        // (`parent[i] > i`) and split `base_count < bone_count`.
+        for &(total, base_n) in &[(32usize, 16usize), (256, 128), (257, 130), (512, 256)] {
+            let mut large = vec![-1i16; total];
+            large[1] = (total - 3) as i16;
+            large[total - 3] = 4;
+            large[4] = 2;
+            large[2] = 0;
+            for idx in 5..total {
+                if large[idx] == -1 {
+                    large[idx] = if idx % 3 == 0 { 2 } else { (idx - 1) as i16 };
+                }
+            }
+            let part0 = (total * 3 / 4) as u16;
+            let part1 = (total as u16) - part0;
+            for &root_bone in &[0i32, 2, 4, (base_n as i32) - 1, base_n as i32, (total as i32) - 4] {
+                check(&large, base_n, &[part0, part1], root_bone, 1);
+                check(&large, base_n, &[part0, part1], root_bone, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn anim_mark_bone_leaf_inline_matches_set_and_clear_semantics() {
+        // Non-topological >32-bone tree spanning multiple u32 bitset words and parts.
+        let mut parents = [-1i16; 40];
+        parents[1] = 35;
+        parents[35] = 2;
+        parents[2] = 0;
+        parents[33] = 2;
+        parents[34] = 33;
+        parents[39] = 34;
+
+        let bp = parents[..20].to_vec();
+        let ep = parents[20..].to_vec();
+        let part_counts = [24u16, 16u16];
+        let mut parts: Vec<Vec<u8>> = part_counts
+            .iter()
+            .map(|&cnt| {
+                let mut p = vec![0u8; 0x80];
+                // SAFETY: within `p`.
+                unsafe { (p.as_mut_ptr().add(0x6c) as *mut u16).write(cnt) };
+                p
+            })
+            .collect();
+        // SAFETY: within `parts[0]`.
+        unsafe { (parts[0].as_mut_ptr().add(0x40) as *mut *const i16).write(bp.as_ptr()) };
+
+        let run_case = |set_mode: bool, init_flags: &[u8], init_words: &[u32; 2], root_bone: i32, a3: u32| {
+            let mut bit_buf = vec![0u8; 0x400];
+            let row_idx: isize = 2;
+            let bone_count: isize = parents.len() as isize;
+            let words_off = (96 * row_idx + 4 * bone_count + 0x30) as usize;
+            let mut flags_got = init_flags.to_vec();
+            let mut flags_ref = init_flags.to_vec();
+            let mut words_ref = *init_words;
+
+            // SAFETY: buffers match title struct layouts.
+            unsafe {
+                let wp = bit_buf.as_mut_ptr().add(words_off) as *mut u32;
+                wp.write(init_words[0]);
+                wp.add(1).write(init_words[1]);
+
+                let mut skel = vec![0u8; 0x200];
+                (skel.as_mut_ptr() as *mut *mut u8).write(bit_buf.as_mut_ptr());
+                (skel.as_mut_ptr().add(0x14) as *mut i32).write(part_counts.len() as i32);
+                for (i, part) in parts.iter().enumerate() {
+                    (skel.as_mut_ptr().add(0x18 + 8 * i) as *mut *const u8).write(part.as_ptr());
+                }
+                (skel.as_mut_ptr().add(0x198) as *mut *const i16).write(ep.as_ptr());
+                (skel.as_mut_ptr().add(0x1d0) as *mut i32).write(bp.len() as i32);
+                (skel.as_mut_ptr().add(0x1d4) as *mut i32).write(bone_count as i32);
+                (skel.as_mut_ptr().add(0x1d8) as *mut i32).write(row_idx as i32);
+
+                let mut holder = vec![0u8; 0x200];
+                (holder.as_mut_ptr().add(0x1a0) as *mut *const u8).write(skel.as_ptr());
+                let mut root = vec![0u8; 0x500];
+                (root.as_mut_ptr().add(0x100) as *mut *const u8).write(holder.as_ptr());
+                (root.as_mut_ptr().add(0x1c8) as *mut *mut u8).write(flags_got.as_mut_ptr());
+                let mut child = vec![0u8; 0x500];
+                (child.as_mut_ptr().add(0x4a0) as *mut *mut u8).write(root.as_mut_ptr());
+
+                if set_mode {
+                    recomp_anim_mark_bone_subtree_a(child.as_mut_ptr(), root_bone, a3);
+                } else {
+                    recomp_anim_mark_bone_subtree_b(child.as_mut_ptr(), root_bone, a3);
+                }
+
+                // Reference exact IDA instruction semantics across subtree:
+                let mut expected_bones = Vec::new();
+                mark_bone_subtree_with(
+                    child.as_mut_ptr(),
+                    root_bone,
+                    a3,
+                    |r, _, _| r,
+                    |_, bone, arg3| expected_bones.push((bone, arg3 as u8)),
+                );
+                for (bone, mask) in expected_bones {
+                    let wi = (bone >> 5) as usize;
+                    let bit = 1u32 << (bone & 31);
+                    let v7 = (words_ref[wi] & bit) != 0;
+                    let fi = (bone as usize) * 6 + 5;
+                    let mut f = flags_ref[fi];
+                    if (f != 0) != v7 {
+                        f = (f & 0xfe) | u8::from(v7);
+                        flags_ref[fi] = f;
+                    }
+                    if set_mode {
+                        if (f & mask) == 0 {
+                            f |= mask;
+                            flags_ref[fi] = f;
+                        }
+                        if !v7 {
+                            words_ref[wi] |= bit;
+                        }
+                    } else {
+                        if (f & mask) != 0 {
+                            f &= !mask;
+                            flags_ref[fi] = f;
+                        }
+                        if f == 0 && v7 {
+                            words_ref[wi] &= !bit;
+                        }
+                    }
+                }
+                let got_words = [wp.read(), wp.add(1).read()];
+                assert_eq!(flags_got, flags_ref, "flags mismatch set={set_mode} root={root_bone} a3={a3}");
+                assert_eq!(got_words, words_ref, "words mismatch set={set_mode} root={root_bone} a3={a3}");
+            }
+        };
+
+        let mut init_flags = vec![0u8; parents.len() * 6];
+        // Pre-seed mismatched bit-0 vs bitset states and non-target bits (0x10) to test sub_144DACD10 + bit0 preserve.
+        init_flags[2 * 6 + 5] = 0x10; // non-zero in flags while word bit may be 0
+        init_flags[33 * 6 + 5] = 0x05;
+        init_flags[39 * 6 + 5] = 0x02;
+        let init_words = [1u32 << 1, (1u32 << (33 - 32)) | (1u32 << (35 - 32))];
+
+        run_case(true, &init_flags, &init_words, 2, 0x04);
+        run_case(true, &init_flags, &init_words, 2, 0x02);
+        run_case(false, &init_flags, &init_words, 2, 0x04);
+        run_case(false, &init_flags, &init_words, 2, 0x02);
+        // Clearing last bit triggers word clear; clearing non-last bit preserves word bit.
+        init_flags[39 * 6 + 5] = 0x12;
+        run_case(false, &init_flags, &[0, 1u32 << (39 - 32)], 39, 0x02);
+        init_flags[39 * 6 + 5] = 0x02;
+        run_case(false, &init_flags, &[0, 1u32 << (39 - 32)], 39, 0x02);
     }
 }

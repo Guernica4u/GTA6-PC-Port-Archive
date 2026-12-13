@@ -107,9 +107,11 @@ pub(super) struct Presenter {
     /// HDR10 (`VICTORY_HDR10`): the swap chain's colour space and the
     /// monitor it is on ([`crate::hdr::Output`]).
     pub(super) hdr: crate::hdr::Output,
-    /// Waitable frame-latency handle for plain DXGI swap chains (`SetMaximumFrameLatency(3)`),
-    /// waited on `victory-submit` so `Present()` on `victory-send` returns non-blocking.
+    /// Waitable frame-latency handle for plain DXGI swap chains (`SetMaximumFrameLatency`),
+    /// waited on `victory-send` so `Present()` returns non-blocking.
     pub(super) waitable: Option<HANDLE>,
+    /// Configured `SetMaximumFrameLatency` depth (`VICTORY_SWAPCHAIN_LATENCY`, default 3).
+    pub(super) max_latency: u32,
 }
 
 impl Drop for Presenter {
@@ -771,26 +773,19 @@ fn apply_window_icon(hwnd: HWND) {
     }
 }
 
-fn finish_present(
-    p: &mut Presenter,
-    status: windows::core::HRESULT,
-    finished_at: std::time::Instant,
-    generated: bool,
-    dlss_generated: bool,
-) -> bool {
-    if status == windows::Win32::Foundation::S_OK {
+fn finish_present(p: &mut Presenter, done: present_stage::Done) -> bool {
+    p.panel.log_present_done(done.frame, done.finished_at, done.elapsed_us, done.snapshot);
+    if done.status == windows::Win32::Foundation::S_OK {
         if let Some(fg) = p.framegen.as_mut() {
-            fg.after_present(&p.swap_chain, generated);
+            fg.after_present(&p.swap_chain, done.generated);
             p.panel.set_generation(fg.rate());
         } else if let Some(fg) = p.dlss_fg.as_mut() {
-            fg.after_present(dlss_generated);
+            fg.after_present(done.dlss_generated);
             p.panel.set_generation(fg.rate());
         }
-        p.panel.frame(p.meter.line_due_at(finished_at), finished_at);
-    } else {
-        p.panel.log_present_if_enabled(finished_at);
+        p.panel.frame(p.meter.line_due_at(done.finished_at), done.finished_at);
     }
-    p.meter.record_present_at(p.hwnd, status, finished_at)
+    p.meter.record_present_at(p.hwnd, done.status, done.finished_at)
 }
 
 /// Whether `IDXGISwapChain3::Present` can be decoupled onto `victory-send`
@@ -807,7 +802,7 @@ const fn can_defer_present(presenting_ahead: bool, has_framegen: bool, has_dlss_
 fn drain_previous(p: &mut Presenter) {
     for done in present_stage::drain_completed() {
         let _meter = crate::timeline::span("the frame meter");
-        let _ = finish_present(p, done.status, done.finished_at, done.generated, done.dlss_generated);
+        let _ = finish_present(p, done);
     }
 }
 
@@ -817,7 +812,7 @@ fn drain_previous(p: &mut Presenter) {
 fn finish_previous(p: &mut Presenter) {
     for done in present_stage::take_all_previous() {
         let _meter = crate::timeline::span("the frame meter");
-        let _ = finish_present(p, done.status, done.finished_at, done.generated, done.dlss_generated);
+        let _ = finish_present(p, done);
     }
 }
 
@@ -898,6 +893,7 @@ impl Host {
         // Harvest any already-completed deferred presents non-blockingly so
         // `p.meter` and `p.panel` stay current without stalling `victory-submit`.
         drain_previous(p);
+        crate::watch::on_present_submit();
         // Borderless, one plane: the buffers the window's size, the picture
         // in the middle of them at its own size. Minimized (no client area),
         // as the buffers are.
@@ -916,9 +912,16 @@ impl Host {
         // (fused directly onto Frame N's open `TailClose` when available!), and
         // `Present` onto `victory-send` with depth-2 pipelining so `victory-submit`
         // returns immediately (< 10 us) to start Frame N+1!
+        #[cfg(feature = "diagnostics")]
+        let diag_capture_idle = !crate::capture::active_for_present(frame)
+            && !crate::popwatch::on()
+            && !crate::flashrec::active_for_present()
+            && !crate::replay::record::active();
         #[cfg(not(feature = "diagnostics"))]
+        let diag_capture_idle = true;
         {
-            let plain_deferred_ok = send_stage::on()
+            let plain_deferred_ok = diag_capture_idle
+                && send_stage::on()
                 && late_free_present()
                 && present_stage::on()
                 && planes.is_none()
@@ -939,6 +942,7 @@ impl Host {
                     present_stage::Pending {
                         swap_chain: p.swap_chain.clone(),
                         allow_tearing: p.allow_tearing,
+                        frame,
                         generated: false,
                         dlss_generated: false,
                     },
@@ -947,7 +951,7 @@ impl Host {
             {
                 for item in done {
                     let _meter = crate::timeline::span("the frame meter");
-                    let _ = finish_present(p, item.status, item.finished_at, item.generated, item.dlss_generated);
+                    let _ = finish_present(p, item);
                 }
                 if matches!(
                     p.meter.last_present,
@@ -960,11 +964,11 @@ impl Host {
                             state: D3D12_RESOURCE_STATES(state_u32 as i32),
                             swap_chain: p.swap_chain.clone(),
                             waitable: p.waitable.map(|h| h.0 as usize),
+                            max_latency: p.max_latency,
                             overlay: deferred_overlay,
                         },
                         ticket,
                     );
-                    let _ = frame;
                     return Some(false);
                 }
                 // Status changed to occluded/error while waiting on slot 2:
@@ -1465,6 +1469,7 @@ impl Host {
                 present_stage::reserve(present_stage::Pending {
                     swap_chain: p.swap_chain.clone(),
                     allow_tearing: p.allow_tearing,
+                    frame,
                     generated,
                     dlss_generated,
                 })
@@ -1512,10 +1517,23 @@ impl Host {
                 crate::antilag::before_fg_present(&p.swap_chain);
             }
             let mut showing = crate::timeline::span("the host's Present");
-            let (status, finished_at, _) = present_stage::present_now(&p.swap_chain, p.allow_tearing);
+            let (status, finished_at, elapsed) = present_stage::present_now(&p.swap_chain, p.allow_tearing);
             present_stage::note_present_status(status);
+            let elapsed_us = elapsed.as_micros() as u64;
+            let snapshot = panel::capture_present_snapshot(finished_at, frame, elapsed_us);
             showing.next("the frame meter");
-            let presented = finish_present(p, status, finished_at, generated, dlss_generated);
+            let presented = finish_present(
+                p,
+                present_stage::Done {
+                    status,
+                    finished_at,
+                    frame,
+                    elapsed_us,
+                    snapshot,
+                    generated,
+                    dlss_generated,
+                },
+            );
             showing.end();
             if !presented { return None; }
             #[cfg(feature = "diagnostics")]
@@ -1614,6 +1632,11 @@ impl Host {
             // (What the swap chain takes of the card is counted in the
             // ledger's line: `crate::ledger::measured`.)
             let plain_buffers = plain_swapchain_buffers();
+            let latency = std::env::var("VICTORY_SWAPCHAIN_LATENCY")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(4)
+                .clamp(1, 4);
             let made = crate::ledger::measured("the swap chain (and frame generation's)", || {
                 if let Some((dlss_fg, swap_chain)) = crate::dlss::DlssSwap::create(&factory, hwnd, &desc, &self.queue) {
                     return Ok::<_, windows::core::Error>((None, Some(dlss_fg), swap_chain, None, BUFFERS));
@@ -1638,11 +1661,6 @@ impl Host {
                             .and_then(|s| s.cast::<IDXGISwapChain3>())
                         {
                             Ok(sc) if want_waitable => {
-                                let latency = std::env::var("VICTORY_SWAPCHAIN_LATENCY")
-                                    .ok()
-                                    .and_then(|v| v.trim().parse::<u32>().ok())
-                                    .unwrap_or(3)
-                                    .clamp(1, 4);
                                 let _ = sc.SetMaximumFrameLatency(latency);
                                 let h = sc.GetFrameLatencyWaitableObject();
                                 (sc, (!h.is_invalid()).then_some(h))
@@ -1698,6 +1716,7 @@ impl Host {
                 dlss_fg,
                 hdr: crate::hdr::Output::new(),
                 waitable,
+                max_latency: latency,
             })
         }
     }

@@ -150,6 +150,7 @@ pub(super) struct DeferredCopy {
     pub(super) state: D3D12_RESOURCE_STATES,
     pub(super) swap_chain: IDXGISwapChain3,
     pub(super) waitable: Option<usize>,
+    pub(super) max_latency: u32,
     pub(super) overlay: Option<std::sync::Arc<crate::overlay::paint::DeferredOverlay>>,
 }
 
@@ -384,7 +385,7 @@ fn record_pooled_present_copy(
     };
     if let Some(ref mut s) = slot {
         if let Some(timer) = s.timer.as_deref() {
-            timer.harvest(host.timestamp_frequency());
+            timer.harvest(host.timestamp_frequency(), false, (0, 0, 0));
         }
         // SAFETY: `s.flown_fence <= completed`, so GPU execution has finished.
         if let Err(e) = unsafe { s.allocator.Reset().and_then(|()| s.list.Reset(&s.allocator, None)) } {
@@ -447,12 +448,11 @@ fn close_open_tail(tc: TailClose) {
 }
 
 /// Executes a `ReadyJob`'s pending `deferred_pre`, `wait_other`, `merged_pre`,
-/// `extra_sent_as`, and `lists` onto `host.queue_of(queue)` WITHOUT calling
-/// `Signal`, clearing the consumed fields from `ready`. Used both by normal
-/// [`dispatch`] and by [`resolve_deferred_present`] to push Frame N's final
-/// graphics work to the GPU immediately whenever the swap-chain latency
-/// waitable is not yet signaled.
-fn dispatch_prefix(host: &super::Host, ready: &mut ReadyJob) {
+/// `extra_sent_as`, and `lists` onto `host.queue_of(queue)`. When `early_signal`
+/// is true (flushing ahead of a `Present`/`waitable` wait), also signals any
+/// fused `prefix_fence` and notifies `host.card_sent()` so `victory-relay` can
+/// land finished graphics lists and release waiting title fences immediately.
+fn dispatch_prefix(host: &super::Host, ready: &mut ReadyJob, early_signal: bool) {
     let queue = ready.queue;
     // Submit unmerged `pre_sync` right before the main batch (after prelude
     // recording, tail closes, and heap sync) so the copy queue has maximal
@@ -538,17 +538,61 @@ fn dispatch_prefix(host: &super::Host, ready: &mut ReadyJob) {
         let mut order = super::DRAW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
         *order = (*order).max(extra);
     }
-    if !lists.is_empty() {
+    let had_lists = !lists.is_empty();
+    if had_lists {
         if !ready.queue_noted {
             host.note_queue_sent(queue);
             ready.queue_noted = true;
         }
-        // SAFETY: closed lists; the fence is signalled by `dispatch` once all lists
-        // (including any deferred `present_copy`) have been submitted.
+        // SAFETY: closed lists; the fence is signalled by `dispatch` (or early below once all lists
+        // excluding any deferred `present_copy` have been submitted).
         unsafe {
             host.send_parts_on_with_ahead(queue, &lists, cuts, ready.value, 0);
         }
     }
+    if early_signal {
+        if let Some(pf) = ready.prefix_fence.take()
+            && pf < ready.value
+            && pf > host.signalled[queue].load(Ordering::Acquire)
+        {
+            // SAFETY: our queue and monotonic fence value preceding `ready.value`.
+            if let Err(e) = unsafe { host.queue_of(queue).Signal(host.fence_of(queue), pf) } {
+                super::fail(format_args!("an early prefix signal failed ({e})"));
+            }
+            host.signalled[queue].store(pf, Ordering::Release);
+            if queue == crate::queues::GRAPHICS {
+                SENT_FENCE.store(pf, Ordering::Release);
+            }
+            host.card_sent();
+        } else if had_lists {
+            host.card_sent();
+        }
+    }
+}
+
+static OCCLUDED_PRESENT_FENCES: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+
+fn occluded_keep_in_flight() -> usize {
+    static KEEP: OnceLock<usize> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("VICTORY_OCCLUDED_KEEP_IN_FLIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .max(1)
+    })
+}
+
+fn occluded_wait_event() -> Option<windows::Win32::Foundation::HANDLE> {
+    static EVENT: OnceLock<usize> = OnceLock::new();
+    let raw = *EVENT.get_or_init(|| {
+        // SAFETY: manual-reset unnamed event kept open for the process lifetime.
+        unsafe {
+            windows::Win32::System::Threading::CreateEventW(None, true, false, windows::core::PCWSTR::null())
+                .map_or(0, |h| h.0 as usize)
+        }
+    });
+    (raw != 0).then_some(windows::Win32::Foundation::HANDLE(raw as *mut std::ffi::c_void))
 }
 
 /// Finalizes any `DeferredCopy` (and/or still-open `TailClose`) on `victory-send`
@@ -563,29 +607,83 @@ fn resolve_deferred_present(host: &super::Host, ready: &mut ReadyJob) {
     };
     // SAFETY: monotonic graphics fence query.
     release_present_kept_done(unsafe { host.fence.GetCompletedValue() });
-    if let Some(h) = copy.waitable
-        && super::present_stage::last_present_ok()
-    {
-        let handle = windows::Win32::Foundation::HANDLE(h as *mut std::ffi::c_void);
-        // Probe the frame-latency waitable without blocking first. If it is not
-        // yet signaled and this submission carries Frame N's final graphics
-        // work, close `open_tail` and dispatch that graphics work onto
-        // `host.queue` immediately so the GPU stays busy while we wait for the
-        // swap chain, then record the `present_copy` on a pooled list right
-        // before `dispatch` signals `ready.value` (strict FIFO preserved).
-        // SAFETY: live handle from `GetFrameLatencyWaitableObject`, kept alive by `Presenter`.
-        let probe = unsafe { windows::Win32::System::Threading::WaitForSingleObject(handle, 0) };
-        if probe != windows::Win32::Foundation::WAIT_OBJECT_0 {
+    let mut occluded_pacing = false;
+    if super::present_stage::last_present_ok() {
+        {
+            let mut fences = OCCLUDED_PRESENT_FENCES.lock().unwrap_or_else(|e| e.into_inner());
+            if !fences.is_empty() {
+                fences.clear();
+            }
+        }
+        if let Some(h) = copy.waitable {
+            let handle = windows::Win32::Foundation::HANDLE(h as *mut std::ffi::c_void);
+            // Probe the frame-latency waitable without blocking first. If it is not
+            // yet signaled and this submission carries Frame N's final graphics
+            // work, close `open_tail` and dispatch that graphics work onto
+            // `host.queue` immediately so the GPU stays busy while we wait for the
+            // swap chain, then record the `present_copy` on a pooled list right
+            // before `dispatch` signals `ready.value` (strict FIFO preserved).
+            // SAFETY: live handle from `GetFrameLatencyWaitableObject`, kept alive by `Presenter`.
+            let probe = unsafe { windows::Win32::System::Threading::WaitForSingleObject(handle, 0) };
+            if probe != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                if !ready.lists.is_empty() || ready.deferred_pre.is_some() || ready.merged_pre.is_some() {
+                    if let Some(tc) = ready.open_tail.take() {
+                        close_open_tail(tc);
+                    }
+                    dispatch_prefix(host, ready, true);
+                }
+                let wait_began = std::time::Instant::now();
+                {
+                    let _stall = crate::StallProbe::begin("present_waitable", 0, 0);
+                    // SAFETY: live handle from `GetFrameLatencyWaitableObject`, kept alive by `Presenter`.
+                    unsafe {
+                        windows::Win32::System::Threading::WaitForSingleObject(handle, 100);
+                    }
+                }
+                WAITABLE_NS_TOTAL.fetch_add(wait_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+    } else if super::present_stage::last_present_healthy() {
+        occluded_pacing = true;
+        // DXGI stops signaling `waitable` while `DXGI_STATUS_OCCLUDED` yet still
+        // enforces `SetMaximumFrameLatency` inside `Present()`. Keeping up to
+        // `min(occluded_keep_in_flight, max_latency)` presents in flight avoids
+        // DXGI latency stalls as well as collapsing `max_latency = 2` into
+        // 1-frame serial GPU lockstep (`present_occluded_wait` on `N - 1`).
+        // Drain older GPU presents on `host.fence` while Frame N's graphics
+        // work runs first so `Present()` completes without blocking
+        // `victory-send` or racing `host.queue`.
+        let keep_in_flight = occluded_keep_in_flight().min((copy.max_latency as usize).max(1));
+        let mut to_wait = None;
+        {
+            let mut fences = OCCLUDED_PRESENT_FENCES.lock().unwrap_or_else(|e| e.into_inner());
+            while fences.len() >= keep_in_flight {
+                to_wait = fences.pop_front();
+            }
+        }
+        if let Some(oldest) = to_wait
+            // SAFETY: monotonic graphics fence query.
+            && unsafe { host.fence.GetCompletedValue() } < oldest
+            && let Some(evt) = occluded_wait_event()
+        {
             if !ready.lists.is_empty() || ready.deferred_pre.is_some() || ready.merged_pre.is_some() {
                 if let Some(tc) = ready.open_tail.take() {
                     close_open_tail(tc);
                 }
-                dispatch_prefix(host, ready);
+                dispatch_prefix(host, ready, true);
             }
             let wait_began = std::time::Instant::now();
-            // SAFETY: live handle from `GetFrameLatencyWaitableObject`, kept alive by `Presenter`.
-            unsafe {
-                windows::Win32::System::Threading::WaitForSingleObject(handle, 100);
+            // SAFETY: live manual-reset event and live graphics fence; reset before arming.
+            let armed = unsafe {
+                let _ = windows::Win32::System::Threading::ResetEvent(evt);
+                host.fence.SetEventOnCompletion(oldest, evt).is_ok()
+            };
+            if armed {
+                let _stall = crate::StallProbe::begin("present_occluded_wait", keep_in_flight, 0);
+                // SAFETY: live event handle.
+                unsafe {
+                    windows::Win32::System::Threading::WaitForSingleObject(evt, 100);
+                }
             }
             WAITABLE_NS_TOTAL.fetch_add(wait_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -606,6 +704,12 @@ fn resolve_deferred_present(host: &super::Host, ready: &mut ReadyJob) {
                 record_plain_present_copy(host, list, &copy.texture, copy.state, &back, copy.overlay.as_deref())
             };
             close_open_tail(tc);
+            if occluded_pacing {
+                OCCLUDED_PRESENT_FENCES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(ready.value);
+            }
             PRESENT_KEPT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -622,6 +726,12 @@ fn resolve_deferred_present(host: &super::Host, ready: &mut ReadyJob) {
                 ready.value,
             );
             ready.lists.push(Some(cmd));
+            if occluded_pacing {
+                OCCLUDED_PRESENT_FENCES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(ready.value);
+            }
             PRESENT_KEPT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -648,12 +758,15 @@ struct Sends {
     /// Jobs handed so far, and of them done (sent, signalled).
     given: u64,
     done: u64,
+    /// True while `victory-send` is waiting on `MORE`.
+    waiting: bool,
 }
 
 static SENDS: Mutex<Sends> = Mutex::new(Sends {
     jobs: VecDeque::new(),
     given: 0,
     done: 0,
+    waiting: false,
 });
 /// Told when a job is handed.
 static MORE: Condvar = Condvar::new();
@@ -713,8 +826,13 @@ pub(super) fn hand(job: Job) {
     let mut s = sends();
     s.jobs.push_back(job);
     s.given += 1;
+    let wake = s.waiting;
+    #[cfg(feature = "diagnostics")]
+    crate::diag_state::set_send_depth(s.jobs.len());
     drop(s);
-    MORE.notify_one();
+    if wake {
+        MORE.notify_one();
+    }
 }
 
 /// Single-slot asynchronous present worker (`victory-present`): executes
@@ -733,12 +851,19 @@ struct PresentWorker {
 struct PresentWorkerState {
     pending: Option<Box<dyn FnOnce() + Send>>,
     busy: bool,
+    present_gen: u64,
+    bypassed_gen: u64,
 }
 
 impl PresentWorker {
     fn new() -> Self {
         Self {
-            state: Mutex::new(PresentWorkerState { pending: None, busy: false }),
+            state: Mutex::new(PresentWorkerState {
+                pending: None,
+                busy: false,
+                present_gen: 0,
+                bypassed_gen: 0,
+            }),
             has_work: Condvar::new(),
             idle: Condvar::new(),
         }
@@ -749,6 +874,7 @@ impl PresentWorker {
         while st.busy {
             st = self.idle.wait(st).unwrap_or_else(|e| e.into_inner());
         }
+        st.present_gen = st.present_gen.wrapping_add(1);
         st.pending = Some(job);
         st.busy = true;
         drop(st);
@@ -772,16 +898,21 @@ impl PresentWorker {
         if !st.busy {
             return true;
         }
+        if st.bypassed_gen == st.present_gen {
+            return false;
+        }
         let began = std::time::Instant::now();
         let deadline = began + max_wait;
         while st.busy {
             let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                st.bypassed_gen = st.present_gen;
                 PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 return false;
             };
             let (guard, res) = self.idle.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
             st = guard;
             if res.timed_out() && st.busy {
+                st.bypassed_gen = st.present_gen;
                 PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 return false;
             }
@@ -815,10 +946,10 @@ fn present_worker() -> Option<&'static PresentWorker> {
     *PRESENT_WORKER.get_or_init(|| {
         let w: &'static PresentWorker = Box::leak(Box::new(PresentWorker::new()));
         match std::thread::Builder::new().name("victory-present".into()).spawn(move || {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
             // SAFETY: this thread's own priority.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-            crate::cores::keep_on_fast_cores("victory-present");
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+            crate::cores::keep_on_other_cores("victory-present");
             loop {
                 let job = {
                     let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -826,10 +957,16 @@ fn present_worker() -> Option<&'static PresentWorker> {
                         if let Some(job) = st.pending.take() {
                             break job;
                         }
+                        #[cfg(feature = "diagnostics")]
+                        crate::diag_state::set_present(crate::diag_state::WorkerBusyState::Idle);
                         st = w.has_work.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                 };
+                #[cfg(feature = "diagnostics")]
+                crate::diag_state::set_present(crate::diag_state::WorkerBusyState::Active);
                 w.run_one(job);
+                #[cfg(feature = "diagnostics")]
+                crate::diag_state::set_present(crate::diag_state::WorkerBusyState::Idle);
             }
         }) {
             Ok(_) => Some(w),
@@ -884,6 +1021,7 @@ pub(super) fn drain() {
     if !on() || SENDER.get() {
         return;
     }
+    let _stall = crate::StallProbe::begin("send_stage_drain", 0, 0);
     struct DrainGuard;
     impl Drop for DrainGuard {
         fn drop(&mut self) {
@@ -892,8 +1030,10 @@ pub(super) fn drain() {
     }
     DRAINING.fetch_add(1, Ordering::AcqRel);
     let _guard = DrainGuard;
-    MORE.notify_one();
     let mut s = sends();
+    if s.waiting {
+        MORE.notify_one();
+    }
     if s.done < s.given {
         let target = s.given;
         let began = std::time::Instant::now();
@@ -951,8 +1091,17 @@ fn worker() {
                 if let Some(job) = s.jobs.pop_front() {
                     break job;
                 }
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::diag_state::set_send_depth(0);
+                    crate::diag_state::set_send(crate::diag_state::SendState::Idle);
+                }
+                s.waiting = true;
                 s = MORE.wait(s).unwrap_or_else(|e| e.into_inner());
+                s.waiting = false;
             };
+            #[cfg(feature = "diagnostics")]
+            crate::diag_state::set_send(crate::diag_state::SendState::Prepare);
             // Coalesce consecutive compatible `GRAPHICS` jobs already waiting in
             // `SENDS` into one `ExecuteCommandLists` + `Signal` batch, fusing
             // each merged job's leading prelude onto the previous open tail list.
@@ -975,6 +1124,8 @@ fn worker() {
                 && !first.tail_closes.is_empty()
                 && (first.followed_by_present
                     || s.jobs.front().is_some_and(|j| j.is_fusable_present() && j.deferred_copy.is_some()));
+            #[cfg(feature = "diagnostics")]
+            crate::diag_state::set_send_depth(s.jobs.len());
             (first, keep_tail_open)
         };
         let value = job.value;
@@ -996,9 +1147,14 @@ fn worker() {
         // stalls (e.g., DWM/DXGI wait), release non-swapchain Frame N+1 GPU
         // batches once the budget expires so `victory-send` and `victory-relay`
         // keep feeding the GPU instead of starving the title.
-        if ready.deferred_copy.is_some() || ready.post_present.is_some() {
-            present_worker_wait_idle();
-        } else {
+        // Wait briefly for `Present(N-1)` only on non-present batches so normal fast
+        // presents keep strict queue FIFO order while stalling presents latch once
+        // per `present_gen`. Batches carrying `deferred_copy`/`post_present` proceed
+        // through coalescing and `dispatch_prefix` (flushing graphics work first)
+        // before waiting at the unconditional swap-chain gate below.
+        if ready.deferred_copy.is_none() && ready.post_present.is_none() {
+            #[cfg(feature = "diagnostics")]
+            crate::diag_state::set_send(crate::diag_state::SendState::WaitPresent);
             let budget = present_wait_budget();
             if !budget.is_zero() {
                 present_worker_wait_idle_timeout(budget);
@@ -1010,16 +1166,24 @@ fn worker() {
         // / `Signal`). Because `next.value > ready.value`, signalling
         // `next.value` satisfies all waiters for both.
         if ready.can_coalesce_present() {
+            #[cfg(feature = "diagnostics")]
+            crate::diag_state::set_send(crate::diag_state::SendState::CoalesceWait);
             let next_present = {
                 let mut s = sends();
-                if ready.followed_by_present && s.jobs.is_empty() && DRAINING.load(Ordering::Acquire) == 0 {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_micros(600);
+                if ready.followed_by_present
+                    && s.jobs.is_empty()
+                    && DRAINING.load(Ordering::Acquire) == 0
+                    && !present_worker_is_busy()
+                {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_micros(150);
                     while s.jobs.is_empty() && DRAINING.load(Ordering::Acquire) == 0 {
                         let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
                             break;
                         };
+                        s.waiting = true;
                         let (guard, res) = MORE.wait_timeout(s, rem).unwrap_or_else(|e| e.into_inner());
                         s = guard;
+                        s.waiting = false;
                         if res.timed_out() {
                             break;
                         }
@@ -1034,6 +1198,9 @@ fn worker() {
             if let Some(next_job) = next_present {
                 STATS[0].fetch_add(1, Ordering::Relaxed);
                 drop(next_job.heaps);
+                if next_job.lists.is_empty() && ready.value < next_job.value {
+                    ready.prefix_fence = Some(ready.value);
+                }
                 ready.lists.extend(next_job.lists);
                 ready.deferred_copy = next_job.deferred_copy;
                 ready.value = next_job.value;
@@ -1045,6 +1212,8 @@ fn worker() {
         // if a previous `Present` is still running, flush any pending offscreen
         // graphics work first so the GPU stays busy, then wait for `Present(N-1)`
         // before touching `IDXGISwapChain3` (`GetCurrentBackBufferIndex` / `Present`).
+        #[cfg(feature = "diagnostics")]
+        crate::diag_state::set_send(crate::diag_state::SendState::Dispatch);
         if ready.deferred_copy.is_some() || ready.post_present.is_some() {
             if present_worker_is_busy()
                 && (!ready.lists.is_empty() || ready.deferred_pre.is_some() || ready.merged_pre.is_some())
@@ -1052,7 +1221,7 @@ fn worker() {
                 if let Some(tc) = ready.open_tail.take() {
                     close_open_tail(tc);
                 }
-                dispatch_prefix(host, &mut ready);
+                dispatch_prefix(host, &mut ready, true);
             }
             present_worker_wait_idle();
         }
@@ -1081,12 +1250,16 @@ fn worker() {
         let mut s = sends();
         s.done += done_count;
         let has_more = !s.jobs.is_empty();
+        #[cfg(feature = "diagnostics")]
+        crate::diag_state::set_send_depth(s.jobs.len());
         drop(s);
         DONE.notify_all();
         // When `victory-late-wait` (`super::relay()`) is active, it resets landed
         // lists and harvests timers concurrently off the critical path; only fall
         // back to synchronous `super::land()` when the relay is off.
         if !has_more && !launched_present && !super::relay() {
+            #[cfg(feature = "diagnostics")]
+            crate::diag_state::set_send(crate::diag_state::SendState::Land);
             let landing = std::time::Instant::now();
             let _landing = crate::timeline::span("send stage: landed lists reset and given back");
             super::land();
@@ -1304,6 +1477,7 @@ struct ReadyJob {
     open_tail: Option<TailClose>,
     deferred_copy: Option<DeferredCopy>,
     value: u64,
+    prefix_fence: Option<u64>,
     post_present: Option<super::present_stage::Ticket>,
     followed_by_present: bool,
     queue_noted: bool,
@@ -1526,6 +1700,7 @@ fn prepare(
         open_tail,
         deferred_copy,
         value,
+        prefix_fence: None,
         post_present,
         followed_by_present,
         queue_noted: false,
@@ -1541,7 +1716,7 @@ fn dispatch(host: &super::Host, mut ready: ReadyJob) -> Option<super::present_st
     let value = ready.value;
     #[cfg(feature = "diagnostics")]
     let stamp = ready.stamp;
-    dispatch_prefix(host, &mut ready);
+    dispatch_prefix(host, &mut ready, false);
     if !ready.queue_noted {
         host.note_queue_sent(queue);
     }
@@ -2164,5 +2339,69 @@ mod tests {
         drop(dst);
         drop(up);
         drop(rb);
+    }
+
+    #[test]
+    fn present_worker_timeout_latches_once_per_present_gen() {
+        use super::{Condvar, Mutex, Ordering, PresentWorker};
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let w = Arc::new(PresentWorker::new());
+        let w_bg = w.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let bg = std::thread::spawn(move || {
+            loop {
+                let job = {
+                    let mut st = w_bg.state.lock().unwrap();
+                    while st.pending.is_none() {
+                        if stop_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                        st = w_bg.has_work.wait(st).unwrap();
+                    }
+                    st.pending.take().unwrap()
+                };
+                w_bg.run_one(job);
+            }
+        });
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_job = entered.clone();
+        let release_job = release.clone();
+        w.start_fn(Box::new(move || {
+            entered_job.wait();
+            let mut g = release_job.0.lock().unwrap();
+            while !*g {
+                g = release_job.1.wait(g).unwrap();
+            }
+        }));
+        entered.wait();
+
+        assert!(!w.wait_idle_timeout(Duration::from_millis(2)));
+        // Same `present_gen` latches bypassed: second timeout returns immediately without sleeping 50ms.
+        let t0 = Instant::now();
+        assert!(!w.wait_idle_timeout(Duration::from_millis(50)));
+        assert!(t0.elapsed() < Duration::from_millis(15));
+
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        w.wait_idle();
+
+        // Next `start_fn` advances `present_gen` and clears the latch cleanly.
+        let done = Arc::new(AtomicBool::new(false));
+        let done_job = done.clone();
+        w.start_fn(Box::new(move || {
+            done_job.store(true, Ordering::Release);
+        }));
+        assert!(w.wait_idle_timeout(Duration::from_millis(500)));
+        assert!(done.load(Ordering::Acquire));
+
+        stop.store(true, Ordering::Release);
+        w.has_work.notify_all();
+        let _ = bg.join();
     }
 }

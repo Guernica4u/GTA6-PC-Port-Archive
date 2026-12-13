@@ -38,7 +38,7 @@
 //!      `LIGHTFLAG_EXTERIOR_ONLY` filtering), `CS_LaserLightShadowRaytracing`,
 //!      and `CS_CollisionRaytraced`.
 
-mod dxc;
+pub(crate) mod dxc;
 mod hlsl_core;
 mod hlsl_ext;
 

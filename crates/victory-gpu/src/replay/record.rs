@@ -908,6 +908,11 @@ pub fn name(object: &impl Interface, text: &str) {
     }
 }
 
+/// Returns true when an active replay recorder needs the synchronous slow present path.
+pub(crate) fn active() -> bool {
+    recorder().is_some()
+}
+
 /// At the end of a frame, before the swap chain's present: `texture`, in
 /// `state`, is shown.
 pub fn present(texture: &ID3D12Resource, state: D3D12_RESOURCE_STATES) {

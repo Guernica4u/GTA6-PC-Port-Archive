@@ -162,6 +162,11 @@ pub(crate) fn want_room(bytes: u64) {
     let _ = WANTED.fetch_update(Relaxed, Relaxed, |w| Some(w.saturating_add(bytes).min(1 << 30)));
 }
 
+/// Whether at least one texture has asked for room since the last sweep ([`want_room`]).
+pub(crate) fn has_wanted() -> bool {
+    WANTED.load(Relaxed) > 0
+}
+
 /// The bytes asked for since the last call ([`want_room`]).
 pub(crate) fn take_wanted() -> u64 {
     WANTED.swap(0, Relaxed)
@@ -504,11 +509,10 @@ pub(crate) fn round_on() -> bool {
 }
 
 /// For how long a sweep asks what the title has of its candidates, in
-/// microseconds: three milliseconds as before; eight with [`round_on`] when
-/// the sweep runs beside the submitting thread (`aside`, `host::later`), which
-/// the bound was for.
+/// microseconds: two milliseconds without `aside`, three with [`round_on`]
+/// when running beside the submitting thread (`aside`, `host::later`).
 pub(crate) fn ask_us(aside: bool) -> u128 {
-    if aside && round_on() { 8_000 } else { 3_000 }
+    if aside && round_on() { 1_500 } else { 1_000 }
 }
 
 /// Where the last asking of each kind stopped ([`ask_order`], [`ask_next`]):

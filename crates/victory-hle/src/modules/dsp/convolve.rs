@@ -27,7 +27,103 @@
 //! or interleaved) are still taken when asked for
 //! (`VICTORY_DSP_CONVOLUTION=samples`) or when a response is not blocks.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const MAX_SPECTRA_CACHE: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SpectraKey {
+    h1: u64,
+    h2: u64,
+    len: usize,
+    head_bits: [u32; 4],
+    tail_bits: [u32; 4],
+    ir_channels: usize,
+    layout_tag: u8,
+    p: usize,
+    max_taps: usize,
+}
+
+pub(crate) fn ir_fingerprint(ir: &[f32]) -> (u64, u64, [u32; 4], [u32; 4]) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (ir.len() as u64);
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ ((ir.len() as u64).rotate_left(17));
+    for &v in ir {
+        let b = v.to_bits() as u64;
+        h1 ^= b;
+        h1 = h1.wrapping_mul(0x1000_0000_01b3);
+        h2 = h2
+            .wrapping_add(b.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+            .rotate_left(23);
+        h2 ^= h2 >> 31;
+    }
+    let mut head = [0u32; 4];
+    for (i, dst) in head.iter_mut().enumerate() {
+        if let Some(&v) = ir.get(i) {
+            *dst = v.to_bits();
+        }
+    }
+    let mut tail = [0u32; 4];
+    let tail_start = ir.len().saturating_sub(4);
+    for (i, dst) in tail.iter_mut().enumerate() {
+        if let Some(&v) = ir.get(tail_start + i) {
+            *dst = v.to_bits();
+        }
+    }
+    (h1, h2, head, tail)
+}
+
+fn layout_tag(layout: Layout) -> u8 {
+    match layout {
+        Layout::Samples { planar: false } => 0,
+        Layout::Samples { planar: true } => 1,
+        Layout::Blocks => 2,
+    }
+}
+
+fn spectra_key(
+    ir: &[f32],
+    ir_channels: usize,
+    layout: Layout,
+    p: usize,
+    max_taps: usize,
+) -> SpectraKey {
+    let (h1, h2, head_bits, tail_bits) = ir_fingerprint(ir);
+    SpectraKey {
+        h1,
+        h2,
+        len: ir.len(),
+        head_bits,
+        tail_bits,
+        ir_channels,
+        layout_tag: layout_tag(layout),
+        p,
+        max_taps,
+    }
+}
+
+fn spectra_cache() -> &'static Mutex<Vec<(SpectraKey, Arc<IrSpectra>)>> {
+    static CACHE: OnceLock<Mutex<Vec<(SpectraKey, Arc<IrSpectra>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_SPECTRA_CACHE)))
+}
+
+fn cache_lookup(key: &SpectraKey) -> Option<Arc<IrSpectra>> {
+    let mut guard = spectra_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let pos = guard.iter().position(|(k, _)| k == key)?;
+    let entry = guard.remove(pos);
+    let spectra = Arc::clone(&entry.1);
+    guard.push(entry);
+    Some(spectra)
+}
+
+fn cache_insert(key: SpectraKey, spectra: Arc<IrSpectra>) {
+    let mut guard = spectra_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+        guard.remove(pos);
+    } else if guard.len() >= MAX_SPECTRA_CACHE {
+        guard.remove(0);
+    }
+    guard.push((key, spectra));
+}
 
 /// An in-place iterative radix-2 FFT over split real and imaginary parts.
 pub struct Fft {
@@ -544,17 +640,21 @@ fn looks_planar(ir: &[f32]) -> bool {
     start_of_second > 4.0 * end_of_first.max(f32::MIN_POSITIVE)
 }
 
+/// Immutable frequency-domain partition spectra shared across identical IRs.
+pub(crate) struct IrSpectra {
+    pub(crate) parts: usize,
+    pub(crate) h_re: Vec<Vec<f32>>,
+    pub(crate) h_im: Vec<Vec<f32>>,
+}
+
 /// One stream's convolution state.
 pub struct Convolver {
     p: usize,
     fft: Arc<Fft>,
     /// Stream channels.
     channels: usize,
-    /// Partitions per response channel.
-    parts: usize,
-    /// Per response channel, partition spectra (bins `0..=p`).
-    h_re: Vec<Vec<f32>>,
-    h_im: Vec<Vec<f32>>,
+    /// Shared per-response-channel partition spectra (bins `0..=p`).
+    spectra: Arc<IrSpectra>,
     /// Per stream channel, the last `parts` input spectra, newest at `at`.
     x_re: Vec<Vec<f32>>,
     x_im: Vec<Vec<f32>>,
@@ -565,7 +665,85 @@ pub struct Convolver {
     im: Vec<f32>,
 }
 
+fn build_samples_spectra(
+    ir: &[f32],
+    ir_channels: usize,
+    planar: bool,
+    p: usize,
+    max_taps: usize,
+) -> Arc<IrSpectra> {
+    let n = 2 * p;
+    let bins = p + 1;
+    let fft = Fft::cached(n);
+    let ir_channels = ir_channels.clamp(1, 2);
+    let per_channel = ir.len() / ir_channels;
+    let max_parts = max_taps.div_ceil(p).max(1);
+    let taps = per_channel.min(max_parts * p);
+    let parts = taps.div_ceil(p).max(1);
+    // A truncated response fades out over its last partition.
+    let fade_from = if taps < per_channel {
+        taps.saturating_sub(p)
+    } else {
+        taps
+    };
+    let (mut h_re, mut h_im) = (Vec::with_capacity(ir_channels), Vec::with_capacity(ir_channels));
+    for c in 0..ir_channels {
+        let tap = |i: usize| -> f32 {
+            let v = if ir_channels == 1 {
+                ir[i]
+            } else if planar {
+                ir[c * per_channel + i]
+            } else {
+                ir[i * 2 + c]
+            };
+            if i >= fade_from {
+                v * (taps - i) as f32 / (taps - fade_from) as f32
+            } else {
+                v
+            }
+        };
+        let (mut cre, mut cim) = (vec![0.0; parts * bins], vec![0.0; parts * bins]);
+        let (mut re, mut im) = (vec![0.0; n], vec![0.0; n]);
+        for k in 0..parts {
+            re.fill(0.0);
+            im.fill(0.0);
+            for (j, v) in re.iter_mut().take(p).enumerate() {
+                let i = k * p + j;
+                if i < taps {
+                    *v = tap(i);
+                }
+            }
+            fft.run(&mut re, &mut im, false);
+            cre[k * bins..][..bins].copy_from_slice(&re[..bins]);
+            cim[k * bins..][..bins].copy_from_slice(&im[..bins]);
+        }
+        h_re.push(cre);
+        h_im.push(cim);
+    }
+    Arc::new(IrSpectra { parts, h_re, h_im })
+}
+
 impl Convolver {
+    pub(crate) fn from_spectra(spectra: Arc<IrSpectra>, p: usize, channels: usize) -> Convolver {
+        let (n, bins, parts) = (2 * p, p + 1, spectra.parts);
+        Convolver {
+            p,
+            fft: Fft::cached(n),
+            channels,
+            spectra,
+            x_re: vec![vec![0.0; parts * bins]; channels],
+            x_im: vec![vec![0.0; parts * bins]; channels],
+            at: 0,
+            tail: vec![vec![0.0; p]; channels],
+            re: vec![0.0; n],
+            im: vec![0.0; n],
+        }
+    }
+
+    pub(crate) fn spectra(&self) -> &Arc<IrSpectra> {
+        &self.spectra
+    }
+
     /// Constructs a convolver directly from already-decoded [`Taps`], avoiding
     /// a second [`blocks_to_samples`] pass.
     pub fn from_taps(
@@ -596,97 +774,51 @@ impl Convolver {
         channels: usize,
         max_taps: usize,
     ) -> Convolver {
-        let n = 2 * p;
-        let bins = p + 1;
         let ir_channels = ir_channels.clamp(1, 2);
-        let per_channel = ir.len() / ir_channels;
-        let max_parts = max_taps.div_ceil(p).max(1);
-        let (mut h_re, mut h_im) = (Vec::new(), Vec::new());
-        let fft;
-        let parts;
-        match layout {
-            Layout::Samples { planar } => {
-                fft = Fft::cached(n);
-                let taps = per_channel.min(max_parts * p);
-                parts = taps.div_ceil(p).max(1);
-                // A truncated response fades out over its last partition.
-                let fade_from = if taps < per_channel {
-                    taps.saturating_sub(p)
-                } else {
-                    taps
-                };
-                for c in 0..ir_channels {
-                    let tap = |i: usize| -> f32 {
-                        let v = if ir_channels == 1 {
-                            ir[i]
-                        } else if planar {
-                            ir[c * per_channel + i]
-                        } else {
-                            ir[i * 2 + c]
-                        };
-                        if i >= fade_from {
-                            v * (taps - i) as f32 / (taps - fade_from) as f32
-                        } else {
-                            v
-                        }
-                    };
-                    let (mut cre, mut cim) = (vec![0.0; parts * bins], vec![0.0; parts * bins]);
-                    let (mut re, mut im) = (vec![0.0; n], vec![0.0; n]);
-                    for k in 0..parts {
-                        re.fill(0.0);
-                        im.fill(0.0);
-                        for (j, v) in re.iter_mut().take(p).enumerate() {
-                            let i = k * p + j;
-                            if i < taps {
-                                *v = tap(i);
-                            }
-                        }
-                        fft.run(&mut re, &mut im, false);
-                        cre[k * bins..][..bins].copy_from_slice(&re[..bins]);
-                        cim[k * bins..][..bins].copy_from_slice(&im[..bins]);
-                    }
-                    h_re.push(cre);
-                    h_im.push(cim);
+        let key = spectra_key(ir, ir_channels, layout, p, max_taps);
+        let spectra = if let Some(cached) = cache_lookup(&key) {
+            cached
+        } else {
+            let built = match layout {
+                Layout::Samples { planar } => {
+                    build_samples_spectra(ir, ir_channels, planar, p, max_taps)
                 }
-            }
-            Layout::Blocks => {
-                let taps = blocks_to_samples(ir, ir_channels, p);
-                let samples = taps.map_or_else(|| vec![0.0; p * ir_channels], |t| t.samples);
-                return Convolver::new(
-                    &samples,
-                    ir_channels,
-                    Layout::Samples { planar: true },
-                    p,
-                    channels,
-                    max_taps,
-                );
-            }
-        }
-        Convolver {
-            p,
-            fft,
-            channels,
-            parts,
-            h_re,
-            h_im,
-            x_re: vec![vec![0.0; parts * bins]; channels],
-            x_im: vec![vec![0.0; parts * bins]; channels],
-            at: 0,
-            tail: vec![vec![0.0; p]; channels],
-            re: vec![0.0; n],
-            im: vec![0.0; n],
-        }
+                Layout::Blocks => {
+                    let taps = blocks_to_samples(ir, ir_channels, p);
+                    let samples =
+                        taps.map_or_else(|| vec![0.0; p * ir_channels], |t| t.samples);
+                    let inner_key = spectra_key(
+                        &samples,
+                        ir_channels,
+                        Layout::Samples { planar: true },
+                        p,
+                        max_taps,
+                    );
+                    if let Some(cached) = cache_lookup(&inner_key) {
+                        cached
+                    } else {
+                        let s = build_samples_spectra(&samples, ir_channels, true, p, max_taps);
+                        cache_insert(inner_key, Arc::clone(&s));
+                        s
+                    }
+                }
+            };
+            cache_insert(key, Arc::clone(&built));
+            built
+        };
+        Convolver::from_spectra(spectra, p, channels)
     }
 
     pub fn partitions(&self) -> usize {
-        self.parts
+        self.spectra.parts
     }
 
     /// Convolves one block: `input` and `output` hold `p` frames of each
     /// channel, one channel after the other, scaled by `ramp`.
     pub fn process(&mut self, input: &[f32], output: &mut [f32], ramp: Ramp) {
         let (p, bins, n) = (self.p, self.p + 1, 2 * self.p);
-        self.at = (self.at + self.parts - 1) % self.parts;
+        let parts = self.spectra.parts;
+        self.at = (self.at + parts - 1) % parts;
         for c in 0..self.channels {
             let (re, im) = (&mut self.re, &mut self.im);
             re.fill(0.0);
@@ -698,16 +830,16 @@ impl Convolver {
             self.x_im[c][slot..][..bins].copy_from_slice(&im[..bins]);
 
             // Y = sum over partitions k of X[now - k] H[k], bins 0..=p.
-            let h = c.min(self.h_re.len() - 1);
-            let (hr, hi) = (&self.h_re[h], &self.h_im[h]);
+            let h = c.min(self.spectra.h_re.len() - 1);
+            let (hr, hi) = (&self.spectra.h_re[h], &self.spectra.h_im[h]);
             let (xr, xi) = (&self.x_re[c], &self.x_im[c]);
             re[..bins].fill(0.0);
             im[..bins].fill(0.0);
             #[cfg(target_arch = "x86_64")]
             let use_avx2 =
                 std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
-            for k in 0..self.parts {
-                let x = ((self.at + k) % self.parts) * bins;
+            for k in 0..parts {
+                let x = ((self.at + k) % parts) * bins;
                 let hk = k * bins;
                 #[cfg(target_arch = "x86_64")]
                 if use_avx2 {
@@ -1005,5 +1137,29 @@ mod tests {
         let h = vec![1.0; p * 10];
         let conv = Convolver::new(&h, 1, Layout::Samples { planar: false }, p, 1, p * 3);
         assert_eq!(conv.partitions(), 3);
+    }
+
+    #[test]
+    fn identical_ir_shares_cached_spectra_for_samples_and_blocks() {
+        let p = 32;
+        let taps = signal(p * 4, 77);
+        let c1 = Convolver::new(&taps, 1, Layout::Samples { planar: false }, p, 1, p * 4);
+        let c2 = Convolver::new(&taps, 1, Layout::Samples { planar: false }, p, 2, p * 4);
+        assert!(Arc::ptr_eq(c1.spectra(), c2.spectra()));
+
+        let blocks = to_blocks(&taps, p, true);
+        let b1 = Convolver::new(&blocks, 1, Layout::Blocks, p, 1, p * 4);
+        let b2 = Convolver::new(&blocks, 1, Layout::Blocks, p, 2, p * 4);
+        assert!(Arc::ptr_eq(b1.spectra(), b2.spectra()));
+
+        let x = signal(p, 99);
+        let mut out1 = vec![0.0; p];
+        let mut out2 = vec![0.0; p];
+        let mut ref_conv =
+            Convolver::from_spectra(build_samples_spectra(&taps, 1, false, p, p * 4), p, 1);
+        let mut cached_conv = c1;
+        cached_conv.process(&x, &mut out1, Ramp::ONE);
+        ref_conv.process(&x, &mut out2, Ramp::ONE);
+        assert_eq!(out1, out2);
     }
 }

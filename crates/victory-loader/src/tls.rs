@@ -31,6 +31,7 @@ static IMAGE_TLS_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 
 /// [`IMAGE_TLS_INDEX`]: where code of ours finds the title's thread-local
 /// block (the image's own `_tls_index` reads 0 once redirected).
+#[inline]
 pub fn image_tls_index() -> u32 {
     IMAGE_TLS_INDEX.load(std::sync::atomic::Ordering::Relaxed)
 }

@@ -129,6 +129,51 @@ mod tests {
     }
 
     #[test]
+    fn newest_chunk_matches_newest_across_chunks_and_boundaries() {
+        let _one = crate::watch::one_test_at_a_time();
+        // Choose an isolated base aligned to a 64-page chunk, away from other tests.
+        let chunk_base = ((0x6fe0_0000_0000usize / PAGE) & !63) + 64;
+        let t1 = next_asking();
+        // Stamp last page of chunk c and an interior page of chunk c + 2.
+        newest_raise(chunk_base - 1, t1);
+        let t2 = next_asking();
+        newest_raise(chunk_base + 64 + 7, t2);
+        let t3 = next_asking();
+        newest_raise(chunk_base + 128 + 3, t3);
+
+        // Full chunk [chunk_base, chunk_base + 64) had no stamp from us or only prior higher stamps:
+        // verify newest_in and newest_within match element-wise NEWEST max over every test sub-range.
+        let exact_max = |first: usize, last: usize| {
+            let (a, b) = (first >> NEWEST_SHIFT, (last - 1) >> NEWEST_SHIFT);
+            (a..=b)
+                .map(|k| NEWEST[k & (NEWEST_BUCKETS - 1)].load(std::sync::atomic::Ordering::Acquire))
+                .max()
+                .unwrap_or(0)
+        };
+        for &(lo, hi) in &[
+            (chunk_base - 1, chunk_base),
+            (chunk_base - 1, chunk_base + 65),
+            (chunk_base, chunk_base + 64),
+            (chunk_base + 64, chunk_base + 128),
+            (chunk_base, chunk_base + 192),
+            (chunk_base - 4, chunk_base + 135),
+        ] {
+            let expected = exact_max(lo, hi);
+            assert_eq!(newest_in(lo, hi), Some(expected), "range ({lo}, {hi})");
+            assert_eq!(newest_within(lo, hi, expected), Some(true));
+            if expected > 0 {
+                assert_eq!(newest_within(lo, hi, expected - 1), Some(false));
+            }
+        }
+        // Empty and oversized bounds.
+        assert_eq!(newest_within(chunk_base, chunk_base, 0), Some(true));
+        assert_eq!(
+            newest_within(chunk_base, chunk_base + (NEWEST_MOST << NEWEST_SHIFT) + 8, u64::MAX),
+            None
+        );
+    }
+
+    #[test]
     fn written_pages_are_reported_to_every_asker() {
         let _one = crate::watch::one_test_at_a_time();
         // SAFETY: a fresh write-watched allocation, freed at the end.
@@ -1406,9 +1451,10 @@ mod tests {
         let after = super::vp_stats_peek();
         let here_calls = after[3] - before[3];
         let fail_calls = after[4] - before[4];
-        // The 6 split placeholders fail once as a contiguous `[0..6)` slice (`fail_calls == 1`),
-        // and the 2 adjacent single-block views succeed directly (`2` calls, `0` bisection failures).
-        assert_eq!(fail_calls, 1, "expected 1 failed VirtualProtect across 6 split placeholders, got {fail_calls} (here_calls={here_calls})");
+        // The 6 split placeholders lie outside registered `inplace::VIEWS` so the annotated split
+        // pre-probes and skips `[0..6)` with `fail_calls == 0`, and the 2 adjacent single-block
+        // views succeed directly (`2` calls, `0` bisection failures).
+        assert_eq!(fail_calls, 0, "expected 0 failed VirtualProtect across 6 non-view split placeholders, got {fail_calls} (here_calls={here_calls})");
         assert!(here_calls <= 3, "here_calls={here_calls}");
 
         crate::inplace::views_gone(base + 6 * BLOCK, 2 * BLOCK);
@@ -1479,10 +1525,15 @@ mod tests {
         assert_eq!(crate::inplace::cover(old_view, BLOCK), crate::inplace::Cover::None);
 
         title_memory_soft_remapped_batch(&[(soft_new, BLOCK), (peer_view, BLOCK)], &[]);
+        let holes = known_holes();
         let g = guards_shared();
         assert!(!g.protected.contains(peer_block) && !g.aliased.contains(peer_block));
-        assert!(!g.absent.contains(soft_block));
+        assert_eq!(g.absent.contains(soft_block), holes);
+        assert_eq!(g.held.contains(soft_block), holes);
         drop(g);
+        title_memory_freed(old_view, BLOCK);
+        title_memory_freed(soft_new, BLOCK);
+        title_memory_freed(peer_view, BLOCK);
 
         // SAFETY: unmapping and closing test section.
         unsafe {
@@ -1545,6 +1596,7 @@ mod tests {
         let fail_calls = after[4] - before[4];
         assert!(fail_calls <= 2, "expected <= 2 failed VirtualProtect calls across 4 split + 4 contiguous placeholders, got {fail_calls}");
 
+        title_memory_freed(base, N * BLOCK);
         crate::inplace::views_gone(base, N * BLOCK);
         for k in 0..4 {
             // SAFETY: freeing individual split placeholders 0..4.
@@ -1586,6 +1638,7 @@ mod tests {
         let fail_calls = after[4] - before[4];
         assert_eq!(fail_calls, 1, "expected 1 failed VirtualProtect across 8 split-placeholder adjacent views, got {fail_calls}");
 
+        title_memory_freed(base, N * BLOCK);
         crate::inplace::views_gone(base, N * BLOCK);
         for k in 0..N {
             // SAFETY: freeing individual split placeholders.
@@ -3577,8 +3630,9 @@ mod kernel_write_tests {
         } as usize;
         assert_ne!(ph, 0);
         let ph_block = ph / BLOCK;
-        let (end, is_ph) = super::query_uncommitted(ph_block);
+        let (start, end, is_ph) = super::query_uncommitted(ph_block);
         assert!(is_ph, "expected placeholder flag on MEM_RESERVE_PLACEHOLDER");
+        assert_eq!(start, ph_block);
         assert_eq!(end, super::uncommitted_end_vq(ph_block));
         assert_eq!(end, ph_block + 8);
         // SAFETY: matches VirtualAlloc2 above.
@@ -3589,8 +3643,9 @@ mod kernel_write_tests {
         let res = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_READWRITE) } as usize;
         assert_ne!(res, 0);
         let res_block = res / BLOCK;
-        let (end, is_ph) = super::query_uncommitted(res_block);
+        let (start, end, is_ph) = super::query_uncommitted(res_block);
         assert!(!is_ph);
+        assert_eq!(start, res_block);
         assert_eq!(end, super::uncommitted_end_vq(res_block));
         assert_eq!(end, res_block + 8);
 
@@ -3598,15 +3653,18 @@ mod kernel_write_tests {
         // SAFETY: commits 2 blocks inside `res`.
         let c = unsafe { VirtualAlloc(res as *mut _, 2 * BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_eq!(c, res);
-        assert_eq!(super::query_uncommitted(res_block), (res_block, false));
-        assert_eq!(super::query_uncommitted(res_block + 2), (super::uncommitted_end_vq(res_block + 2), false));
-        assert_eq!(super::query_uncommitted(res_block + 2).0, res_block + 8);
+        assert_eq!(super::query_uncommitted(res_block), (res_block, res_block, false));
+        assert_eq!(
+            super::query_uncommitted(res_block + 2),
+            (res_block + 2, super::uncommitted_end_vq(res_block + 2), false)
+        );
+        assert_eq!(super::query_uncommitted(res_block + 2).1, res_block + 8);
 
         // 4. Fully committed private VAD.
         // SAFETY: commits the remaining 6 blocks inside `res`.
         let c2 = unsafe { VirtualAlloc((res + 2 * BLOCK) as *mut _, 6 * BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_eq!(c2, res + 2 * BLOCK);
-        assert_eq!(super::query_uncommitted(res_block), (res_block, false));
+        assert_eq!(super::query_uncommitted(res_block), (res_block, res_block, false));
         // SAFETY: frees `res`.
         unsafe { VirtualFree(res as *mut _, 0, MEM_RELEASE) };
 
@@ -3618,7 +3676,7 @@ mod kernel_write_tests {
             let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, LEN);
             assert!(!view.Value.is_null());
             let v_block = view.Value as usize / BLOCK;
-            assert_eq!(super::query_uncommitted(v_block), (v_block, false));
+            assert_eq!(super::query_uncommitted(v_block), (v_block, v_block, false));
             UnmapViewOfFile(view);
             CloseHandle(section);
         }
@@ -3641,6 +3699,925 @@ mod kernel_write_tests {
         assert_eq!(
             super::coalesce_ask_ranges(&input),
             vec![(p * 2 + 50, p * 2 + 5000), (p * 3, p * 4 + 64)]
+        );
+    }
+
+    #[test]
+    fn published_or_soft_exempts_soft_blocks_and_checks_beside_on_regular_blocks() {
+        let _one = crate::watch::one_test_at_a_time();
+        if !light() {
+            return;
+        }
+        let base = 0x7b50_0000_0000usize;
+        let first = base / BLOCK;
+        crate::soft::title_memory_soft(base, BLOCK, true);
+        PUBLISHED.set(first + 1);
+        BESIDE.clear(first);
+        BESIDE.clear(first + 1);
+
+        assert!(!published(base, base + 2 * BLOCK), "regular published() fails on soft placeholder");
+        assert!(published_or_soft(first, first + 2), "published_or_soft() exempts settled soft-table block");
+
+        BESIDE.set(first + 1);
+        assert!(!published_or_soft(first, first + 2), "BESIDE on regular sibling invalidates");
+
+        BESIDE.clear(first + 1);
+        PUBLISHED.clear(first + 1);
+        crate::soft::title_memory_soft_clear_bit(base);
+    }
+
+    #[test]
+    fn kernel_writing_does_not_bump_guards_alone_when_clearing_absent() {
+        let _one = crate::watch::one_test_at_a_time();
+        use std::sync::atomic::Ordering::SeqCst;
+        if !port_guard() {
+            return;
+        }
+        let base = 0x7b60_0000_0000usize;
+        let block = base / BLOCK;
+        {
+            let g = guards_shared();
+            g.absent.insert(block);
+            g.held.insert(block);
+            PUBLISHED.set(block);
+        }
+        let alone_before = GUARDS_ALONE.load(SeqCst);
+        let kw = kernel_writing(base, BLOCK);
+        drop(kw);
+        assert_eq!(GUARDS_ALONE.load(SeqCst), alone_before, "kernel_writing must not take GUARDS exclusively");
+        let g = guards_shared();
+        assert!(!g.absent.contains(block));
+        assert!(!g.held.contains(block));
+        PUBLISHED.clear(block);
+    }
+
+    #[test]
+    fn guards_opened_and_rest_capped_escape_hot_pinning() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::HOT_IN_TEST.set(1000);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::HOT_IN_TEST.set(0);
+            }
+        }
+        let _reset = Reset;
+
+        let block = 0x7b70_0000usize / BLOCK;
+        let rest = std::time::Duration::from_millis(5);
+        let cap = std::time::Duration::from_millis(150);
+        let o = Opened {
+            at: std::time::Instant::now(),
+            hot: 16,
+            late: 0,
+        };
+        let capped = o.rest_capped(block, rest, cap);
+        let uncapped = o.rest(block, rest);
+        assert!(capped <= std::time::Duration::from_millis(225));
+        assert!(uncapped >= std::time::Duration::from_millis(750));
+        // If faulted after `capped + 300ms`: against uncapped `late == 0` (pins at 16),
+        // while against `capped` `late >= 250ms` steps down cleanly.
+        let elapsed = capped + std::time::Duration::from_millis(300);
+        let late_uncapped = elapsed.saturating_sub(uncapped);
+        let late_capped = elapsed.saturating_sub(capped);
+        assert_eq!(opened_next_heat(16, 0, late_uncapped, true).0, 16);
+        assert!(opened_next_heat(16, 0, late_capped, true).0 < 16);
+    }
+
+    #[test]
+    fn title_memory_soft_remapped_batch_marks_unmapped_holes_and_remapped_clears_them() {
+        let _one = crate::watch::one_test_at_a_time();
+        let holes = known_holes();
+        let base = 0x7b80_0000_0000usize;
+        let hole_block = base / BLOCK;
+        let view_block = hole_block + 1;
+        let soft_block = hole_block + 2;
+
+        // Seed `hole_block` as previously protected + PUBLISHED to verify `prot_to_clear`
+        // preserves `PUBLISHED` when transitioning directly to an unmapped absent hole.
+        {
+            let g = guards_shared();
+            g.protected.insert(hole_block);
+            PROTECTED.set(hole_block);
+            PUBLISHED.set(hole_block);
+        }
+        crate::soft::title_memory_soft(soft_block * BLOCK, BLOCK, true);
+
+        title_memory_soft_remapped_batch(
+            &[(hole_block * BLOCK, 3 * BLOCK)],
+            &[(view_block * BLOCK, BLOCK, 77, 0)],
+        );
+
+        let g = guards_shared();
+        assert_eq!(g.absent.contains(hole_block), holes);
+        assert_eq!(g.held.contains(hole_block), holes);
+        assert_eq!(PUBLISHED.has(hole_block), holes);
+        assert!(!g.absent.contains(view_block));
+        assert!(!g.held.contains(view_block));
+        assert!(!g.absent.contains(soft_block));
+        assert!(!g.held.contains(soft_block));
+        drop(g);
+
+        // Mapping a real view at `hole_block` clears absent/held/PUBLISHED.
+        title_memory_remapped(hole_block * BLOCK, BLOCK);
+        let g = guards_shared();
+        assert!(!g.absent.contains(hole_block));
+        assert!(!g.held.contains(hole_block));
+        assert!(!PUBLISHED.has(hole_block));
+        drop(g);
+
+        crate::soft::title_memory_soft(soft_block * BLOCK, BLOCK, false);
+        title_memory_freed(base, 3 * BLOCK);
+    }
+
+    #[test]
+    fn title_memory_soft_remapped_batch_skips_leaving_views_from_holes() {
+        let _one = crate::watch::one_test_at_a_time();
+        let base = 0x7b90_0000_0000usize;
+        let leaving_block = base / BLOCK;
+        crate::soft::title_memory_leaving(leaving_block * BLOCK, true);
+
+        title_memory_soft_remapped_batch(&[(leaving_block * BLOCK, BLOCK)], &[]);
+
+        let g = guards_shared();
+        assert!(!g.absent.contains(leaving_block));
+        assert!(!g.held.contains(leaving_block));
+        assert!(!PUBLISHED.has(leaving_block));
+        drop(g);
+
+        crate::soft::title_memory_leaving(leaving_block * BLOCK, false);
+        title_memory_freed(base, BLOCK);
+    }
+
+    #[test]
+    fn cold_rest_capped_returns_base_rest_while_hot_spreads() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::REST_IN_TEST.set(std::time::Duration::from_millis(3));
+        super::HOT_IN_TEST.set(1000);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::REST_IN_TEST.set(std::time::Duration::ZERO);
+                super::HOT_IN_TEST.set(0);
+            }
+        }
+        let _reset = Reset;
+
+        let rest = std::time::Duration::from_millis(3);
+        let cap = std::time::Duration::from_millis(150);
+        let cold = Opened {
+            at: std::time::Instant::now(),
+            hot: 0,
+            late: 0,
+        };
+        let hot = Opened {
+            at: std::time::Instant::now(),
+            hot: 1,
+            late: 0,
+        };
+        let mut distinct_hot = std::collections::HashSet::new();
+        for s in 0..64usize {
+            let block = (0x2000 + s) << 4;
+            assert_eq!(cold.rest_capped(block, rest, cap), rest);
+            let d_hot = hot.rest_capped(block, rest, cap);
+            assert!(d_hot >= rest && d_hot <= cap);
+            distinct_hot.insert(d_hot.as_micros());
+        }
+        assert!(distinct_hot.len() > 16);
+    }
+
+    #[test]
+    fn vp_frame_budget_caps_and_resets_per_frame() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::VP_BUDGET_IN_TEST.set(2);
+        super::reset_vp_budget_in_test();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::VP_BUDGET_IN_TEST.set(0);
+                super::reset_vp_budget_in_test();
+            }
+        }
+        let _reset = Reset;
+
+        assert!(super::vp_budget_has_room());
+        assert!(super::vp_budget_take());
+        assert!(super::vp_budget_has_room());
+        assert!(super::vp_budget_take());
+        assert!(!super::vp_budget_has_room());
+        assert!(!super::vp_budget_take());
+
+        crate::frame::test_advance();
+        assert!(super::vp_budget_has_room());
+        assert!(super::vp_budget_take());
+    }
+
+    #[test]
+    fn fault_ahead_coalesces_sequential_blocks_and_keeps_random_single() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::PORT_GUARD_IN_TEST.set(true);
+        super::FAULT_AHEAD_IN_TEST.set(16);
+        super::FAULT_STREAK.set((0, 0));
+        super::REST_IN_TEST.set(Duration::from_millis(5));
+
+        const BLOCKS: usize = 8;
+        // SAFETY: reserves and commits an 8-block RW buffer freed below.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), BLOCKS * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(base, 0);
+        assert_eq!(base % BLOCK, 0);
+        struct BufGuard(usize);
+        impl Drop for BufGuard {
+            fn drop(&mut self) {
+                title_memory_freed(self.0, BLOCKS * BLOCK);
+                // SAFETY: matches VirtualAlloc above.
+                unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+        let _buf = BufGuard(base);
+        let b0 = base / BLOCK;
+        {
+            let g = super::guards_shared();
+            super::protect_here(&g, b0, b0 + BLOCKS);
+        }
+        for b in b0..b0 + BLOCKS {
+            assert!(PROTECTED.has(b), "block {b} should be guarded");
+        }
+
+        // First fault: random / cold -> opens only 1 block (`b0`), leaving `b0 + 1` guarded.
+        let (opened1, _) = super::open_faulted(b0 * BLOCK);
+        assert_eq!(opened1, 1);
+        assert_eq!(super::FAULT_STREAK.get(), (b0 + 1, 0));
+        assert!(!PROTECTED.has(b0));
+        assert!(PROTECTED.has(b0 + 1));
+        assert!(super::RESTING.has(b0));
+
+        // Adjacent fault at `b0 + 1`: streak 1 -> opens 2 blocks (`b0 + 1..b0 + 3`).
+        let (opened2, _) = super::open_faulted((b0 + 1) * BLOCK);
+        assert_eq!(opened2, 2);
+        assert_eq!(super::FAULT_STREAK.get(), (b0 + 3, 1));
+        assert!(!PROTECTED.has(b0 + 1));
+        assert!(!PROTECTED.has(b0 + 2));
+        assert!(PROTECTED.has(b0 + 3));
+        assert!(super::RESTING.has(b0 + 1) && super::RESTING.has(b0 + 2));
+
+        // Adjacent fault at `b0 + 3`: streak 2 -> opens 4 blocks (`b0 + 3..b0 + 7`).
+        let (opened3, _) = super::open_faulted((b0 + 3) * BLOCK);
+        assert_eq!(opened3, 4);
+        assert_eq!(super::FAULT_STREAK.get(), (b0 + 7, 2));
+        for b in b0 + 3..b0 + 7 {
+            assert!(!PROTECTED.has(b));
+            // SAFETY: unguarded block is writable RW memory of our buffer.
+            unsafe { ((b * BLOCK) as *mut u8).write_volatile(0xAB) };
+        }
+        assert!(PROTECTED.has(b0 + 7));
+
+        // Non-adjacent fault after re-guarding `b0..b0 + 3` resets streak and opens 1 block.
+        {
+            let g = super::guards_shared();
+            super::protect_here(&g, b0, b0 + 3);
+        }
+        let (opened_jump, _) = super::open_faulted(b0 * BLOCK);
+        assert_eq!(opened_jump, 1);
+        assert_eq!(super::FAULT_STREAK.get(), (b0 + 1, 0));
+        assert!(!PROTECTED.has(b0));
+        assert!(PROTECTED.has(b0 + 1));
+    }
+
+    #[test]
+    fn two_tier_alias_rest_cap_caps_streaming_and_escapes_dynamic() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::HOT_IN_TEST.set(1000);
+        super::REST_IN_TEST.set(Duration::from_millis(3));
+        super::PORT_GUARD_IN_TEST.set(true);
+
+        let rest = Duration::from_millis(3);
+        let block_cap = 0x7b90_0000usize / BLOCK;
+        let block_esc = block_cap + 1;
+        for hot in 0..=2u8 {
+            let cap = super::alias_rest_cap_for(hot);
+            assert_eq!(cap, super::alias_hot_cap());
+            let o = super::Opened {
+                at: std::time::Instant::now(),
+                hot,
+                late: 0,
+            };
+            assert!(o.rest_capped(block_cap, rest, cap) <= Duration::from_millis(225));
+        }
+        for hot in 3..=16u8 {
+            assert_eq!(super::alias_rest_cap_for(hot), Duration::MAX);
+        }
+        let o16 = super::Opened {
+            at: std::time::Instant::now(),
+            hot: 16,
+            late: 0,
+        };
+        assert!(o16.rest_capped(block_esc, rest, super::alias_rest_cap_for(16)) >= Duration::from_millis(750));
+
+        // Verify `Guards::rests_alias` expires `hot=2` before 200ms while keeping `hot=8` resting.
+        let past = std::time::Instant::now() - Duration::from_millis(200);
+        {
+            let g = super::guards_shared();
+            super::RESTING.set(block_cap);
+            super::RESTING.set(block_esc);
+            g.opened[block_cap % super::OPENED_SHARDS]
+                .0
+                .lock()
+                .unwrap()
+                .insert(block_cap, super::Opened { at: past, hot: 2, late: 0 });
+            g.opened[block_esc % super::OPENED_SHARDS]
+                .0
+                .lock()
+                .unwrap()
+                .insert(block_esc, super::Opened { at: past, hot: 8, late: 0 });
+            assert!(!g.rests_alias(block_cap, rest));
+            assert!(g.rests_alias(block_esc, rest));
+            g.opened[block_cap % super::OPENED_SHARDS].0.lock().unwrap().remove(&block_cap);
+            g.opened[block_esc % super::OPENED_SHARDS].0.lock().unwrap().remove(&block_esc);
+        }
+        super::RESTING.clear_was(block_cap);
+        super::RESTING.clear_was(block_esc);
+    }
+
+    #[test]
+    fn open_one_shared_stack_fast_path_opens_single_and_aliased() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        let _one = crate::watch::one_test_at_a_time();
+        super::PORT_GUARD_IN_TEST.set(true);
+
+        // 1. Unaliased block through `StackClaims<3>` fast path.
+        // SAFETY: commits 1 block of RW memory, freed below.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let b = p / BLOCK;
+        {
+            let g = super::guards_shared();
+            super::protect_here(&g, b, b + 1);
+            PUBLISHED.set(b);
+            assert!(g.protected.contains(b) && g.clean.contains(b));
+            let (opened, was_aliased) = super::open_one_shared(&g, b, false);
+            assert_eq!((opened, was_aliased), (1, false));
+            assert!(!g.protected.contains(b));
+            assert!(!PROTECTED.has(b));
+            assert!(!g.clean.contains(b));
+            assert!(!PUBLISHED.has(b));
+        }
+        title_memory_freed(p, BLOCK);
+        // SAFETY: matches VirtualAlloc above.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+
+        // 2. Two-view aliased block through lock-free `collect_alias_blocks_stack` + `open_one_aliased_held`.
+        // SAFETY: pagefile section mapped at two views and unmapped cleanly below.
+        unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                BLOCK as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let v1 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize;
+            let v2 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize;
+            assert_ne!(v1, 0);
+            assert_ne!(v2, 0);
+            crate::inplace::title_memory_view(v1, BLOCK, section as usize, 0);
+            crate::inplace::title_memory_view(v2, BLOCK, section as usize, 0);
+
+            assert!(guard(v1, v1 + BLOCK).is_some());
+            let b1 = v1 / BLOCK;
+            let b2 = v2 / BLOCK;
+            let mut buf = [0usize; 3];
+            let n = super::collect_alias_blocks_stack(b1, &mut buf).expect("2-view alias fits on stack");
+            assert_eq!(n, 2);
+            assert!(buf[0] < buf[1]);
+            assert!(buf[..2].contains(&b1) && buf[..2].contains(&b2));
+
+            {
+                let g = super::guards_shared();
+                assert!(g.protected.contains(b1));
+                assert!(g.aliased.contains(b1));
+                let (opened, was_aliased) = super::open_one_shared(&g, b1, false);
+                assert_eq!((opened, was_aliased), (1, true));
+                assert!(!g.protected.contains(b1));
+                assert!(!PROTECTED.has(b1));
+                assert!(!g.aliased.contains(b1));
+            }
+
+            title_memory_remapped(v1, BLOCK);
+            title_memory_remapped(v2, BLOCK);
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: v1 as *mut _ });
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: v2 as *mut _ });
+            CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn query_guardable_run_identifies_committed_other_and_uncommitted() {
+        const LEN: usize = 4 * BLOCK;
+        // SAFETY: reserves 4 blocks, commits 2 with distinct protections, frees below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        struct ResGuard(usize);
+        impl Drop for ResGuard {
+            fn drop(&mut self) {
+                // SAFETY: matches VirtualAlloc above.
+                unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+        let _res = ResGuard(base);
+
+        // SAFETY: block 0 committed PAGE_READWRITE, block 1 committed PAGE_NOACCESS, blocks 2..4 reserved.
+        unsafe {
+            assert_eq!(VirtualAlloc(base as *mut _, BLOCK, MEM_COMMIT, PAGE_READWRITE) as usize, base);
+            assert_eq!(
+                VirtualAlloc((base + BLOCK) as *mut _, BLOCK, MEM_COMMIT, PAGE_NOACCESS) as usize,
+                base + BLOCK
+            );
+        }
+        let b0 = base / BLOCK;
+        assert_eq!(super::query_guardable_run(b0), super::GuardableRun::CommittedGuardable(b0 + 1));
+        assert_eq!(super::query_guardable_run(b0 + 1), super::GuardableRun::CommittedOther(b0 + 2));
+        assert_eq!(super::query_guardable_run(b0 + 2), super::GuardableRun::Uncommitted(b0 + 4));
+
+        // Partial commit inside block 3 (only 1 x 4 KiB page at +12 KiB) must report MixedBlock.
+        // SAFETY: commits 1 page inside reserved block 3.
+        unsafe {
+            assert_eq!(
+                VirtualAlloc((base + 3 * BLOCK + 3 * KERNEL_PAGE) as *mut _, KERNEL_PAGE, MEM_COMMIT, PAGE_READWRITE) as usize,
+                base + 3 * BLOCK + 3 * KERNEL_PAGE
+            );
+        }
+        assert_eq!(super::query_guardable_run(b0 + 3), super::GuardableRun::MixedBlock);
+    }
+
+    #[test]
+    fn protect_aliases_batch_high_uncommitted_run_does_not_skip_low_single_block() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::PORT_GUARD_IN_TEST.set(true);
+        // Reserve 8 blocks; commit only block 0 so `b0` is a single committed run and
+        // `[b0 + 2, b0 + 4)` is a higher-address uncommitted multi-block run.
+        // SAFETY: fresh reservation committed and freed cleanly by this test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        struct ResGuard(usize);
+        impl Drop for ResGuard {
+            fn drop(&mut self) {
+                title_memory_freed(self.0, 8 * BLOCK);
+                // SAFETY: matches VirtualAlloc above.
+                unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+        let _res = ResGuard(base);
+        // SAFETY: commits block 0 inside our reservation.
+        assert_eq!(
+            unsafe { VirtualAlloc(base as *mut _, BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize,
+            base
+        );
+
+        let b0 = base / BLOCK;
+        let blocks = [b0, b0 + 2, b0 + 3];
+        let results = {
+            let g = guards_shared();
+            let mut claims = Claims::none();
+            protect_aliases_batch(&g, &blocks, Some(&mut claims))
+        };
+        assert_eq!(
+            results,
+            vec![(true, false), (false, false), (false, false)],
+            "high uncommitted multi_run must never skip a valid lower single_run"
+        );
+        assert!(PROTECTED.has(b0));
+    }
+
+    #[test]
+    fn guard_shared_hint_skips_subsequent_disjoint_blocks_in_uncommitted_hole() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::PORT_GUARD_IN_TEST.set(true);
+        const LEN: usize = 6 * BLOCK;
+        // SAFETY: uncommitted 6-block reservation owned and freed by this test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        struct ResGuard(usize);
+        impl Drop for ResGuard {
+            fn drop(&mut self) {
+                title_memory_freed(self.0, LEN);
+                // SAFETY: matches VirtualAlloc above.
+                unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+        let _res = ResGuard(base);
+
+        let b0 = base / BLOCK;
+        let before = super::vp_stats_peek();
+        let mut hint = super::UncommittedHint::default();
+        {
+            let g = guards_shared();
+            super::protect_here_with_hint(&g, b0, b0 + 1, &mut hint);
+            super::protect_here_with_hint(&g, b0 + 2, b0 + 3, &mut hint);
+            super::protect_here_with_hint(&g, b0 + 4, b0 + 5, &mut hint);
+            assert!(g.absent.contains(b0));
+            assert!(g.absent.contains(b0 + 2));
+            assert!(g.absent.contains(b0 + 4));
+        }
+        let after = super::vp_stats_peek();
+        assert_eq!(hint.from, b0);
+        assert!(hint.until >= b0 + 6);
+        assert!(
+            after[4] - before[4] <= 1,
+            "shared UncommittedHint should suppress redundant failing VirtualProtect calls across disjoint runs (0 when !in_view pre-probes with populated VIEWS, 1 when VIEWS is empty); got {}",
+            after[4] - before[4]
+        );
+    }
+
+    #[test]
+    fn protect_aliases_batch_marks_uncommitted_blocks_absent_for_subsequent_calls() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::PORT_GUARD_IN_TEST.set(true);
+        const LEN: usize = 4 * BLOCK;
+        // SAFETY: uncommitted 4-block reservation owned and freed cleanly by this test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        struct ResGuard(usize);
+        impl Drop for ResGuard {
+            fn drop(&mut self) {
+                title_memory_freed(self.0, LEN);
+                // SAFETY: matches VirtualAlloc above.
+                unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+        let _res = ResGuard(base);
+
+        let b0 = base / BLOCK;
+        let blocks = [b0, b0 + 2, b0 + 3];
+        let before = super::vp_stats_peek();
+        let first = {
+            let g = guards_shared();
+            let mut claims = Claims::none();
+            let r = protect_aliases_batch(&g, &blocks, Some(&mut claims));
+            assert!(g.absent.contains(b0));
+            assert!(g.absent.contains(b0 + 2));
+            assert!(g.absent.contains(b0 + 3));
+            r
+        };
+        assert_eq!(first, vec![(false, false), (false, false), (false, false)]);
+        let mid = super::vp_stats_peek();
+        assert!(
+            mid[4] - before[4] <= 1,
+            "query_uncommitted caches whole region [b0..b0+4) (0 failures when !in_view pre-probes with populated VIEWS, 1 when VIEWS is empty) so single_run [b0] is also skipped; got {}",
+            mid[4] - before[4]
+        );
+
+        let second = {
+            let g = guards_shared();
+            let mut claims = Claims::none();
+            protect_aliases_batch(&g, &blocks, Some(&mut claims))
+        };
+        assert_eq!(second, vec![(false, false), (false, false), (false, false)]);
+        let after = super::vp_stats_peek();
+        assert_eq!(
+            after, mid,
+            "subsequent protect_aliases_batch call on uncommitted blocks must record 0 VirtualProtect calls"
+        );
+    }
+
+    #[test]
+    fn title_memory_left_absent_marks_placeholder_absent_and_avoids_vp() {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let _one = crate::watch::one_test_at_a_time();
+        super::PORT_GUARD_IN_TEST.set(true);
+        // SAFETY: reserves a 1-block placeholder range and frees it cleanly below.
+        let p = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(p, 0);
+        struct PhGuard(usize);
+        impl Drop for PhGuard {
+            fn drop(&mut self) {
+                title_memory_freed(self.0, BLOCK);
+                // SAFETY: matches VirtualAlloc2 above.
+                unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+        let _ph = PhGuard(p);
+        let b = p / BLOCK;
+        title_memory_left_absent(p, BLOCK);
+        {
+            let g = guards_shared();
+            assert!(g.absent.contains(b));
+            assert!(g.held.contains(b));
+            assert!(PUBLISHED.has(b));
+        }
+        let before = super::vp_stats_peek();
+        let results = {
+            let g = guards_shared();
+            let mut claims = Claims::none();
+            protect_aliases_batch(&g, &[b], Some(&mut claims))
+        };
+        let after = super::vp_stats_peek();
+        assert_eq!(results, vec![(false, false)]);
+        assert_eq!(after, before, "left-absent placeholder must incur 0 VirtualProtect calls");
+    }
+
+    #[test]
+    fn views_mapped_ranges_keeps_peer_read_only_under_open_one_view() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::PORT_GUARD_IN_TEST.set(true);
+        let (section, [v1, v2]) = views::<2>(1);
+        let _ = section;
+        assert!(writes(v1, v1 + PAGE, true).is_some());
+        // Open newly-mapped stand-in `v2` first so `b1` stays read-only/aliased while `b2` is unguarded.
+        // SAFETY: `v2` is a writable view of `section`; the write fault opens only `v2` under `open_one_view`.
+        unsafe { (v2 as *mut u64).write_volatile(1) };
+        let b1 = v1 / BLOCK;
+        let b2 = v2 / BLOCK;
+        assert!(PROTECTED.has(b1) && !PROTECTED.has(b2));
+
+        let before = super::vp_stats_peek();
+        views_mapped_ranges(vec![(v1, PAGE), (v2, PAGE)], &[(v2, PAGE)]);
+        let after = super::vp_stats_peek();
+
+        assert_eq!(
+            after, before,
+            "views_mapped_ranges under open_one_view must not unguard peer views with VirtualProtect"
+        );
+        {
+            let g = guards_shared();
+            assert!(g.protected.contains(b1) && g.aliased.contains(b1));
+            assert!(!g.clean.contains(b1) && !PUBLISHED.has(b1));
+        }
+
+        // Now verify stale protection on newly mapped `v2` IS unguarded while peer `v1`
+        // remains `protected` and `aliased`.
+        assert!(writes(v2, v2 + PAGE, true).is_some());
+        assert!(PROTECTED.has(b2));
+        views_mapped_ranges(vec![(v1, PAGE), (v2, PAGE)], &[(v2, PAGE)]);
+        let g = guards_shared();
+        assert!(!PROTECTED.has(b2) && !g.protected.contains(b2) && !g.aliased.contains(b2));
+        assert!(g.protected.contains(b1) && g.aliased.contains(b1));
+        assert!(!g.clean.contains(b1) && !PUBLISHED.has(b1));
+    }
+
+    #[test]
+    fn add_changing_ranges_batch_merges_and_skips_covered_runs() {
+        let _one = crate::watch::one_test_at_a_time();
+        let cid = 9_999_991u64;
+        super::add_changing_ranges_batch(cid, &[(10, 20), (30, 40)]);
+        super::add_changing_ranges_batch(cid, &[(10, 20), (12, 18), (20, 25), (35, 45), (50, 50)]);
+        assert!(!super::changing_left_alone(9));
+        assert!(super::changing_left_alone(10));
+        assert!(super::changing_left_alone(24));
+        assert!(!super::changing_left_alone(25));
+        assert!(super::changing_left_alone(44));
+        assert!(!super::changing_left_alone(45));
+        assert!(!super::changing_left_alone(50));
+        super::remove_changing_ranges(cid);
+        assert!(!super::changing_left_alone(10));
+        assert!(!super::changing_left_alone(24));
+    }
+
+    #[test]
+    fn title_memory_soft_mapped_access_rests_on_write_fault() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::PORT_GUARD_IN_TEST.set(true);
+        super::REST_IN_TEST.set(Duration::from_millis(200));
+        let (section, [read_v, write_v]) = views::<2>(1);
+        let b_read = read_v / BLOCK;
+        let b_write = write_v / BLOCK;
+        {
+            let g = guards_shared();
+            let shards = g.opened.len();
+            g.opened[b_read % shards].0.lock().unwrap_or_else(|e| e.into_inner()).remove(&b_read);
+            g.opened[b_write % shards].0.lock().unwrap_or_else(|e| e.into_inner()).remove(&b_write);
+            super::RESTING.clear(b_read);
+            super::RESTING.clear(b_write);
+        }
+
+        crate::soft::title_memory_soft_mapped_access(read_v, BLOCK, section, 0, false);
+        crate::soft::title_memory_soft_mapped_access(write_v, BLOCK, section, BLOCK as u64, true);
+
+        let g = guards_shared();
+        assert!(!g.rests_alias(b_read, Duration::from_millis(200)));
+        assert!(g.rests_alias(b_write, Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn claims_release_block_keeps_preheld_claims_and_releases_batch_claims() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::PORT_GUARD_IN_TEST.set(true);
+        let (_, [v1, v2]) = views::<2>(1);
+        let b1 = v1 / BLOCK;
+        let b2 = v2 / BLOCK;
+        let (lo, hi) = if b1 < b2 { (b1, b2) } else { (b2, b1) };
+
+        let mut claims = Claims::wait_for(&[lo]);
+        assert!(claims.holds(lo));
+        assert!(BUSY.has(lo));
+        assert!(!BUSY.has(hi));
+
+        // Releasing a block releases only that block; pre-held blocks stay claimed.
+        assert!(claims.try_one(hi));
+        assert!(claims.holds(hi));
+        assert!(BUSY.has(hi));
+        claims.release_block(hi);
+        assert!(!claims.holds(hi));
+        assert!(!BUSY.has(hi));
+        assert!(claims.holds(lo));
+        assert!(BUSY.has(lo));
+
+        // `protect_aliases_batch` releases only blocks claimed inside the call,
+        // leaving pre-held `lo` intact.
+        let blocks = [lo, hi];
+        let g = guards_shared();
+        let _ = protect_aliases_batch(&g, &blocks, Some(&mut claims));
+        assert!(claims.holds(lo));
+        assert!(BUSY.has(lo));
+        assert!(!claims.holds(hi));
+        assert!(!BUSY.has(hi));
+        drop(claims);
+        assert!(!BUSY.has(lo));
+    }
+
+    #[test]
+    fn merge_page_ranges_compacts_in_place_across_edge_cases() {
+        assert_eq!(merge_page_ranges(Vec::new()), Vec::<(usize, usize)>::new());
+        assert_eq!(merge_page_ranges(vec![(5, 5), (9, 3), (0, 0)]), Vec::<(usize, usize)>::new());
+        assert_eq!(
+            merge_page_ranges(vec![(20, 25), (10, 14), (14, 18), (12, 16), (3, 1), (30, 35)]),
+            vec![(10, 18), (20, 25), (30, 35)]
+        );
+        assert_eq!(merge_page_ranges(vec![(2, 10), (3, 5), (7, 12), (1, 1)]), vec![(2, 12)]);
+    }
+
+    #[test]
+    fn protect_aliases_batch_with_hint_skips_non_view_uncommitted_gap_without_vp_failure() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::PORT_GUARD_IN_TEST.set(true);
+        const N: usize = 4;
+        // SAFETY: 4-block reservation with blocks 0 and 3 committed and blocks 1..3 uncommitted.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), N * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        struct ResGuard(usize);
+        impl Drop for ResGuard {
+            fn drop(&mut self) {
+                title_memory_freed(self.0, N * BLOCK);
+                crate::inplace::views_gone(self.0, N * BLOCK);
+                // SAFETY: matches VirtualAlloc above.
+                unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+        let _res = ResGuard(base);
+        // SAFETY: commits only blocks 0 and 3, leaving blocks 1..3 as a 2-block uncommitted gap.
+        unsafe {
+            assert_eq!(VirtualAlloc(base as *mut _, BLOCK, MEM_COMMIT, PAGE_READWRITE) as usize, base);
+            assert_eq!(
+                VirtualAlloc((base + 3 * BLOCK) as *mut _, BLOCK, MEM_COMMIT, PAGE_READWRITE) as usize,
+                base + 3 * BLOCK
+            );
+        }
+        let fake_section = 0xDEAD_E420usize;
+        crate::inplace::title_memory_view(base, BLOCK, fake_section, 0);
+        crate::inplace::title_memory_view(base + 3 * BLOCK, BLOCK, fake_section, (3 * BLOCK) as u64);
+
+        let b0 = base / BLOCK;
+        let blocks = [b0, b0 + 1, b0 + 2, b0 + 3];
+        super::VP_BUDGET_IN_TEST.set(16);
+        super::reset_vp_budget_in_test();
+        let before = super::vp_stats_peek();
+        let mut uncommitted = (0, 0, false);
+        let results = {
+            let g = guards_shared();
+            let mut claims = Claims::none();
+            protect_aliases_batch_with_hint(&g, &blocks, Some(&mut claims), &mut uncommitted)
+        };
+        let after = super::vp_stats_peek();
+        let used_budget = super::VP_BUDGET_STATE.load(std::sync::atomic::Ordering::Relaxed) & 0xffff;
+        super::VP_BUDGET_IN_TEST.set(0);
+        super::reset_vp_budget_in_test();
+
+        assert_eq!(results, vec![(true, false), (false, false), (false, false), (true, false)]);
+        assert_eq!(after[4] - before[4], 0, "expected zero failed VirtualProtect calls on !in_view uncommitted gap");
+        assert_eq!(used_budget, 2, "only the 2 committed blocks should consume vp_budget");
+        assert!(uncommitted.0 <= b0 + 1 && uncommitted.1 >= b0 + 3, "expected uncommitted hint to record [b0+1, b0+3), got {uncommitted:?}");
+        {
+            let g = guards_shared();
+            assert!(g.absent.contains(b0 + 1) && g.absent.contains(b0 + 2));
+        }
+
+        // Subsequent call reuses `uncommitted` without calling `VirtualProtect`.
+        let before2 = super::vp_stats_peek();
+        let results2 = {
+            let g = guards_shared();
+            g.absent.remove(b0 + 1);
+            g.absent.remove(b0 + 2);
+            protect_aliases_batch_with_hint(&g, &[b0 + 1, b0 + 2], None, &mut uncommitted)
+        };
+        let after2 = super::vp_stats_peek();
+        assert_eq!(results2, vec![(false, false), (false, false)]);
+        assert_eq!(after2[1] - before2[1], 0, "cached uncommitted range should avoid VirtualProtect");
+    }
+
+    #[test]
+    fn fault_vad_marks_break_multi_block_alias_runs_and_single_unmapped_check_flags_gap() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::PORT_GUARD_IN_TEST.set(true);
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER,
+            VirtualAlloc2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: reserve 4-block placeholder region for 3 separate 1-block MapViewOfFile3 VADs + 1 unmapped gap block.
+        let ph = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                4 * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(ph, 0);
+        struct PhGuard {
+            ph: usize,
+            sec: windows_sys::Win32::Foundation::HANDLE,
+        }
+        impl Drop for PhGuard {
+            fn drop(&mut self) {
+                title_memory_freed(self.ph, 4 * BLOCK);
+                crate::inplace::views_gone(self.ph, 4 * BLOCK);
+                for i in 0..3 {
+                    // SAFETY: unmaps mapped view.
+                    unsafe {
+                        UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                            Value: (self.ph + i * BLOCK) as *mut _,
+                        });
+                    }
+                }
+                // SAFETY: frees remaining placeholder block and closes section handle.
+                unsafe {
+                    VirtualFree((self.ph + 3 * BLOCK) as *mut _, 0, MEM_RELEASE);
+                    windows_sys::Win32::Foundation::CloseHandle(self.sec);
+                }
+            }
+        }
+        // SAFETY: creates a 4-block pagefile-backed section for test views.
+        let sec = unsafe {
+            CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (4 * BLOCK) as u32, std::ptr::null())
+        };
+        assert!(!sec.is_null());
+        let _guard = PhGuard { ph, sec };
+        for i in 0..3 {
+            // SAFETY: splits each 1-block placeholder and maps a separate 64 KiB view of `sec`.
+            unsafe {
+                VirtualFree((ph + i * BLOCK) as *mut _, BLOCK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                let mapped = MapViewOfFile3(
+                    sec,
+                    GetCurrentProcess(),
+                    (ph + i * BLOCK) as *mut _,
+                    (i * BLOCK) as u64,
+                    BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert_eq!(mapped.Value as usize, ph + i * BLOCK);
+            }
+            super::soft_page_mapped_access(ph + i * BLOCK, BLOCK, false);
+        }
+        // Register coalesced view covering [ph..ph+3*BLOCK), simulating coalesced soft view before faults.
+        crate::inplace::title_memory_view(ph, 3 * BLOCK, sec as usize, 0);
+        let pb0 = ph / BLOCK;
+        // Verify single-block unmapped gap check (`pb0 + 3`) returns `in_view == false`.
+        let mut annotated = Vec::new();
+        crate::inplace::split_block_runs_by_views_annotated(&[(pb0 + 3, pb0 + 4)], &mut annotated);
+        assert_eq!(annotated, vec![(pb0 + 3, pb0 + 4, false)]);
+
+        let before = super::vp_stats_peek();
+        let results = {
+            let g = guards_shared();
+            let mut claims = Claims::none();
+            protect_aliases_batch(&g, &[pb0, pb0 + 1, pb0 + 2], Some(&mut claims))
+        };
+        let after = super::vp_stats_peek();
+        assert_eq!(results, vec![(true, false), (true, false), (true, false)]);
+        assert_eq!(
+            after[4] - before[4],
+            0,
+            "FAULT_VAD-marked single-page views must protect individually with 0 VirtualProtect failures"
         );
     }
 }

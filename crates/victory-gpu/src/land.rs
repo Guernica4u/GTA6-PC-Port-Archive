@@ -277,8 +277,10 @@ impl Pool {
         for i in 1..threads {
             // (A helper that is not there is only missed.)
             let _ = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
-                if matches!(name, "victory-land" | "victory-close" | "victory-views" | "victory-records") {
+                if matches!(name, "victory-close" | "victory-records") {
                     crate::cores::keep_helper_on_fast_cores(name);
+                } else if matches!(name, "victory-land" | "victory-views") {
+                    crate::cores::keep_on_other_cores(name);
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }

@@ -77,6 +77,19 @@ struct Flow {
     opened: Instant,
 }
 
+enum UnlockedLog {
+    First {
+        bytes: u32,
+        peak: i32,
+        after_ms: u64,
+    },
+    Flowing {
+        seconds: f32,
+        peak: i32,
+        silent: bool,
+    },
+}
+
 impl Flow {
     fn bytes_per_second(&self) -> u64 {
         (u64::from(self.frequency) * u64::from(self.channels) * 2).max(1)
@@ -87,10 +100,10 @@ impl Flow {
     }
 
     /// `filled` bytes of the last locked block were written.
-    fn unlocked(&mut self, snd: usize, filled: u32) {
+    fn unlocked(&mut self, filled: u32) -> Option<UnlockedLog> {
         let (at, len) = self.locked;
         if filled == 0 {
-            return;
+            return None;
         }
         if at != 0 && filled <= len {
             // SAFETY: Bink wrote `filled` bytes of 16-bit samples at the
@@ -108,27 +121,24 @@ impl Flow {
         }
         let first = self.bytes == 0;
         self.bytes += u64::from(filled);
-        if first {
-            tracing::info!(
-                sound = format_args!("{snd:#x}"),
-                bytes = filled,
-                peak = self.peak,
-                after_ms = self.opened.elapsed().as_millis() as u64,
-                "Bink movie sound: first samples written to the title's ring"
-            );
+        let log = if first {
+            UnlockedLog::First {
+                bytes: filled,
+                peak: self.peak,
+                after_ms: self.opened.elapsed().as_millis() as u64,
+            }
         } else if self.bytes - self.reported >= self.bytes_per_second() * REPORT_EVERY_S {
-            tracing::info!(
-                sound = format_args!("{snd:#x}"),
-                seconds = self.seconds(self.bytes),
-                peak = self.peak,
-                silent = self.peak == 0,
-                "Bink movie sound: samples flowing"
-            );
+            UnlockedLog::Flowing {
+                seconds: self.seconds(self.bytes),
+                peak: self.peak,
+                silent: self.peak == 0,
+            }
         } else {
-            return;
-        }
+            return None;
+        };
         self.reported = self.bytes;
         self.peak = 0;
+        Some(log)
     }
 }
 
@@ -306,8 +316,39 @@ extern "system" fn lock(snd: *mut u8, at: *mut *mut u8, len: *mut u32) -> usize 
 }
 
 extern "system" fn unlock(snd: *mut u8, filled: usize) -> usize {
-    if let Some(flow) = flows().get_mut(&(snd as usize)) {
-        flow.unlocked(snd as usize, filled as u32);
+    let log = {
+        let mut all = flows();
+        all.get_mut(&(snd as usize))
+            .and_then(|flow| flow.unlocked(filled as u32))
+    };
+    match log {
+        Some(UnlockedLog::First {
+            bytes,
+            peak,
+            after_ms,
+        }) => {
+            tracing::info!(
+                sound = format_args!("{:#x}", snd as usize),
+                bytes,
+                peak,
+                after_ms,
+                "Bink movie sound: first samples written to the title's ring"
+            );
+        }
+        Some(UnlockedLog::Flowing {
+            seconds,
+            peak,
+            silent,
+        }) => {
+            tracing::info!(
+                sound = format_args!("{:#x}", snd as usize),
+                seconds,
+                peak,
+                silent,
+                "Bink movie sound: samples flowing"
+            );
+        }
+        None => {}
     }
     // SAFETY: stored by `hook`.
     let theirs: TwoArgs = unsafe { function(&TITLE_UNLOCK) };
@@ -316,10 +357,18 @@ extern "system" fn unlock(snd: *mut u8, filled: usize) -> usize {
 
 extern "system" fn on_off(snd: *mut u8, on: usize) -> usize {
     let now = on as u32 != 0;
-    if let Some(flow) = flows().get_mut(&(snd as usize))
-        && flow.on != Some(now)
-    {
-        flow.on = Some(now);
+    let switched = {
+        let mut all = flows();
+        if let Some(flow) = all.get_mut(&(snd as usize))
+            && flow.on != Some(now)
+        {
+            flow.on = Some(now);
+            true
+        } else {
+            false
+        }
+    };
+    if switched {
         tracing::info!(
             sound = format_args!("{:#x}", snd as usize),
             on = now,
@@ -332,7 +381,8 @@ extern "system" fn on_off(snd: *mut u8, on: usize) -> usize {
 }
 
 extern "system" fn close(snd: *mut u8, a: usize, b: usize, c: usize) -> usize {
-    if let Some(flow) = flows().remove(&(snd as usize)) {
+    let closed = flows().remove(&(snd as usize));
+    if let Some(flow) = closed {
         tracing::info!(
             sound = format_args!("{:#x}", snd as usize),
             width = flow.width,

@@ -149,7 +149,7 @@ struct Part {
     /// The draw state the part was translated with, if not the list's own
     /// (the first of a list split across threads, `join_split`): its dynamic
     /// slots go with the part.
-    state: Option<crate::draw::State>,
+    state: Option<crate::draw::FlightState>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -315,7 +315,7 @@ pub(crate) struct Detached(Box<Taken>);
 struct Taken {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
-    _state: crate::draw::State,
+    _state: crate::draw::FlightState,
 }
 
 #[cfg(windows)]
@@ -328,7 +328,7 @@ impl Detached {
     /// has completed, without waiting for the full `bury_lag` (64 submissions)
     /// allocator delay: preventing dynamic slot exhaustion at ~10k draws/frame.
     pub(crate) fn release_tables(&mut self) {
-        self.0._state.tables_done();
+        self.0._state.release();
     }
 }
 
@@ -359,17 +359,25 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (384, 256 << 20);
+const IDLE_MOST: (usize, u64) = (768, 512 << 20);
 
-/// Drops idle pooled host lists under memory/commit pressure (`crate::commit::valve`).
+/// Drops idle pooled host lists under memory/commit pressure (`crate::commit::valve`),
+/// retaining a small hot floor of smallest-scratch lists so title worker threads do not
+/// stampede `CreateCommandAllocator` when resetting command lists.
 #[cfg(windows)]
 pub(crate) fn trim_idle() {
+    const TRIM_KEEP: usize = 192;
     let dropped = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        idle.1 = 0;
-        std::mem::take(&mut idle.0)
+        if idle.0.len() <= TRIM_KEEP {
+            return;
+        }
+        idle.0.sort_unstable_by_key(|i| i.1);
+        let dropped = idle.0.split_off(TRIM_KEEP);
+        idle.1 = idle.0.iter().map(|i| i.1).sum();
+        dropped
     };
-    drop(dropped);
+    crate::host::drop_later(dropped);
 }
 
 /// Whether host lists that have run are used again (on by default;
@@ -379,21 +387,122 @@ const fn pools() -> bool {
     true
 }
 
+#[cfg(windows)]
+fn take_from_landed() -> Option<crate::host::HostList> {
+    if !pools() {
+        return None;
+    }
+    let lag = crate::host::bury_lag() > 0;
+    while let Some((Detached(taken), was_ran)) = crate::host::take_one_landed_detached() {
+        let Taken { host, _uploads, _state } = *taken;
+        if lag {
+            crate::host::retire((_uploads, _state));
+        } else {
+            drop(_state);
+            drop(_uploads);
+        }
+        if was_ran {
+            host.reset_for_pool();
+            return Some(host);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+static REFILL_SIGNAL: std::sync::OnceLock<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+static REFILL_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn refill_worker_loop(signal: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>) {
+    const TARGET: usize = 192;
+    loop {
+        {
+            let mut wake = signal.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*wake {
+                wake = signal.1.wait(wake).unwrap_or_else(|e| e.into_inner());
+            }
+            *wake = false;
+        }
+        REFILL_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        while pools() && !crate::commit::low() && !crate::residency::pressured() {
+            let count = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+            if count >= TARGET || count >= IDLE_MOST.0 {
+                break;
+            }
+            let Some(list) = crate::host::made_host().and_then(|h| h.new_list().ok()) else {
+                break;
+            };
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.0.len() >= TARGET || idle.0.len() >= IDLE_MOST.0 {
+                break;
+            }
+            idle.0.push(Idle(list, 0));
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wake_refill_worker() {
+    let signal = REFILL_SIGNAL.get_or_init(|| {
+        let sig = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let worker_sig = std::sync::Arc::clone(&sig);
+        let _ = std::thread::Builder::new()
+            .name("victory-list-refill".into())
+            .spawn(move || {
+                crate::cores::keep_on_other_cores("victory-list-refill");
+                refill_worker_loop(worker_sig);
+            });
+        sig
+    });
+    let mut wake = signal.0.lock().unwrap_or_else(|e| e.into_inner());
+    *wake = true;
+    signal.1.notify_one();
+}
+
+/// Asynchronous startup warm-up of the idle host command list pool.
+#[cfg(all(windows, not(test)))]
+pub(crate) fn prewarm_idle() {
+    if !pools() || crate::commit::low() || crate::residency::pressured() {
+        return;
+    }
+    if !REFILL_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        wake_refill_worker();
+    }
+}
+
+/// Pre-warms idle host command lists on a dedicated worker thread when the pool
+/// runs low so title worker threads do not stampede D3D12 `CreateCommandAllocator`
+/// and refills never stall behind `vram_evict` on `victory-later`.
+#[cfg(windows)]
+fn maybe_refill_idle(remaining: usize) {
+    if !pools() || remaining >= 112 || crate::commit::low() || crate::residency::pressured() {
+        return;
+    }
+    if !REFILL_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        wake_refill_worker();
+    }
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
-    let idle = {
+    let (idle, rem) = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
         if let Some(Idle(_, bytes)) = &taken {
             idle.1 -= bytes;
         }
-        taken
+        (taken, idle.0.len())
     };
+    maybe_refill_idle(rem);
     match idle {
         Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => take_from_landed().or_else(|| crate::host::host().and_then(|h| h.new_list().ok())),
     }
 }
 
@@ -514,7 +623,7 @@ pub(crate) fn join_split(first: This, second: This) {
     }
     // SAFETY: two of our lists, translated and not recorded into by anyone.
     let (a, b) = unsafe { (&mut *first.cast_mut().cast::<List>(), &mut *second.cast_mut().cast::<List>()) };
-    let state = std::mem::take(&mut *a.state.lock().unwrap_or_else(|e| e.into_inner()));
+    let state = a.state.lock().unwrap_or_else(|e| e.into_inner()).take_for_flight();
     if let Some(host) = a.host.take() {
         host.close();
         let waits = std::mem::take(&mut a.gate);
@@ -647,7 +756,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = list.state.lock().unwrap_or_else(|e| e.into_inner()).take_for_flight();
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -715,7 +824,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+                (*list).state.lock().unwrap_or_else(|e| e.into_inner()).take_for_flight();
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -890,6 +999,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
+    let _stall = crate::StallProbe::begin("list_close", 0, 0);
     #[cfg(windows)]
     if crate::phone_screen::is_youtube_open() {
         with_state(this, |host, state| state.blit_phone_targets(host));
@@ -904,6 +1014,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    let _stall = crate::StallProbe::begin(
+        "list_reset",
+        // SAFETY: valid list pointer checked on entry.
+        usize::from(unsafe { (&*this.cast::<List>()).host.is_none() }),
+        0,
+    );
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
@@ -1022,6 +1138,121 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Translates a legacy `D3D12_RESOURCE_STATES` bitmask into an enhanced
+/// `(D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS)` scope for a buffer barrier.
+///
+/// Compute command lists never receive graphics-only sync or access bits, and
+/// any unknown or incompatible state bit falls back to conservative `COMMON`.
+fn state_to_buf_scope(state: u32, compute_list: bool, is_before: bool) -> (u32, u32) {
+    use groups::{access, sync};
+    let fallback_sync = if compute_list {
+        sync::COMPUTE_SHADING | sync::COPY | sync::EXECUTE_INDIRECT
+    } else {
+        sync::ALL_SHADING | sync::COPY | sync::EXECUTE_INDIRECT | sync::INDEX_INPUT
+    };
+    if state == 0 {
+        return (fallback_sync, access::COMMON);
+    }
+    const KNOWN_STATES: u32 = 0x1 | 0x2 | 0x8 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800;
+    if (state & !KNOWN_STATES) != 0 {
+        return (fallback_sync, access::COMMON);
+    }
+    if compute_list && (state & (0x2 | 0x80)) != 0 {
+        return (fallback_sync, access::COMMON);
+    }
+    let mut s = 0u32;
+    let mut a = 0u32;
+    if (state & 0x1) != 0 {
+        if compute_list {
+            s |= sync::COMPUTE_SHADING;
+            a |= access::CONSTANT_BUFFER;
+        } else {
+            s |= sync::ALL_SHADING;
+            a |= access::VERTEX_BUFFER | access::CONSTANT_BUFFER;
+        }
+    }
+    if (state & 0x2) != 0 {
+        s |= sync::INDEX_INPUT;
+        a |= access::INDEX_BUFFER;
+    }
+    if (state & 0x8) != 0 {
+        s |= if compute_list {
+            sync::COMPUTE_SHADING
+        } else {
+            sync::ALL_SHADING
+        };
+        a |= access::UNORDERED_ACCESS;
+    }
+    if (state & 0x40) != 0 {
+        s |= if compute_list {
+            sync::COMPUTE_SHADING
+        } else {
+            sync::NON_PIXEL_SHADING
+        };
+        a |= access::SHADER_RESOURCE;
+    }
+    if (state & 0x80) != 0 {
+        s |= sync::PIXEL_SHADING;
+        a |= access::SHADER_RESOURCE;
+    }
+    if (state & 0x200) != 0 {
+        if is_before {
+            s |= sync::EXECUTE_INDIRECT;
+            a |= access::INDIRECT_ARGUMENT;
+        } else {
+            // `indirect_clamp` reads indirect arguments via compute SRV and checks `is_compute_srv_synced`.
+            s |= sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING;
+            a |= access::INDIRECT_ARGUMENT | access::SHADER_RESOURCE;
+        }
+    }
+    if (state & 0x400) != 0 {
+        s |= sync::COPY;
+        a |= access::COPY_DEST;
+    }
+    if (state & 0x800) != 0 {
+        s |= sync::COPY;
+        a |= access::COPY_SOURCE;
+    }
+    (s, a)
+}
+
+/// Merges two enhanced `D3D12_BARRIER_ACCESS` masks (`COMMON == 0` subsumes all).
+fn merge_access(a: u32, b: u32) -> u32 {
+    if a == groups::access::COMMON || b == groups::access::COMMON {
+        groups::access::COMMON
+    } else {
+        a | b
+    }
+}
+
+/// Computes `(sync_before, sync_after, access_before, access_after)` for a
+/// legacy buffer barrier (`kind == 0` transition or `kind == 2` UAV).
+fn legacy_buffer_barrier_scopes(kind: u32, before: u32, after: u32, compute_list: bool) -> (u32, u32, u32, u32) {
+    use groups::{access, sync};
+    if kind == 2 {
+        let s = if compute_list {
+            sync::COMPUTE_SHADING
+        } else {
+            sync::ALL_SHADING
+        };
+        return (s, s, access::UNORDERED_ACCESS, access::UNORDERED_ACCESS);
+    }
+    if kind != 0 {
+        let s = if compute_list {
+            sync::COMPUTE_SHADING | sync::COPY | sync::EXECUTE_INDIRECT
+        } else {
+            sync::ALL_SHADING | sync::COPY | sync::EXECUTE_INDIRECT | sync::INDEX_INPUT
+        };
+        return (s, s, access::COMMON, access::COMMON);
+    }
+    let (sb, ab) = state_to_buf_scope(before, compute_list, true);
+    let (sa, mut aa) = state_to_buf_scope(after, compute_list, false);
+    if ab == access::COMMON {
+        aa = access::COMMON;
+    }
+    (sb, sa, ab, aa)
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -1029,6 +1260,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         && !barriers.is_null()
     {
         if count > 0 {
+            list.note_gpu_barrier();
             with_state(this, |_, state| state.synced());
         }
         // SAFETY: the title passes `count` barriers.
@@ -1049,8 +1281,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // skipping pure read-to-read buffer transitions, and falling back to a
         // global UAV barrier only when shadows cannot be resolved.
         let use_enh_buf = enhanced() && list.list.has_enhanced();
+        let compute_list = list.list.is_compute();
         let mut need_uav_fallback = false;
-        let mut seen_bufs: Vec<usize> = Vec::new();
+        let mut merged: Vec<(usize, windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32, u32, u32, u32)> =
+            Vec::new();
         for b in barriers {
             if b.kind == 1 || b.first.is_null() {
                 continue;
@@ -1076,38 +1310,50 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             if use_enh_buf
                 && let Some(shadows) = crate::shadow::barrier_shadows(ptr as u64, len)
             {
-                use windows::Win32::Graphics::Direct3D12::*;
-                let mut all_ok = true;
+                let (sb, sa, ab, aa) = legacy_buffer_barrier_scopes(
+                    b.kind,
+                    (b.second >> 32) as u32,
+                    b.last as u32,
+                    compute_list,
+                );
                 for sh in &shadows {
                     let raw = windows::core::Interface::as_raw(&sh.buffer) as usize;
-                    if seen_bufs.contains(&raw) {
-                        continue;
-                    }
-                    seen_bufs.push(raw);
-                    list.keep(&sh.buffer);
-                    let buf_b = D3D12_BUFFER_BARRIER {
-                        SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
-                        SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING
-                            | D3D12_BARRIER_SYNC_COPY
-                            | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-                        // SAFETY: borrowed COM pointer kept alive by `list.keep(&sh.buffer)`.
-                        pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(&sh.buffer) }),
-                        Offset: 0,
-                        Size: u64::MAX,
-                    };
-                    // SAFETY: open command list and host buffer kept alive on `list`.
-                    if !unsafe { list.list.buffer_barrier(buf_b) } {
-                        all_ok = false;
-                        break;
+                    if let Some(entry) = merged.iter_mut().find(|e| e.0 == raw) {
+                        entry.2 |= sb;
+                        entry.3 |= sa;
+                        entry.4 = merge_access(entry.4, ab);
+                        entry.5 = merge_access(entry.5, aa);
+                        if entry.4 == groups::access::COMMON {
+                            entry.5 = groups::access::COMMON;
+                        }
+                    } else {
+                        merged.push((raw, sh.buffer.clone(), sb, sa, ab, aa));
                     }
                 }
-                if all_ok {
-                    continue;
-                }
+                continue;
             }
             need_uav_fallback = true;
+        }
+        if !merged.is_empty() {
+            use windows::Win32::Graphics::Direct3D12::*;
+            for (_, buf, sb, sa, ab, aa) in merged {
+                list.keep(&buf);
+                let buf_b = D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+                    // SAFETY: borrowed COM pointer kept alive by `list.keep(&buf)`.
+                    pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(&buf) }),
+                    Offset: 0,
+                    Size: u64::MAX,
+                };
+                // SAFETY: open command list and host buffer kept alive on `list`.
+                if !unsafe { list.list.buffer_barrier(buf_b) } {
+                    need_uav_fallback = true;
+                    break;
+                }
+            }
         }
         if need_uav_fallback {
             host.push(UAV_BARRIER);
@@ -2518,8 +2764,29 @@ mod state {
     pub(super) use super::ignored_state as viewports;
 }
 
+std::thread_local! {
+    static LOCAL_DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn flush_draws_local() {
+    LOCAL_DRAWS.with(|c| {
+        let n = c.replace(0);
+        if n > 0 {
+            DRAWS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LOCAL_DRAWS.with(|c| {
+        let next = c.get() + 1;
+        if next >= 64 {
+            c.set(0);
+            DRAWS.fetch_add(next, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            c.set(next);
+        }
+    });
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -2648,6 +2915,7 @@ static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    flush_draws_local();
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
 }
 
@@ -2884,6 +3152,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
+        list.note_gpu_barrier();
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the title's groups for this call, or ones carried
         // (`thin::rebuild`), or null.
@@ -3936,4 +4205,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn legacy_buffer_barrier_scopes_translate_states_and_merge_safely() {
+        use groups::{access, sync};
+        // UAV -> NON_PIXEL_SRV on graphics list.
+        assert_eq!(
+            legacy_buffer_barrier_scopes(0, 0x8, 0x40, false),
+            (
+                sync::ALL_SHADING,
+                sync::NON_PIXEL_SHADING,
+                access::UNORDERED_ACCESS,
+                access::SHADER_RESOURCE,
+            )
+        );
+        // UAV -> INDIRECT_ARGUMENT includes compute SRV for `indirect_clamp`.
+        assert_eq!(
+            legacy_buffer_barrier_scopes(0, 0x8, 0x200, false),
+            (
+                sync::ALL_SHADING,
+                sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING,
+                access::UNORDERED_ACCESS,
+                access::INDIRECT_ARGUMENT | access::SHADER_RESOURCE,
+            )
+        );
+        // COPY_DEST -> NON_PIXEL_SRV.
+        assert_eq!(
+            legacy_buffer_barrier_scopes(0, 0x400, 0x40, false),
+            (
+                sync::COPY,
+                sync::NON_PIXEL_SHADING,
+                access::COPY_DEST,
+                access::SHADER_RESOURCE,
+            )
+        );
+        // UAV -> UAV (`kind == 2`).
+        assert_eq!(
+            legacy_buffer_barrier_scopes(2, 0, 0, false),
+            (
+                sync::ALL_SHADING,
+                sync::ALL_SHADING,
+                access::UNORDERED_ACCESS,
+                access::UNORDERED_ACCESS,
+            )
+        );
+        // `COMMON` before normalizes `AccessAfter` to `COMMON` (`scopes_valid` invariant).
+        let (sb, sa, ab, aa) = legacy_buffer_barrier_scopes(0, 0, 0x40, false);
+        assert_eq!(sb, sync::ALL_SHADING | sync::COPY | sync::EXECUTE_INDIRECT | sync::INDEX_INPUT);
+        assert_eq!(sa, sync::NON_PIXEL_SHADING);
+        assert_eq!(ab, access::COMMON);
+        assert_eq!(aa, access::COMMON);
+
+        // Compute-list legality: never emit graphics-only sync/access bits.
+        let gfx_sync = sync::ALL_SHADING
+            | sync::NON_PIXEL_SHADING
+            | sync::VERTEX_SHADING
+            | sync::PIXEL_SHADING
+            | sync::INDEX_INPUT
+            | sync::RENDER_TARGET
+            | sync::DEPTH_STENCIL
+            | sync::DRAW;
+        let gfx_access =
+            access::VERTEX_BUFFER | access::INDEX_BUFFER | access::RENDER_TARGET | access::DEPTH_STENCIL_WRITE | access::DEPTH_STENCIL_READ;
+        for (kind, before, after) in [
+            (2, 0, 0),
+            (0, 0x8, 0x40),
+            (0, 0x8, 0x1),
+            (0, 0x8, 0x2),
+            (0, 0x8, 0x80),
+            (0, 0x400, 0x200),
+            (0, 0, 0x8),
+        ] {
+            let (csb, csa, cab, caa) = legacy_buffer_barrier_scopes(kind, before, after, true);
+            assert_eq!((csb | csa) & gfx_sync, 0, "kind={kind} before={before:#x} after={after:#x}");
+            assert_eq!((cab | caa) & gfx_access, 0, "kind={kind} before={before:#x} after={after:#x}");
+            if cab == access::COMMON {
+                assert_eq!(caa, access::COMMON);
+            }
+        }
+
+        // Same-slab scope merge: `COMMON` subsumes specific bits.
+        assert_eq!(merge_access(access::SHADER_RESOURCE, access::UNORDERED_ACCESS), access::SHADER_RESOURCE | access::UNORDERED_ACCESS);
+        assert_eq!(merge_access(access::SHADER_RESOURCE, access::COMMON), access::COMMON);
+        assert_eq!(merge_access(access::COMMON, access::COPY_DEST), access::COMMON);
+    }
 }

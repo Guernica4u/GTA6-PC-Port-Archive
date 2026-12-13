@@ -18,7 +18,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
-use super::{FunctionTarget, RecompStatus, STATS};
+#[cfg(any(test, feature = "diagnostics"))]
+use super::STATS;
+use super::{FunctionTarget, RecompStatus};
 
 // ---------------------------------------------------------------------------
 // Image offsets & verified prologue signatures (game_scarlett_master.exe 1.0.2.1).
@@ -182,6 +184,7 @@ unsafe extern "win64" fn recomp_alloc_heap0or2(
         }
     };
     if !ptr.is_null() {
+        #[cfg(any(test, feature = "diagnostics"))]
         STATS.mem_allocs.fetch_add(1, Relaxed);
         // SAFETY: registered callback.
         unsafe { fire_on_alloc(ptr, eff_size, (cpu_access & 3) as u8, heap_bits) };
@@ -198,6 +201,7 @@ unsafe extern "win64" fn recomp_free_heap0or2(heap_bits: u8, ptr: *mut u8) {
         if check(ptr) != 0 {
             return;
         }
+        #[cfg(any(test, feature = "diagnostics"))]
         STATS.mem_frees.fetch_add(1, Relaxed);
         fire_on_free(ptr);
         if heap_bits <= 1 {
@@ -218,6 +222,7 @@ unsafe extern "win64" fn recomp_alloc_heap2_wc(size: u64, align: u64) -> *mut u8
     // SAFETY: verified against `vic_alloc_heap2_wc`.
     let ptr = unsafe { alloc_heap2_wc_raw(base, size, align) };
     if !ptr.is_null() && size > 0 {
+        #[cfg(any(test, feature = "diagnostics"))]
         STATS.mem_allocs.fetch_add(1, Relaxed);
         // SAFETY: registered callback.
         unsafe { fire_on_alloc(ptr, size, 1, 0) };
@@ -231,6 +236,7 @@ unsafe extern "win64" fn recomp_free_heap2_wc(ptr: *mut u8) {
         return;
     }
     let base = IMAGE_BASE.load(Relaxed);
+    #[cfg(any(test, feature = "diagnostics"))]
     STATS.mem_frees.fetch_add(1, Relaxed);
     // SAFETY: verified against `vic_free_heap2_wc`.
     unsafe {
@@ -254,6 +260,7 @@ unsafe extern "win64" fn recomp_rt_bvh_alloc(size: u64, direct_heap2: u8) -> *mu
         if direct_heap2 != 0 {
             let ptr = alloc_heap2_wc_raw(base, size, 0x100);
             if !ptr.is_null() && size > 0 {
+                #[cfg(any(test, feature = "diagnostics"))]
                 STATS.mem_allocs.fetch_add(1, Relaxed);
                 fire_on_alloc(ptr, size, 0, 0);
             }

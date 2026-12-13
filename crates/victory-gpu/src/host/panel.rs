@@ -267,6 +267,15 @@ impl Counters {
         }
         out
     }
+
+    /// Monotonic saturating delta from `before` (avoids wrap spikes from concurrent adjustments).
+    fn delta_saturating(self, before: Counters) -> [u64; COUNTERS] {
+        let mut out = [0; COUNTERS];
+        for (i, out) in out.iter_mut().enumerate() {
+            *out = self.0[i].saturating_sub(before.0[i]);
+        }
+        out
+    }
 }
 
 /// The share of frame times at or under which `q` of them are (0..1).
@@ -431,11 +440,63 @@ pub(crate) fn log_hitches_on() -> bool {
     LOG_HITCHES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PresentSnapshot {
+    finished_at: Instant,
+    frame: u64,
+    present_us: u64,
+    counters: Counters,
+    extra: [u64; 33],
+    pso_waiting: u64,
+}
+
+impl PresentSnapshot {
+    fn capture(finished_at: Instant, frame: u64, elapsed_us: u64) -> Self {
+        let counters = Counters::now();
+        let (mapped_us, resident_us, behind_us) = super::hitch_counters_us();
+        let (thin_late_n, thin_late_us) = crate::list::thin::peek().map_or((0, 0), |(_, l)| (l[0], l[1]));
+        let evicted = crate::vram::evicted_now();
+        let (pso_waiting, pso_queued, pso_done) = crate::pipeline::compile_progress();
+        let phases = super::prep_phase_us();
+        let [vp_ns, _, vp_alias_n, vp_here_n, vp_fail_n] = crate::watch::vp_stats_peek();
+        let present_us_total = super::present::present_us_total();
+        let [waitable_ns, send_prep_ns, send_exec_ns, present_wait_ns] = super::send_stage::hitch_counters_ns();
+        let [stood_empty_us, stood_lists_us, stood_fence_us, stood_value_us, stood_other_us] =
+            crate::queue::behind_stood_totals_us();
+        let soft_guard_us = super::refresh::soft_guard_us_total();
+        let reserve_wait_ns = super::present_stage::reserve_wait_ns_total();
+        let [soft_fault_n, soft_fault_ns, guard_fault_n, guard_fault_ns] = crate::watch::fault_stats_peek();
+        let extra = [
+            mapped_us, resident_us, behind_us, thin_late_us, evicted, pso_done,
+            phases[0], phases[1], phases[2], phases[3], phases[4],
+            vp_ns, vp_alias_n, vp_here_n, present_us_total,
+            waitable_ns, send_prep_ns, send_exec_ns,
+            stood_empty_us, stood_lists_us, pso_queued,
+            thin_late_n, soft_guard_us, present_wait_ns, vp_fail_n,
+            reserve_wait_ns,
+            soft_fault_n, soft_fault_ns, guard_fault_n, guard_fault_ns,
+            stood_fence_us, stood_value_us, stood_other_us,
+        ];
+        Self {
+            finished_at,
+            frame,
+            present_us: elapsed_us,
+            counters,
+            extra,
+            pso_waiting,
+        }
+    }
+}
+
+pub(super) fn capture_present_snapshot(finished_at: Instant, frame: u64, elapsed_us: u64) -> Option<PresentSnapshot> {
+    log_hitches_on().then(|| PresentSnapshot::capture(finished_at, frame, elapsed_us))
+}
+
 /// The panel of a presenter.
 pub(super) struct Panel {
     log_hitches: bool,
     hitch_threshold: Duration,
-    previous_present: Option<(Instant, Counters, [u64; 25])>,
+    previous_present: Option<PresentSnapshot>,
     began: Instant,
     since: Instant,
     frames: u32,
@@ -575,9 +636,6 @@ impl Panel {
     /// behind this call.
     pub(super) fn frame(&mut self, line: bool, now: Instant) {
         input::poll();
-        if self.log_hitches {
-            self.log_present(now);
-        }
         self.line_frames += 1;
         let line_frames = self.line_frames;
         if line {
@@ -623,51 +681,38 @@ impl Panel {
         self.sample(host, now, elapsed);
     }
 
-    /// Logs a `SLOW_PRESENT` hitch when `VICTORY_PANEL_LOG=1` even if DXGI
-    /// returned `DXGI_STATUS_OCCLUDED` (zero cost when `log_hitches` is false).
-    pub(super) fn log_present_if_enabled(&mut self, now: Instant) {
-        if self.log_hitches {
-            self.log_present(now);
+    /// Logs a `SLOW_PRESENT` hitch when `VICTORY_PANEL_LOG=1` using the snapshot
+    /// captured at `finished_at` on `victory-present` (zero cost when disabled).
+    pub(super) fn log_present_done(
+        &mut self,
+        frame: u64,
+        finished_at: Instant,
+        elapsed_us: u64,
+        snapshot: Option<PresentSnapshot>,
+    ) {
+        if !self.log_hitches {
+            return;
         }
-    }
-
-    fn log_present(&mut self, now: Instant) {
-        let frame = crate::frame::current();
+        let cur = snapshot.unwrap_or_else(|| PresentSnapshot::capture(finished_at, frame, elapsed_us));
         if input::performance_mark() {
-            tracing::info!(target: "victory_gpu::perf", frame, "PLAYER_MARK");
+            tracing::info!(target: "victory_gpu::perf", frame = cur.frame, "PLAYER_MARK");
         }
-        let counters = Counters::now();
-        let (mapped_us, resident_us, behind_us) = super::hitch_counters_us();
-        let (thin_late_n, thin_late_us) = crate::list::thin::peek().map_or((0, 0), |(_, l)| (l[0], l[1]));
-        let evicted = crate::vram::evicted_now();
-        let (pso_waiting, pso_queued, pso_done) = crate::pipeline::compile_progress();
-        let phases = super::prep_phase_us();
-        let [vp_ns, _, vp_alias_n, vp_here_n, vp_fail_n] = crate::watch::vp_stats_peek();
-        let present_us = super::present::present_us_total();
-        let [waitable_ns, send_prep_ns, send_exec_ns, present_wait_ns] = super::send_stage::hitch_counters_ns();
-        let [stood_empty_us, stood_lists_us] = crate::queue::behind_stood_totals_us();
-        let soft_guard_us = super::refresh::soft_guard_us_total();
-        let extra = [
-            mapped_us, resident_us, behind_us, thin_late_us, evicted, pso_done,
-            phases[0], phases[1], phases[2], phases[3], phases[4],
-            vp_ns, vp_alias_n, vp_here_n, present_us,
-            waitable_ns, send_prep_ns, send_exec_ns,
-            stood_empty_us, stood_lists_us, pso_queued,
-            thin_late_n, soft_guard_us, present_wait_ns, vp_fail_n,
-        ];
-        if let Some((before, previous, prev_extra)) = self.previous_present.replace((now, counters, extra))
-            && now.saturating_duration_since(before) >= self.hitch_threshold
+        if let Some(prev) = self.previous_present.replace(cur)
+            && cur.finished_at.saturating_duration_since(prev.finished_at) >= self.hitch_threshold
         {
-            let delta = counters.since(previous, 1.0);
+            let delta = cur.counters.delta_saturating(prev.counters);
             let d = |i: usize| {
-                let (was, is) = (prev_extra[i], extra[i]);
+                let (was, is) = (prev.extra[i], cur.extra[i]);
                 if is >= was { is - was } else { is }
             };
             tracing::info!(
                 target: "victory_gpu::perf",
-                frame,
-                interval_ms = format_args!("{:.1}", now.saturating_duration_since(before).as_secs_f64() * 1e3),
-                submit_work_ms = format_args!("{:.1}", delta[0] / 1e3),
+                frame = cur.frame,
+                interval_ms = format_args!(
+                    "{:.1}",
+                    cur.finished_at.saturating_duration_since(prev.finished_at).as_secs_f64() * 1e3
+                ),
+                submit_work_ms = format_args!("{:.1}", delta[0] as f64 / 1e3),
                 ask_ms = format_args!("{:.1}", d(6) as f64 / 1e3),
                 front_ms = format_args!("{:.1}", d(7) as f64 / 1e3),
                 soft_guard_ms = format_args!("{:.1}", d(22) as f64 / 1e3),
@@ -678,26 +723,34 @@ impl Panel {
                 vp_alias_n = d(12),
                 vp_here_n = d(13),
                 vp_fail_n = d(24),
-                gpu_idle_ms = format_args!("{:.1}", delta[1] / 1e3),
+                gpu_idle_ms = format_args!("{:.1}", delta[1] as f64 / 1e3),
                 behind_us_ms = format_args!("{:.1}", d(2) as f64 / 1e3),
-                present_ms = format_args!("{:.1}", d(14) as f64 / 1e3),
+                present_ms = format_args!("{:.1}", cur.present_us as f64 / 1e3),
                 present_wait_ms = format_args!("{:.1}", d(23) as f64 / 1e6),
+                present_reserve_ms = format_args!("{:.1}", d(25) as f64 / 1e6),
                 waitable_ms = format_args!("{:.1}", d(15) as f64 / 1e6),
                 send_prep_ms = format_args!("{:.1}", d(16) as f64 / 1e6),
                 send_exec_ms = format_args!("{:.1}", d(17) as f64 / 1e6),
                 stood_empty_ms = format_args!("{:.1}", d(18) as f64 / 1e3),
                 stood_lists_ms = format_args!("{:.1}", d(19) as f64 / 1e3),
-                buf_copy_ms = format_args!("{:.1}", delta[2] / 1e3),
-                tex_ms = format_args!("{:.1}", delta[3] / 1e3),
+                stood_fence_ms = format_args!("{:.1}", d(30) as f64 / 1e3),
+                stood_value_ms = format_args!("{:.1}", d(31) as f64 / 1e3),
+                stood_other_ms = format_args!("{:.1}", d(32) as f64 / 1e3),
+                buf_copy_ms = format_args!("{:.1}", delta[2] as f64 / 1e3),
+                tex_ms = format_args!("{:.1}", delta[3] as f64 / 1e3),
                 thin_late_n = d(21),
                 thin_late_ms = format_args!("{:.1}", d(3) as f64 / 1e3),
                 mapped_ms = format_args!("{:.1}", d(0) as f64 / 1e3),
                 resident_ms = format_args!("{:.1}", d(1) as f64 / 1e3),
                 evicted = d(4),
                 pso_q = d(20),
-                pso_w = pso_waiting,
+                pso_w = cur.pso_waiting,
                 pso_done = d(5),
-                dropped_draws = delta[4] as u64,
+                soft_fault_n = d(26),
+                soft_fault_ms = format_args!("{:.1}", d(27) as f64 / 1e6),
+                guard_fault_n = d(28),
+                guard_fault_ms = format_args!("{:.1}", d(29) as f64 / 1e6),
+                dropped_draws = delta[4],
                 "SLOW_PRESENT"
             );
         }
@@ -938,7 +991,6 @@ impl Panel {
     /// an immutable HUD/speedo overlay snapshot is ready). Returns `None` when
     /// interactive UI, animations, or pending font-atlas texture uploads require
     /// the synchronous `draw_onto` path.
-    #[cfg(not(feature = "diagnostics"))]
     pub(super) fn try_deferred_overlay(
         &mut self,
         host: &Host,

@@ -63,6 +63,12 @@ pub(super) trait Work: Send {
         self.ask().is_some()
     }
     fn met(ask: &Self::Ask) -> bool;
+    /// Lightweight poll check used while spinning/waiting on `STOOD_VALUE`:
+    /// defaults to [`Work::met`], overridden by [`Job`] to skip re-locking
+    /// `host::LINE` while `host::line_write_gen()` is unchanged.
+    fn met_fast(ask: &Self::Ask) -> bool {
+        Self::met(ask)
+    }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a lightweight fence signal that does not launch GPU work.
@@ -182,14 +188,149 @@ pub(super) trait Work: Send {
 /// number of theirs (nothing in the line: the title had not submitted). The
 /// card's line (`crate::host`) counts all of it as the title not having
 /// submitted; this says how much of it was the translation of lists.
+#[cfg(feature = "diagnostics")]
+type StoodEmptyHook = Box<dyn Fn(u64, u64) + Send + Sync>;
+#[cfg(feature = "diagnostics")]
+static STOOD_EMPTY_HOOK: OnceLock<StoodEmptyHook> = OnceLock::new();
+#[cfg(feature = "diagnostics")]
+static WATCH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "diagnostics")]
+static WATCH_EPOCH: OnceLock<Instant> = OnceLock::new();
+#[cfg(feature = "diagnostics")]
+static STOOD_EMPTY_SINCE_US: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn watch_now_us() -> u64 {
+    WATCH_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_micros()
+        .max(1) as u64
+}
+
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn clear_stood_empty() {
+    if STOOD_EMPTY_SINCE_US.load(Relaxed) != 0 {
+        STOOD_EMPTY_SINCE_US.store(0, Relaxed);
+    }
+}
+
+/// Sleeps for `us` microseconds using a high-resolution timer without locking any queue.
+#[cfg(feature = "diagnostics")]
+pub fn sleep_high_res_us(us: u64) {
+    sleep_high_res_or_event_us(us, 0);
+}
+
+/// Returns `(still_empty, frame, elapsed_since_entry_ms, pipeline_state_summary)` for a
+/// triggered `STOOD_EMPTY` episode identified by `since_us`.
+#[cfg(feature = "diagnostics")]
+pub fn stood_empty_status(since_us: u64) -> (bool, u64, u64, String) {
+    let cur = STOOD_EMPTY_SINCE_US.load(Relaxed);
+    let still_empty = cur == since_us && cur != 0;
+    let waited_ms = watch_now_us().saturating_sub(since_us) / 1000;
+    (
+        still_empty,
+        crate::frame::current(),
+        waited_ms,
+        crate::diag_state::pipeline_state_summary(),
+    )
+}
+
+/// Registers a callback invoked on `"victory-stood-watch"` in `diagnostics` builds when
+/// `victory-submit` remains parked in `STOOD_EMPTY` past `VICTORY_STOOD_EMPTY_DUMP_MS`.
+#[cfg(feature = "diagnostics")]
+pub fn set_stood_empty_hook(hook: impl Fn(u64, u64) + Send + Sync + 'static) {
+    let _ = STOOD_EMPTY_HOOK.set(Box::new(hook));
+    let dump_ms = stood_empty_dump_ms();
+    if dump_ms == 0 {
+        return;
+    }
+    WATCH_ACTIVE.store(true, Relaxed);
+    let min_frame = stood_empty_min_frame();
+    let max_episodes = stood_empty_max_episodes();
+    static WATCHER_STARTED: std::sync::Once = std::sync::Once::new();
+    WATCHER_STARTED.call_once(move || {
+        let _ = std::thread::Builder::new()
+            .name("victory-stood-watch".into())
+            .spawn(move || {
+                crate::cores::keep_on_other_cores("victory-stood-watch");
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                // SAFETY: our own thread's pseudo handle.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                let mut episodes = 0u32;
+                let mut last_dumped_since = 0u64;
+                while episodes < max_episodes {
+                    sleep_high_res_or_event_us(500, 0);
+                    let since = STOOD_EMPTY_SINCE_US.load(Relaxed);
+                    if since != 0 && since != last_dumped_since {
+                        let waited_us = watch_now_us().saturating_sub(since);
+                        if waited_us >= dump_ms.saturating_mul(1_000)
+                            && crate::frame::current() >= min_frame
+                        {
+                            last_dumped_since = since;
+                            episodes += 1;
+                            if let Some(hook) = STOOD_EMPTY_HOOK.get() {
+                                hook(since, dump_ms);
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
+#[cfg(feature = "diagnostics")]
+fn stood_empty_dump_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_STOOD_EMPTY_DUMP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+#[cfg(feature = "diagnostics")]
+fn stood_empty_min_frame() -> u64 {
+    static FRAME: OnceLock<u64> = OnceLock::new();
+    *FRAME.get_or_init(|| {
+        std::env::var("VICTORY_STOOD_EMPTY_MIN_FRAME")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(10_000)
+    })
+}
+
+#[cfg(feature = "diagnostics")]
+fn stood_empty_max_episodes() -> u32 {
+    static MAX: OnceLock<u32> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_STOOD_EMPTY_MAX_EPISODES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(6)
+            .clamp(1, 32)
+    })
+}
+
 static STOOD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-static STOOD_TOTAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static STOOD_TOTAL: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const STOOD_EMPTY: usize = 0;
 const STOOD_LISTS: usize = 1;
 
-/// Monotonic cumulative `(stood_empty_us, stood_lists_us)` for `SLOW_PRESENT`.
-pub(crate) fn stood_totals_us() -> [u64; 2] {
-    [STOOD_TOTAL[0].load(Relaxed), STOOD_TOTAL[1].load(Relaxed)]
+/// Monotonic cumulative `(empty, lists, fence, value, other)` wait totals in microseconds for `SLOW_PRESENT`.
+pub(crate) fn stood_totals_us() -> [u64; 5] {
+    [
+        STOOD_TOTAL[0].load(Relaxed),
+        STOOD_TOTAL[1].load(Relaxed),
+        STOOD_TOTAL[2].load(Relaxed),
+        STOOD_TOTAL[3].load(Relaxed),
+        STOOD_TOTAL[4].load(Relaxed),
+    ]
 }
 const STOOD_FENCE: usize = 2;
 const STOOD_VALUE: usize = 3;
@@ -218,6 +359,8 @@ struct State<W> {
     /// Presents and submissions in the line or being done.
     presents: usize,
     runs: usize,
+    /// Threads currently parked in `self.moved.wait(...)`.
+    moved_waiters: usize,
     /// Per queue, the highest [`Work::mark_later`] of the waits it went past:
     /// what is behind a wait may have been written only before the wait was
     /// met, not before it was put in the line.
@@ -311,6 +454,7 @@ impl<W: Work> Lane<W> {
                 served: 0,
                 presents: 0,
                 runs: 0,
+                moved_waiters: 0,
                 floors: Vec::new(),
             }),
             asked_gen: AtomicU64::new(0),
@@ -335,6 +479,8 @@ impl<W: Work> Lane<W> {
     fn put(state: &mut State<W>, queue: usize, what: W, mark: u64) {
         state.presents += usize::from(what.shows());
         state.runs += usize::from(what.runs());
+        #[cfg(feature = "diagnostics")]
+        crate::diag_state::set_lane_counts(state.presents, state.runs);
         let number = state.next;
         state.next += 1;
         state.items.push_back(Entry { number, queue, what, mark });
@@ -418,6 +564,7 @@ impl<W: Work> Lane<W> {
     /// Waits until everything in the line that is free to run has been done
     /// (what comes in after this call may not be).
     pub(super) fn drain(&self) {
+        let _stall = crate::StallProbe::begin("behind_drain", 0, 0);
         let folded: Vec<W::Ask> =
             self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
         folded.iter().for_each(W::settle);
@@ -430,30 +577,137 @@ impl<W: Work> Lane<W> {
         let ticket = state.asked;
         self.notify_value_waiter();
         self.work.notify_one();
-        while state.served < ticket {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        if state.served < ticket {
+            state.moved_waiters += 1;
+            while state.served < ticket {
+                state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.moved_waiters -= 1;
         }
     }
 
     /// Waits until at most `most` presents are in the line.
     pub(super) fn wait_presents(&self, most: usize) {
+        let _stall = crate::StallProbe::begin("behind_wait_presents", most, 0);
+        #[cfg(feature = "diagnostics")]
+        crate::diag_state::bump_wait_presents();
         let mut state = self.lock();
-        while state.presents > most {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        if state.presents > most {
+            state.moved_waiters += 1;
+            while state.presents > most {
+                state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.moved_waiters -= 1;
         }
     }
 
     /// Waits until at most `most` submissions are in the line, or what is
     /// left of it stands at something.
     pub(super) fn wait_runs(&self, most: usize) {
+        let _stall = crate::StallProbe::begin("behind_wait_runs", most, 0);
+        #[cfg(feature = "diagnostics")]
+        crate::diag_state::bump_wait_runs();
         let mut state = self.lock();
-        while state.runs > most && state.served < state.asked {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        if state.runs > most && state.served < state.asked {
+            state.moved_waiters += 1;
+            while state.runs > most && state.served < state.asked {
+                state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.moved_waiters -= 1;
         }
+    }
+
+    #[inline]
+    fn poll_value_waits(value_waits: &[W::Ask], checked_line_gen: &mut Option<u64>) -> bool {
+        let g = crate::host::line_write_gen();
+        if *checked_line_gen != Some(g) {
+            *checked_line_gen = Some(g);
+            value_waits.iter().any(|ask| W::met(ask))
+        } else {
+            value_waits.iter().any(|ask| W::met_fast(ask))
+        }
+    }
+
+    /// Bounded spin (<= 16 us PAUSE-only) + wakeable high-res wait (<= 1 ms) for
+    /// `STOOD_VALUE` waits. Returns `(relocked_state, should_break)`.
+    fn wait_stood_value<'a>(
+        &'a self,
+        state: MutexGuard<'a, State<W>>,
+        value_waits: &[W::Ask],
+    ) -> (MutexGuard<'a, State<W>>, bool) {
+        let seen_asked = state.asked;
+        drop(state);
+        let mut checked_line_gen: Option<u64> = None;
+        let spin_start = Instant::now();
+        let mut met = false;
+        let mut pause_iters = 16u32;
+        let mut paused_total = 0u32;
+        let mut elapsed = Duration::ZERO;
+        #[cfg(feature = "diagnostics")]
+        crate::diag_state::set_submit(crate::diag_state::SubmitState::SpinVal);
+        while elapsed < Duration::from_micros(16) {
+            if self.asked_gen.load(Acquire) != seen_asked
+                || Self::poll_value_waits(value_waits, &mut checked_line_gen)
+            {
+                met = true;
+                break;
+            }
+            for _ in 0..pause_iters {
+                std::hint::spin_loop();
+            }
+            paused_total = paused_total.saturating_add(pause_iters);
+            pause_iters = (pause_iters * 2).min(128);
+            if paused_total >= 256 {
+                paused_total = 0;
+                elapsed = spin_start.elapsed();
+            }
+        }
+        let state = self.lock();
+        if met || state.asked != state.served {
+            return (state, true);
+        }
+        if state.items.is_empty() {
+            return (state, false);
+        }
+        drop(state);
+        // Still waiting on a CPU-written memory value: poll up to 1 ms in
+        // <= 250 us wakeable high-res timer slices so `push`/`wake`/`drain`
+        // breaks out immediately instead of overshooting up to 250 us or 1-2 ms.
+        #[cfg(feature = "diagnostics")]
+        crate::diag_state::set_submit(crate::diag_state::SubmitState::WaitVal);
+        let deadline = Instant::now() + Duration::from_millis(1);
+        loop {
+            self.value_waiting.store(true, SeqCst);
+            if self.asked_gen.load(SeqCst) != seen_asked
+                || Self::poll_value_waits(value_waits, &mut checked_line_gen)
+            {
+                self.value_waiting.store(false, Relaxed);
+                break;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                self.value_waiting.store(false, Relaxed);
+                break;
+            };
+            let slice_us = (rem.as_micros() as u64).clamp(1, 250);
+            self.wake_event.wait_high_res_us(slice_us);
+            self.value_waiting.store(false, Relaxed);
+            if self.asked_gen.load(Acquire) != seen_asked
+                || Self::poll_value_waits(value_waits, &mut checked_line_gen)
+            {
+                break;
+            }
+        }
+        (self.lock(), true)
     }
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        let mut spun_value = false;
+        let mut last_asked_served = (u64::MAX, u64::MAX);
+        let mut seen: Vec<usize> = Vec::new();
+        let mut seen_q: Vec<usize> = Vec::new();
+        let mut value_waits: Vec<W::Ask> = Vec::new();
+        let mut list_asks: Vec<W::Ask> = Vec::new();
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
@@ -461,7 +715,7 @@ impl<W: Work> Lane<W> {
                 // entries, lists being translated before a fence, before a
                 // value in memory, before the rest.
                 let standing = (state.asked == state.served).then(|| {
-                    let mut seen: Vec<usize> = Vec::new();
+                    seen.clear();
                     let mut why = if state.items.is_empty() { STOOD_EMPTY } else { STOOD_OTHER };
                     for e in &state.items {
                         if !seen.contains(&e.queue) {
@@ -471,18 +725,36 @@ impl<W: Work> Lane<W> {
                     }
                     (why, Instant::now())
                 });
-                let mut spun_value = false;
                 while state.asked == state.served {
+                    if (state.asked, state.served) != last_asked_served {
+                        last_asked_served = (state.asked, state.served);
+                        spun_value = false;
+                    }
                     if state.items.is_empty() {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::diag_state::set_submit(crate::diag_state::SubmitState::IdleEmpty);
+                            if WATCH_ACTIVE.load(Relaxed) && STOOD_EMPTY_SINCE_US.load(Relaxed) == 0
+                            {
+                                let _ = STOOD_EMPTY_SINCE_US.compare_exchange(
+                                    0,
+                                    watch_now_us(),
+                                    Relaxed,
+                                    Relaxed,
+                                );
+                            }
+                        }
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
+                        #[cfg(feature = "diagnostics")]
+                        clear_stood_empty();
                         // When standing on a CPU-written memory value wait, do
-                        // a brief bounded spin/yield (<= 150 us) with the lane
-                        // lock released to avoid Windows 1 ms timer overshoot
-                        // before falling back to `wait_timeout(1ms)`.
+                        // a brief bounded spin (<= 16 us) with the lane lock
+                        // released to avoid Windows 1 ms timer overshoot
+                        // before falling back to wakeable waits / `wait_timeout(1ms)`.
                         if !spun_value {
-                            let mut seen_q: Vec<usize> = Vec::new();
-                            let mut value_waits: Vec<W::Ask> = Vec::new();
+                            seen_q.clear();
+                            value_waits.clear();
                             for e in &state.items {
                                 if !seen_q.contains(&e.queue) {
                                     seen_q.push(e.queue);
@@ -495,62 +767,12 @@ impl<W: Work> Lane<W> {
                             }
                             if !value_waits.is_empty() {
                                 spun_value = true;
-                                let seen_asked = state.asked;
-                                drop(state);
-                                let spin_start = Instant::now();
-                                let mut met = false;
-                                while spin_start.elapsed() < Duration::from_micros(150) {
-                                    if self.asked_gen.load(Acquire) != seen_asked
-                                        || value_waits.iter().any(|ask| W::met(ask))
-                                    {
-                                        met = true;
-                                        break;
-                                    }
-                                    if spin_start.elapsed() < Duration::from_micros(30) {
-                                        for _ in 0..16 {
-                                            std::hint::spin_loop();
-                                        }
-                                    } else {
-                                        std::thread::yield_now();
-                                    }
-                                }
-                                state = self.lock();
-                                if met || state.asked != state.served {
+                                let (back, done) = self.wait_stood_value(state, &value_waits);
+                                state = back;
+                                if done {
                                     break;
                                 }
-                                if state.items.is_empty() {
-                                    continue;
-                                }
-                                // Still waiting on a CPU-written memory value: poll
-                                // up to 1 ms in <= 250 us wakeable high-res timer
-                                // slices (`WaitForMultipleObjects([wake_event, timer])`)
-                                // so `push`/`wake`/`drain` breaks out immediately
-                                // instead of overshooting up to 250 us or 1-2 ms.
-                                drop(state);
-                                let deadline = Instant::now() + Duration::from_millis(1);
-                                loop {
-                                    self.value_waiting.store(true, SeqCst);
-                                    if self.asked_gen.load(SeqCst) != seen_asked
-                                        || value_waits.iter().any(|ask| W::met(ask))
-                                    {
-                                        self.value_waiting.store(false, Relaxed);
-                                        break;
-                                    }
-                                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                                        self.value_waiting.store(false, Relaxed);
-                                        break;
-                                    };
-                                    let slice_us = (rem.as_micros() as u64).clamp(1, 250);
-                                    self.wake_event.wait_high_res_us(slice_us);
-                                    self.value_waiting.store(false, Relaxed);
-                                    if self.asked_gen.load(Acquire) != seen_asked
-                                        || value_waits.iter().any(|ask| W::met(ask))
-                                    {
-                                        break;
-                                    }
-                                }
-                                state = self.lock();
-                                break;
+                                continue;
                             }
                         }
                         // When standing on untranslated lists (`STOOD_LISTS`),
@@ -558,22 +780,23 @@ impl<W: Work> Lane<W> {
                         // that actually blocks a queue head (avoiding pulling
                         // an unrelated later list while the blocking head is
                         // finishing on a `victory-thin` worker).
-                        let list_asks = {
-                            let mut seen_q: Vec<usize> = Vec::new();
-                            let mut asks: Vec<W::Ask> = Vec::new();
-                            for e in &state.items {
-                                if !seen_q.contains(&e.queue) {
-                                    seen_q.push(e.queue);
-                                    if e.what.stands() == STOOD_LISTS
-                                        && let Some(ask) = e.what.ask()
-                                    {
-                                        asks.push(ask);
-                                    }
+                        seen_q.clear();
+                        list_asks.clear();
+                        for e in &state.items {
+                            if !seen_q.contains(&e.queue) {
+                                seen_q.push(e.queue);
+                                if e.what.stands() == STOOD_LISTS
+                                    && let Some(ask) = e.what.ask()
+                                {
+                                    list_asks.push(ask);
                                 }
                             }
-                            asks
-                        };
+                        }
+                        #[cfg(windows)]
+                        let _submit_wait = (!list_asks.is_empty()).then(crate::list::thin::SubmitWaitGuard::new);
                         if !list_asks.is_empty() {
+                            #[cfg(feature = "diagnostics")]
+                            crate::diag_state::set_submit(crate::diag_state::SubmitState::HelpLists);
                             let seen_asked = state.asked;
                             drop(state);
                             let helped =
@@ -588,6 +811,8 @@ impl<W: Work> Lane<W> {
                         }
                         // It stands at something the CPU may write without
                         // a call of ours.
+                        #[cfg(feature = "diagnostics")]
+                        crate::diag_state::set_submit(crate::diag_state::SubmitState::WaitWork);
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
@@ -596,10 +821,15 @@ impl<W: Work> Lane<W> {
                         }
                     }
                 }
+                #[cfg(feature = "diagnostics")]
+                {
+                    clear_stood_empty();
+                    crate::diag_state::set_submit(crate::diag_state::SubmitState::Look);
+                }
                 if let Some((why, since)) = standing {
                     let us = since.elapsed().as_micros() as u64;
                     STOOD[why].fetch_add(us, Relaxed);
-                    if why < 2 {
+                    if why < STOOD_TOTAL.len() {
                         STOOD_TOTAL[why].fetch_add(us, Relaxed);
                     }
                 }
@@ -608,8 +838,11 @@ impl<W: Work> Lane<W> {
             self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
+            let wake = state.moved_waiters > 0;
             drop(state);
-            self.moved.notify_all();
+            if wake {
+                self.moved.notify_all();
+            }
         }
     }
 
@@ -624,6 +857,8 @@ impl<W: Work> Lane<W> {
         let parts = entry.what.unfold();
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
+        #[cfg(feature = "diagnostics")]
+        crate::diag_state::set_lane_counts(state.presents, state.runs);
         for (i, what) in parts.into_iter().enumerate() {
             state.items.insert(at + i, Entry { number, queue, what, mark });
         }
@@ -909,8 +1144,11 @@ impl<W: Work> Lane<W> {
             state.running = None;
             let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
             Self::unfold(&mut state, at, entry);
+            let wake = state.moved_waiters > 0;
             drop(state);
-            self.moved.notify_all();
+            if wake {
+                self.moved.notify_all();
+            }
             return true;
         }
         // What follows it in its queue, if that can go with it. (Nobody else
@@ -1014,14 +1252,25 @@ impl<W: Work> Lane<W> {
             }
             entry.what.marked(mark.max(floor));
         }
+        #[cfg(feature = "diagnostics")]
+        crate::diag_state::set_submit(crate::diag_state::SubmitState::JobGo);
         entry.what.go(forced);
         {
             let mut state = self.lock();
             state.running = None;
             state.presents -= usize::from(shows);
             state.runs -= runs;
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::diag_state::set_lane_counts(state.presents, state.runs);
+                crate::diag_state::set_submit(crate::diag_state::SubmitState::Look);
+            }
+            let wake = state.moved_waiters > 0;
+            drop(state);
+            if wake {
+                self.moved.notify_all();
+            }
         }
-        self.moved.notify_all();
         true
     }
 }
@@ -1243,6 +1492,14 @@ impl Work for Job {
         }
     }
 
+    fn met_fast(ask: &Ask) -> bool {
+        match ask {
+            Ask::Wait(fence, value) => crate::fence::completed(fence.as_this()) >= *value,
+            Ask::Value(wait) => wait.met(),
+            Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
+        }
+    }
+
     fn shows(&self) -> bool {
         matches!(self, Job::Present(..))
     }
@@ -1437,7 +1694,7 @@ impl Work for Job {
     }
 
     fn go(self, forced: bool) {
-        let began = Instant::now();
+        let began = victory_core::logging::stats_enabled().then(Instant::now);
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
@@ -1500,7 +1757,9 @@ impl Work for Job {
         }
         // (The mark was this submission's alone.)
         crate::port_journal::set_mark(0);
-        STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        if let Some(began) = began {
+            STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        }
     }
 }
 
@@ -2678,6 +2937,109 @@ mod fence_retention {
         assert!(
             elapsed < Duration::from_millis(60),
             "WakeEvent failed to interrupt high-res wait early (elapsed {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn stood_value_spin_uses_met_fast_unless_line_write_gen_advances() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        static MET_CALLS: AtomicU32 = AtomicU32::new(0);
+        static MET_FAST_CALLS: AtomicU32 = AtomicU32::new(0);
+        static READY_FLAG: AtomicBool = AtomicBool::new(false);
+
+        enum SpinJob {
+            WaitVal,
+        }
+        impl Work for SpinJob {
+            type Ask = ();
+            fn ask(&self) -> Option<()> {
+                Some(())
+            }
+            fn met(_: &()) -> bool {
+                MET_CALLS.fetch_add(1, Ordering::Relaxed);
+                READY_FLAG.load(Ordering::Acquire)
+            }
+            fn met_fast(_: &()) -> bool {
+                MET_FAST_CALLS.fetch_add(1, Ordering::Relaxed);
+                READY_FLAG.load(Ordering::Acquire)
+            }
+            fn stands(&self) -> usize {
+                STOOD_VALUE
+            }
+            fn shows(&self) -> bool {
+                false
+            }
+            fn runs(&self) -> bool {
+                false
+            }
+            fn go(self, _: bool) {}
+        }
+
+        // Part A (deterministic): `poll_value_waits` calls `met` once on initial
+        // `None`, uses `met_fast` across unchanged generations, re-runs `met`
+        // once after `bump_line_write_gen()`, and returns to `met_fast` after.
+        MET_CALLS.store(0, Ordering::Relaxed);
+        MET_FAST_CALLS.store(0, Ordering::Relaxed);
+        READY_FLAG.store(false, Ordering::Release);
+        let mut checked = None;
+        assert!(!Lane::<SpinJob>::poll_value_waits(&[()], &mut checked));
+        assert_eq!(MET_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(MET_FAST_CALLS.load(Ordering::Relaxed), 0);
+        for _ in 0..10 {
+            assert!(!Lane::<SpinJob>::poll_value_waits(&[()], &mut checked));
+        }
+        assert_eq!(MET_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(MET_FAST_CALLS.load(Ordering::Relaxed), 10);
+        crate::host::bump_line_write_gen();
+        assert!(!Lane::<SpinJob>::poll_value_waits(&[()], &mut checked));
+        assert_eq!(MET_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(MET_FAST_CALLS.load(Ordering::Relaxed), 10);
+        assert!(!Lane::<SpinJob>::poll_value_waits(&[()], &mut checked));
+        assert_eq!(MET_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(MET_FAST_CALLS.load(Ordering::Relaxed), 11);
+
+        // Part B (live `wait_stood_value` thread): spins via `met_fast`, then
+        // re-evaluates `met` when `line_write_gen` advances.
+        MET_CALLS.store(0, Ordering::Relaxed);
+        MET_FAST_CALLS.store(0, Ordering::Relaxed);
+        READY_FLAG.store(false, Ordering::Release);
+
+        let lane = std::sync::Arc::new(Lane::<SpinJob>::new());
+        let lane_bg = lane.clone();
+        lane.push(1, [SpinJob::WaitVal]);
+        {
+            let mut st = lane.lock();
+            st.served = st.asked;
+        }
+        let t = std::thread::spawn(move || {
+            let mut st = lane_bg.lock();
+            while !READY_FLAG.load(Ordering::Acquire) {
+                let (back, _) = lane_bg.wait_stood_value(st, &[()]);
+                st = back;
+            }
+        });
+
+        let started = Instant::now();
+        while MET_FAST_CALLS.load(Ordering::Relaxed) < 5 && started.elapsed() < Duration::from_millis(200) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let fast_before_gen = MET_FAST_CALLS.load(Ordering::Relaxed);
+        let met_before_gen = MET_CALLS.load(Ordering::Relaxed);
+        assert!(fast_before_gen >= 5, "expected met_fast polls, got {fast_before_gen}");
+
+        // Bumping line_write_gen must cause `met` to run again on the next poll.
+        crate::host::bump_line_write_gen();
+        let gen_wait = Instant::now();
+        while MET_CALLS.load(Ordering::Relaxed) <= met_before_gen && gen_wait.elapsed() < Duration::from_millis(50) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let met_after_gen = MET_CALLS.load(Ordering::Relaxed);
+        READY_FLAG.store(true, Ordering::Release);
+        lane.wake();
+        t.join().unwrap();
+        assert!(
+            met_after_gen > met_before_gen,
+            "expected met re-evaluation after line_write_gen advance (before={met_before_gen}, after={met_after_gen})"
         );
     }
 }

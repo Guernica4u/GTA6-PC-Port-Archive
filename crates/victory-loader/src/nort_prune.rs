@@ -52,6 +52,10 @@ const NOP5: &[u8] = &[0x90, 0x90, 0x90, 0x90, 0x90];
 /// `ResourceBarrier` full-pipe drains and command-list opens).
 const RET1: &[u8] = &[0xC3];
 
+/// 3-byte `xor eax, eax; ret` — returns `false`/`0` immediately from an
+/// RT-gated helper whose side effects must not run when NoRT mode is active.
+const XOR_EAX_RET: &[u8] = &[0x31, 0xC0, 0xC3];
+
 /// Safe Tier 2 sites (15 total): zero-hit RT material-bin loops, WRC P1/P2/P3
 /// RT pipelines, and `deferred_tiled` RT → non-RT gather switch.
 const TIER2_SITES: &[Site] = &[
@@ -544,6 +548,26 @@ const TIER4_SITES: &[Site] = &[
         patch_at: 0x4fd8c5c,
         replacement: XOR_EAX_NOP3,
     },
+    Site {
+        what: "rtdirectionalshadows (tier4): sub_145374FF0 return 0 (skip 5x BVH RT shadow traces + half-res depth copy; keep raster/screen-space cascade shadows)",
+        verify_at: 0x5374ff0,
+        expected: &[
+            0x48, 0x83, 0xEC, 0x28, 0xF6, 0xC1, 0x01, 0x75, 0x1B, 0xE8, 0x62, 0xF1, 0xDD, 0xFF,
+            0x89, 0xC1,
+        ],
+        patch_at: 0x5374ff0,
+        replacement: XOR_EAX_RET,
+    },
+    Site {
+        what: "rtdirectionalshadows (tier4): sub_1406B6EB0 skip RT directional shadow prep",
+        verify_at: 0x6b6ec1,
+        expected: &[
+            0x89, 0xC1, 0xE8, 0x88, 0x16, 0x92, 0x04, 0x31, 0xFF, 0x84, 0xC0, 0x74, 0x15, 0x31,
+            0xC9, 0xE8,
+        ],
+        patch_at: 0x6b6ec3,
+        replacement: XOR_EAX_NOP3,
+    },
 ];
 
 /// Pruning tier parsed from `VICTORY_NORT_PRUNE`.
@@ -728,9 +752,9 @@ mod tests {
                     "unexpected NOP5 CALL target {target:#x} in {}",
                     site.what
                 );
-            } else if site.replacement == RET1 {
-                assert_eq!(site.patch_at, site.verify_at, "RET1 must patch function entry in {}", site.what);
-                assert!(site.expected.len() >= 16, "RET1 verify window too short in {}", site.what);
+            } else if site.replacement == RET1 || site.replacement == XOR_EAX_RET {
+                assert_eq!(site.patch_at, site.verify_at, "entry patch must patch function entry in {}", site.what);
+                assert!(site.expected.len() >= 16, "entry patch verify window too short in {}", site.what);
             } else if site.replacement.len() == 5 && site.replacement[0] == 0xE9 {
                 const KNOWN_EPILOGUES: [i64; 2] = [0xfe5580, 0x2490840];
                 let disp = i32::from_le_bytes(site.replacement[1..5].try_into().unwrap());

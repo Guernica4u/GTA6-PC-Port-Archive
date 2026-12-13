@@ -3374,11 +3374,16 @@ float raymiss_hi3(uint2 gtid) {
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
 void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    // Bijective 2x2 quad-swizzled coordinates inside the 8x8 tile: consecutive
+    // 4-lane quads map to exact 2x2 pixel blocks for 3 distinct neighbor reads.
+    uint qid = gi >> 2u;
+    uint2 gxy = uint2(((qid & 3u) << 1u) | (gi & 1u), ((qid >> 2u) << 1u) | ((gi >> 1u) & 1u));
+    int2 tile_p0 = int2(WaveReadLaneFirst(gid.x), WaveReadLaneFirst(gid.y)) * 8;
     float2 size = float2(width, height);
     int2 lim = int2(max(width, 1u) - 1u, max(height, 1u) - 1u);
-    int2 p = int2(at.xy);
+    int2 p = tile_p0 + int2(gxy);
     int2 p_clamped = clamp(p, int2(0, 0), lim);
-    bool in_bounds = at.x < width && at.y < height;
+    bool in_bounds = uint(p.x) < width && uint(p.y) < height;
     uint packed = in_bounds ? ray_meta.Load(int3(p, 0)) : 0x20000000u;
     bool miss_px = in_bounds && (packed >> 30u) != 1u && (packed & 0x20000000u) == 0u;
     float z = miss_px ? depth.Load(int3(p_clamped, 0)) : 1000.0;
@@ -3456,7 +3461,6 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
     bool raw_bad = garbage_refl(raw_was);
     float raw_e = raw_bad ? 0.0 : energy(raw_was);
 
-    int2 tile_p0 = int2(WaveReadLaneFirst(gid.x), WaveReadLaneFirst(gid.y)) * 8;
     int2 tile_p1 = min(tile_p0 + 7, lim);
     float2 g_lo = (float2(tile_p0) + 0.5) / size * float2(PX, PY) - 0.7501;
     float2 g_hi = (float2(tile_p1) + 0.5) / size * float2(PX, PY) - 0.2499;
@@ -3518,8 +3522,7 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
         }
     }
 
-    uint center_s = (gtid.y + 1u) * 10u + (gtid.x + 1u);
-    bool is_perim = (gtid.x == 0u || gtid.x == 7u || gtid.y == 0u || gtid.y == 7u);
+    uint center_s = (gxy.y + 1u) * 10u + (gxy.x + 1u);
 
     if (fast_ext_tile) {
         // Exact tile-wide fast-ext / outdoor-glass early-out: skips `decode_view288`,
@@ -3528,9 +3531,9 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
         float f_add = is_glass ? lerp(0.16, 0.035, glass_interior) : 0.16;
         bool need_r_hi3 = WaveActiveAnyTrue(active && raw_e > f_add);
         if (need_r_hi3) {
-            float r_min = wave64_min_all(raw_e);
-            float r_cap_tile = min(f_mul * r_min + f_add, rfirefly_cap) * 0.999;
-            need_r_hi3 = WaveActiveAnyTrue(active && raw_e > max(f_add, r_cap_tile));
+            float r_qlo = min(QuadReadAcrossX(raw_e), min(QuadReadAcrossY(raw_e), QuadReadAcrossDiagonal(raw_e)));
+            float r_cap_q = min(f_mul * r_qlo + f_add, rfirefly_cap) * 0.999;
+            need_r_hi3 = WaveActiveAnyTrue(active && raw_e > max(f_add, r_cap_q));
         }
         if (!need_r_hi3) {
             if (active && raw_bad) {
@@ -3547,20 +3550,30 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
         float r_hi3 = 0.0;
         bool r_chk = false;
         if (active && raw_e > f_add) {
-            r_hi3 = raymiss_hi3(gtid.xy);
+            r_hi3 = raymiss_hi3(gxy);
             float r_cap_lo = min(f_mul * r_hi3 + f_add, rfirefly_cap) * 0.999;
             r_chk = raw_e > r_cap_lo;
         }
-        if (WaveActiveAnyTrue(r_chk && is_perim)) {
+        uint r_em = (WaveActiveAnyTrue(r_chk && gxy.y == 0u) ? 1u : 0u)
+            | (WaveActiveAnyTrue(r_chk && gxy.y == 7u) ? 2u : 0u)
+            | (WaveActiveAnyTrue(r_chk && gxy.x == 0u) ? 4u : 0u)
+            | (WaveActiveAnyTrue(r_chk && gxy.x == 7u) ? 8u : 0u);
+        if (r_em != 0u) {
             if (gi < 36u) {
                 uint2 hxy = HALO_XY[gi];
-                int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
-                float3 rc = ray_out[tp];
-                gs_rluma[hxy.y * 10u + hxy.x] = garbage_refl(rc) ? 0.0 : energy(rc);
+                uint hm = (hxy.y == 0u ? 1u : 0u)
+                    | (hxy.y == 9u ? 2u : 0u)
+                    | (hxy.x == 0u ? 4u : 0u)
+                    | (hxy.x == 9u ? 8u : 0u);
+                if ((r_em & hm) != 0u) {
+                    int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
+                    float3 rc = ray_out[tp];
+                    gs_rluma[hxy.y * 10u + hxy.x] = garbage_refl(rc) ? 0.0 : energy(rc);
+                }
             }
             GroupMemoryBarrier();
             if (r_chk) {
-                r_hi3 = raymiss_hi3(gtid.xy);
+                r_hi3 = raymiss_hi3(gxy);
             }
         }
         if (active) {
@@ -3614,9 +3627,9 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
     bool r_hi3_valid = false;
     bool need_r_hi3_int = WaveActiveAnyTrue(active && raw_e > 0.035);
     if (need_r_hi3_int) {
-        float r_min_int = wave64_min_all(raw_e);
-        float r_cap_tile_int = min(2.2 * r_min_int + 0.035, rfirefly_cap) * 0.999;
-        need_r_hi3_int = WaveActiveAnyTrue(active && raw_e > max(0.035, r_cap_tile_int));
+        float r_qlo_int = min(QuadReadAcrossX(raw_e), min(QuadReadAcrossY(raw_e), QuadReadAcrossDiagonal(raw_e)));
+        float r_cap_q_int = min(2.2 * r_qlo_int + 0.035, rfirefly_cap) * 0.999;
+        need_r_hi3_int = WaveActiveAnyTrue(active && raw_e > max(0.035, r_cap_q_int));
     }
     if (need_r_hi3_int) {
         gs_rluma[center_s] = raw_e;
@@ -3627,21 +3640,31 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
         GroupMemoryBarrier();
         bool r_chk_int = false;
         if (active && raw_e > 0.035) {
-            r_hi3_val = raymiss_hi3(gtid.xy);
+            r_hi3_val = raymiss_hi3(gxy);
             r_hi3_valid = true;
             float r_cap_lo = min(2.2 * r_hi3_val + 0.035, rfirefly_cap) * 0.999;
             r_chk_int = raw_e > r_cap_lo;
         }
-        if (WaveActiveAnyTrue(r_chk_int && is_perim)) {
+        uint r_em_int = (WaveActiveAnyTrue(r_chk_int && gxy.y == 0u) ? 1u : 0u)
+            | (WaveActiveAnyTrue(r_chk_int && gxy.y == 7u) ? 2u : 0u)
+            | (WaveActiveAnyTrue(r_chk_int && gxy.x == 0u) ? 4u : 0u)
+            | (WaveActiveAnyTrue(r_chk_int && gxy.x == 7u) ? 8u : 0u);
+        if (r_em_int != 0u) {
             if (gi < 36u) {
                 uint2 hxy = HALO_XY[gi];
-                int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
-                float3 rc = ray_out[tp];
-                gs_rluma[hxy.y * 10u + hxy.x] = garbage_refl(rc) ? 0.0 : energy(rc);
+                uint hm = (hxy.y == 0u ? 1u : 0u)
+                    | (hxy.y == 9u ? 2u : 0u)
+                    | (hxy.x == 0u ? 4u : 0u)
+                    | (hxy.x == 9u ? 8u : 0u);
+                if ((r_em_int & hm) != 0u) {
+                    int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
+                    float3 rc = ray_out[tp];
+                    gs_rluma[hxy.y * 10u + hxy.x] = garbage_refl(rc) ? 0.0 : energy(rc);
+                }
             }
             GroupMemoryBarrier();
             if (r_chk_int) {
-                r_hi3_val = raymiss_hi3(gtid.xy);
+                r_hi3_val = raymiss_hi3(gxy);
             }
         }
     }
@@ -4098,6 +4121,11 @@ void around_mirror(int2 p, float2 size, int2 dsize, bool is_glass, bool use_ch1,
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
 void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    // Bijective 2x2 quad-swizzled coordinates inside the 8x8 tile: consecutive
+    // 4-lane quads map to exact 2x2 pixel blocks for 3 distinct neighbor reads.
+    uint qid = gi >> 2u;
+    uint2 gxy = uint2(((qid & 3u) << 1u) | (gi & 1u), ((qid >> 2u) << 1u) | ((gi >> 1u) & 1u));
+    int2 tile_p0 = int2(WaveReadLaneFirst(gid.x), WaveReadLaneFirst(gid.y)) * 8;
     uint dw, dh;
     depth_tex.GetDimensions(dw, dh);
     int2 dsize = int2(max(dw, 1u), max(dh, 1u));
@@ -4107,9 +4135,9 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
 
     float2 size = float2(width, height);
     int2 lim = int2(max(width, 1u) - 1u, max(height, 1u) - 1u);
-    int2 p = int2(at.xy);
+    int2 p = tile_p0 + int2(gxy);
     int2 p_clamped = clamp(p, int2(0, 0), lim);
-    bool in_bounds = at.x < width && at.y < height;
+    bool in_bounds = uint(p.x) < width && uint(p.y) < height;
     float cz = in_bounds ? seen_mirror_z(p, size, dsize, is_glass, use_ch1) : 1000.0;
     bool active = in_bounds && cz <= 900.0;
     // Zero-LDS, zero-UAV sky/empty early-exit BEFORE loading bands, metadata, or light.
@@ -4201,7 +4229,6 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         raw_e = raw_bad ? 0.0 : energy(rw);
     }
 
-    int2 tile_p0 = int2(WaveReadLaneFirst(gid.x), WaveReadLaneFirst(gid.y)) * 8;
     int2 tile_p1 = min(tile_p0 + 7, lim);
     float2 g_lo = (float2(tile_p0) + 0.5) / size * float2(PX, PY) - 0.7501;
     float2 g_hi = (float2(tile_p1) + 0.5) / size * float2(PX, PY) - 0.2499;
@@ -4277,9 +4304,9 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         float f_add = is_glass ? lerp(0.16, 0.035, glass_interior) : 0.16;
         bool need_m_hi3 = WaveActiveAnyTrue(active && raw_e > f_add);
         if (need_m_hi3) {
-            float m_min = wave64_min_all(raw_e);
-            float m_cap_tile = min(f_mul * m_min + f_add, mfirefly_cap) * 0.999;
-            need_m_hi3 = WaveActiveAnyTrue(active && raw_e > max(f_add, m_cap_tile));
+            float m_qlo = min(QuadReadAcrossX(raw_e), min(QuadReadAcrossY(raw_e), QuadReadAcrossDiagonal(raw_e)));
+            float m_cap_q = min(f_mul * m_qlo + f_add, mfirefly_cap) * 0.999;
+            need_m_hi3 = WaveActiveAnyTrue(active && raw_e > max(f_add, m_cap_q));
         }
         if (!need_m_hi3) {
             if (active && raw_bad) {
@@ -4287,7 +4314,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
             }
             return;
         }
-        gs_mluma[(gtid.y + 1u) * 10u + (gtid.x + 1u)] = raw_e;
+        gs_mluma[(gxy.y + 1u) * 10u + (gxy.x + 1u)] = raw_e;
         if (gi < 36u) {
             uint2 hxy = HALO_XY[gi];
             gs_mluma[hxy.y * 10u + hxy.x] = 0.0;
@@ -4296,20 +4323,30 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         float m_hi3 = 0.0;
         bool m_chk = false;
         if (active && raw_e > f_add) {
-            m_hi3 = mirror_hi3(gtid.xy);
+            m_hi3 = mirror_hi3(gxy);
             float m_cap_lo = min(f_mul * m_hi3 + f_add, mfirefly_cap) * 0.999;
             m_chk = raw_e > m_cap_lo;
         }
-        if (WaveActiveAnyTrue(m_chk && (gtid.x == 0u || gtid.x == 7u || gtid.y == 0u || gtid.y == 7u))) {
+        uint m_em = (WaveActiveAnyTrue(m_chk && gxy.y == 0u) ? 1u : 0u)
+            | (WaveActiveAnyTrue(m_chk && gxy.y == 7u) ? 2u : 0u)
+            | (WaveActiveAnyTrue(m_chk && gxy.x == 0u) ? 4u : 0u)
+            | (WaveActiveAnyTrue(m_chk && gxy.x == 7u) ? 8u : 0u);
+        if (m_em != 0u) {
             if (gi < 36u) {
                 uint2 hxy = HALO_XY[gi];
-                int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
-                float3 mc = unpack(light[tp]);
-                gs_mluma[hxy.y * 10u + hxy.x] = garbage_refl_r9(mc) ? 0.0 : energy(mc);
+                uint hm = (hxy.y == 0u ? 1u : 0u)
+                    | (hxy.y == 9u ? 2u : 0u)
+                    | (hxy.x == 0u ? 4u : 0u)
+                    | (hxy.x == 9u ? 8u : 0u);
+                if ((m_em & hm) != 0u) {
+                    int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
+                    float3 mc = unpack(light[tp]);
+                    gs_mluma[hxy.y * 10u + hxy.x] = garbage_refl_r9(mc) ? 0.0 : energy(mc);
+                }
             }
             GroupMemoryBarrier();
             if (m_chk) {
-                m_hi3 = mirror_hi3(gtid.xy);
+                m_hi3 = mirror_hi3(gxy);
             }
         }
         if (active) {
@@ -4361,12 +4398,12 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     bool m_hi3_valid = false;
     bool need_m_hi3_int = WaveActiveAnyTrue(active && raw_e > 0.035);
     if (need_m_hi3_int) {
-        float m_min_int = wave64_min_all(raw_e);
-        float m_cap_tile_int = min(2.2 * m_min_int + 0.035, mfirefly_cap) * 0.999;
-        need_m_hi3_int = WaveActiveAnyTrue(active && raw_e > max(0.035, m_cap_tile_int));
+        float m_qlo_int = min(QuadReadAcrossX(raw_e), min(QuadReadAcrossY(raw_e), QuadReadAcrossDiagonal(raw_e)));
+        float m_cap_q_int = min(2.2 * m_qlo_int + 0.035, mfirefly_cap) * 0.999;
+        need_m_hi3_int = WaveActiveAnyTrue(active && raw_e > max(0.035, m_cap_q_int));
     }
     if (need_m_hi3_int) {
-        gs_mluma[(gtid.y + 1u) * 10u + (gtid.x + 1u)] = raw_e;
+        gs_mluma[(gxy.y + 1u) * 10u + (gxy.x + 1u)] = raw_e;
         if (gi < 36u) {
             uint2 hxy = HALO_XY[gi];
             gs_mluma[hxy.y * 10u + hxy.x] = 0.0;
@@ -4374,21 +4411,31 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         GroupMemoryBarrier();
         bool m_chk_int = false;
         if (active && raw_e > 0.035) {
-            m_hi3_val = mirror_hi3(gtid.xy);
+            m_hi3_val = mirror_hi3(gxy);
             m_hi3_valid = true;
             float m_cap_lo = min(2.2 * m_hi3_val + 0.035, mfirefly_cap) * 0.999;
             m_chk_int = raw_e > m_cap_lo;
         }
-        if (WaveActiveAnyTrue(m_chk_int && (gtid.x == 0u || gtid.x == 7u || gtid.y == 0u || gtid.y == 7u))) {
+        uint m_em_int = (WaveActiveAnyTrue(m_chk_int && gxy.y == 0u) ? 1u : 0u)
+            | (WaveActiveAnyTrue(m_chk_int && gxy.y == 7u) ? 2u : 0u)
+            | (WaveActiveAnyTrue(m_chk_int && gxy.x == 0u) ? 4u : 0u)
+            | (WaveActiveAnyTrue(m_chk_int && gxy.x == 7u) ? 8u : 0u);
+        if (m_em_int != 0u) {
             if (gi < 36u) {
                 uint2 hxy = HALO_XY[gi];
-                int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
-                float3 mc = unpack(light[tp]);
-                gs_mluma[hxy.y * 10u + hxy.x] = garbage_refl_r9(mc) ? 0.0 : energy(mc);
+                uint hm = (hxy.y == 0u ? 1u : 0u)
+                    | (hxy.y == 9u ? 2u : 0u)
+                    | (hxy.x == 0u ? 4u : 0u)
+                    | (hxy.x == 9u ? 8u : 0u);
+                if ((m_em_int & hm) != 0u) {
+                    int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
+                    float3 mc = unpack(light[tp]);
+                    gs_mluma[hxy.y * 10u + hxy.x] = garbage_refl_r9(mc) ? 0.0 : energy(mc);
+                }
             }
             GroupMemoryBarrier();
             if (m_chk_int) {
-                m_hi3_val = mirror_hi3(gtid.xy);
+                m_hi3_val = mirror_hi3(gxy);
             }
         }
     }

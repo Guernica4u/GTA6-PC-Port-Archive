@@ -165,10 +165,25 @@ pub extern "win64" fn recomp_lookup_shader_param(
     if count == 0 {
         return 0;
     }
-    let needle = key & 0x3fff_ffff;
+    let needle_shifted = key << 2;
     // SAFETY: `array` holds `count` valid double-indirected parameter tables.
     unsafe {
-        for i in 0..usize::from(count) {
+        let n_entries = usize::from(count);
+        for i in 0..n_entries {
+            #[cfg(target_arch = "x86_64")]
+            if i + 1 < n_entries {
+                let next_slot = *array.add(i + 1);
+                if !next_slot.is_null() {
+                    core::arch::x86_64::_mm_prefetch(next_slot.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+                    let next_obj = *next_slot;
+                    if !next_obj.is_null() {
+                        core::arch::x86_64::_mm_prefetch(
+                            next_obj.add(0xc98).cast::<i8>(),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
+            }
             let obj = *(*array.add(i));
             let table = (obj.add(0xc98) as *const *const u8).read().add(8);
             let n = table.add(3).read() as usize;
@@ -179,8 +194,8 @@ pub extern "win64" fn recomp_lookup_shader_param(
             let pairs = table.add(off) as *const u32;
             for j in 0..n {
                 let packed = pairs.add(j * 2).read();
-                if (packed >> 2) == needle {
-                    if (packed & 3) == 0 && pairs.add(j * 2 + 1).read() != u32::MAX {
+                if (packed & !3u32) == needle_shifted {
+                    if packed == needle_shifted && pairs.add(j * 2 + 1).read() != u32::MAX {
                         return 1;
                     }
                     break;
@@ -191,22 +206,17 @@ pub extern "win64" fn recomp_lookup_shader_param(
     0
 }
 
-/// Replaces `FUN_140047dc0`: open-addressed power-of-two `u32 -> u32` lookup
-/// with direct-index / single-element fast paths when `[map + 0x1c] == 0`.
-pub extern "win64" fn recomp_open_hash_lookup_u32(
-    map: *const u8,
-    key: u32,
-    out_val: *mut u32,
-) -> u8 {
-    // SAFETY: `map` and `out_val` follow the title's `FUN_140047dc0` contract.
+#[inline(always)]
+unsafe fn open_hash_lookup_u32_inner(map: *const u8, key: u32) -> Option<u32> {
+    // SAFETY: `map` follows the title's `FUN_140047dc0` contract.
     unsafe {
         if (map.add(0x1c) as *const u32).read() != 0 {
             if key == u32::MAX {
-                return 0;
+                return None;
             }
             let cap = (map.add(0x18) as *const u32).read();
             if cap == 0 {
-                return 0;
+                return None;
             }
             let mask = cap.wrapping_sub(1);
             let entries = (map.add(0x20) as *const *const u32).read();
@@ -214,11 +224,10 @@ pub extern "win64" fn recomp_open_hash_lookup_u32(
             loop {
                 let k = entries.add((idx as usize) * 2).read();
                 if k == u32::MAX {
-                    return 0;
+                    return None;
                 }
                 if k == key {
-                    out_val.write(entries.add((idx as usize) * 2 + 1).read());
-                    return 1;
+                    return Some(entries.add((idx as usize) * 2 + 1).read());
                 }
                 idx = idx.wrapping_add(1) & mask;
             }
@@ -228,21 +237,35 @@ pub extern "win64" fn recomp_open_hash_lookup_u32(
         let count = (map.add(0x6c) as *const u16).read() as u32;
         if count == 1 {
             if key == 0 {
-                out_val.write(0);
-                return 1;
+                return Some(0);
             }
             let inner = (map.add(0x28) as *const *const u8).read();
             if (inner.add(0x1c) as *const u32).read() == key {
-                out_val.write(0);
-                return 1;
+                return Some(0);
             }
-            return 0;
+            return None;
         }
         if count > key {
-            out_val.write(key);
-            return 1;
+            return Some(key);
         }
-        0
+        None
+    }
+}
+
+/// Replaces `FUN_140047dc0`: open-addressed power-of-two `u32 -> u32` lookup
+/// with direct-index / single-element fast paths when `[map + 0x1c] == 0`.
+pub extern "win64" fn recomp_open_hash_lookup_u32(
+    map: *const u8,
+    key: u32,
+    out_val: *mut u32,
+) -> u8 {
+    // SAFETY: `map` and `out_val` follow the title's `FUN_140047dc0` contract.
+    match unsafe { open_hash_lookup_u32_inner(map, key) } {
+        Some(v) => {
+            unsafe { out_val.write(v) };
+            1
+        }
+        None => 0,
     }
 }
 
@@ -270,11 +293,16 @@ pub extern "win64" fn recomp_lookup_chained_map_u32(
     unsafe {
         let mut node = buckets.add(idx).read();
         while !node.is_null() {
+            let next = (node.add(8) as *const *const u8).read();
+            #[cfg(target_arch = "x86_64")]
+            if !next.is_null() {
+                core::arch::x86_64::_mm_prefetch(next.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+            }
             if (node as *const u32).read() == key {
                 let val = (node.add(4) as *const u32).read();
                 return if val == u32::MAX { default_val } else { val };
             }
-            node = (node.add(8) as *const *const u8).read();
+            node = next;
         }
     }
     default_val
@@ -338,10 +366,15 @@ pub extern "win64" fn recomp_lookup_global_chained_u64(key: u64) -> usize {
         let idx = fast_rem_u64_by_u32(key, n) as usize;
         let mut node = buckets.add(idx).read();
         while !node.is_null() {
+            let next = (node.add(0x10) as *const *const u8).read();
+            #[cfg(target_arch = "x86_64")]
+            if !next.is_null() {
+                core::arch::x86_64::_mm_prefetch(next.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+            }
             if (node as *const u64).read() == key {
                 return (node.add(8) as *const usize).read();
             }
-            node = (node.add(0x10) as *const *const u8).read();
+            node = next;
         }
         0
     }
@@ -363,10 +396,19 @@ pub extern "win64" fn recomp_find_key_in_chained_tables(
         }
         let tables = container.add(0x18) as *const *const u8;
         let mut acc = 0u32;
-        for i in 0..(count as usize) {
+        let n_tables = count as usize;
+        for i in 0..n_tables {
+            #[cfg(target_arch = "x86_64")]
+            if i + 1 < n_tables {
+                let next_tbl = tables.add(i + 1).read();
+                core::arch::x86_64::_mm_prefetch(next_tbl.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+                core::arch::x86_64::_mm_prefetch(
+                    next_tbl.add(0x6c).cast::<i8>(),
+                    core::arch::x86_64::_MM_HINT_T0,
+                );
+            }
             let tbl = tables.add(i).read();
-            let mut local = 0u32;
-            if recomp_open_hash_lookup_u32(tbl, key, &mut local) != 0 {
+            if let Some(local) = open_hash_lookup_u32_inner(tbl, key) {
                 out_idx.write(acc.wrapping_add(local));
                 return 1;
             }

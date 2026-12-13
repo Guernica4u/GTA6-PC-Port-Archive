@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{OnceLock, RwLock};
 
 /// The page of the runtime's table and of the guards (`crate::watch`).
-const PAGE: usize = 64 << 10;
+pub(crate) const PAGE: usize = 64 << 10;
 
 /// What the runtime gives: `read_write(title, host, len, write)` copies
 /// between title memory at `title` (within one page) and `host` through the
@@ -190,6 +190,72 @@ impl Bits {
         }
     }
 
+    fn clear_was_seq_cst(&self, page: usize) -> bool {
+        let word = page / 64;
+        let Some(piece) = self.piece(word, false) else {
+            return false;
+        };
+        let slot = &piece[word % WORDS];
+        let bit = 1u64 << (page % 64);
+        (slot.load(Ordering::SeqCst) & bit) != 0 && (slot.fetch_and(!bit, Ordering::SeqCst) & bit) != 0
+    }
+
+    fn clear_bit_release(&self, page: usize) -> bool {
+        let word = page / 64;
+        let Some(piece) = self.piece(word, false) else {
+            return false;
+        };
+        let slot = &piece[word % WORDS];
+        let bit = 1u64 << (page % 64);
+        if (slot.load(Ordering::Acquire) & bit) != 0 {
+            slot.fetch_and(!bit, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_sorted_pages(&self, pages: &[usize], on: bool) {
+        self.set_sorted_iter(pages.iter().copied(), on);
+    }
+
+    fn set_sorted_iter(&self, pages: impl Iterator<Item = usize>, on: bool) {
+        if self.set_sorted_iter_no_fence(pages, on) {
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+    }
+
+    fn set_sorted_iter_no_fence(&self, pages: impl Iterator<Item = usize>, on: bool) -> bool {
+        let mut pages = pages.peekable();
+        if pages.peek().is_none() {
+            return false;
+        }
+        let mut changed = false;
+        while let Some(first) = pages.next() {
+            let word = first / 64;
+            let mut mask = 1u64 << (first % 64);
+            while pages.peek().is_some_and(|&p| p / 64 == word) {
+                let p = pages.next().unwrap();
+                mask |= 1u64 << (p % 64);
+            }
+            if mask != 0
+                && let Some(piece) = self.piece(word, on)
+            {
+                let slot = &piece[word % WORDS];
+                if on {
+                    if (slot.load(Ordering::Acquire) & mask) != mask {
+                        slot.fetch_or(mask, Ordering::Release);
+                        changed = true;
+                    }
+                } else if (slot.load(Ordering::Acquire) & mask) != 0 {
+                    slot.fetch_and(!mask, Ordering::Release);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     fn get(&self, page: usize) -> bool {
         self.word(page / 64) >> (page % 64) & 1 != 0
     }
@@ -318,10 +384,10 @@ const BITS_MOST: usize = 1 << 20;
 /// `STAMPS.write()` lock convoys across refresh workers, submit, textures, and
 /// DirectStorage while keeping typical single-buffer range queries within one
 /// shard lock and strictly in ascending page order.
-const STAMP_SHARDS: usize = 64;
+const STAMP_SHARDS: usize = 256;
 const STAMP_SHARD_SHIFT: usize = 8;
-/// Pages spanning one full rotation across all [`STAMP_SHARDS`] (`16_384`
-/// 64 KiB pages = 1 GiB): ranges wider than this scan each shard at most once
+/// Pages spanning one full rotation across all [`STAMP_SHARDS`] (`65_536`
+/// 64 KiB pages = 4 GiB): ranges wider than this scan each shard at most once
 /// instead of wrapping around and re-locking the same shards repeatedly.
 const STAMP_FULL_CYCLE: usize = STAMP_SHARDS << STAMP_SHARD_SHIFT;
 
@@ -465,10 +531,85 @@ static QUIET: Bits = Bits::new();
 /// Held while a table page's [`QUIET`] bit is set or cleared (leaf locks:
 /// nothing else is taken with one held but the census's shared lock before
 /// it, [`crate::inplace::ViewsCursor`]); by page number.
-static QUIET_LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+/// Monotonic epoch bumped whenever any page clears its `SOFT` bit, paired with an
+/// active-clear counter so `watch::note_quiet` verification can prove in O(1)
+/// that no peer transitioned out of `SOFT` during or since the census peer scan.
+#[repr(align(64))]
+struct SoftClearTracker {
+    epoch: AtomicU64,
+    active: std::sync::atomic::AtomicU32,
+}
+
+static SOFT_CLEAR: SoftClearTracker = SoftClearTracker {
+    epoch: AtomicU64::new(0),
+    active: std::sync::atomic::AtomicU32::new(0),
+};
+
+struct SoftClearScope(bool);
+
+impl SoftClearScope {
+    #[inline]
+    fn begin() -> Self {
+        SOFT_CLEAR.active.fetch_add(1, Ordering::SeqCst);
+        Self(false)
+    }
+
+    #[inline]
+    fn note_cleared(&mut self, cleared: bool) {
+        self.0 |= cleared;
+    }
+}
+
+impl Drop for SoftClearScope {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0 {
+            SOFT_CLEAR.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        SOFT_CLEAR.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+pub(crate) fn soft_clear_epoch() -> u64 {
+    SOFT_CLEAR.epoch.load(Ordering::SeqCst)
+}
+
+#[inline]
+pub(crate) fn soft_clear_unchanged(before: u64) -> bool {
+    SOFT_CLEAR.active.load(Ordering::SeqCst) == 0
+        && SOFT_CLEAR.epoch.load(Ordering::SeqCst) == before
+}
+
+#[inline]
+pub(crate) fn any_soft() -> bool {
+    ANY.load(Ordering::Acquire)
+}
+
+const QUIET_STRIPES: usize = 256;
+
+#[repr(align(64))]
+struct QuietStripe {
+    lock: std::sync::Mutex<()>,
+    active_note: std::sync::atomic::AtomicU32,
+}
+
+/// Held while a table page's [`QUIET`] bit is set or cleared (leaf locks:
+/// nothing else is taken with one held but the census's shared lock before
+/// it, [`crate::inplace::ViewsCursor`]); by page number across 256
+/// cache-line-padded stripes.
+static QUIET_LOCKS: [QuietStripe; QUIET_STRIPES] = [const {
+    QuietStripe {
+        lock: std::sync::Mutex::new(()),
+        active_note: std::sync::atomic::AtomicU32::new(0),
+    }
+}; QUIET_STRIPES];
 
 fn quiet_lock(page: usize) -> std::sync::MutexGuard<'static, ()> {
-    QUIET_LOCKS[page % 64].lock().unwrap_or_else(|e| e.into_inner())
+    QUIET_LOCKS[page & (QUIET_STRIPES - 1)]
+        .lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// The table's bits of 64 pages, and the quiet bits among them
@@ -485,7 +626,16 @@ pub(crate) fn quiet_word(word: usize) -> u64 {
 /// Table page `page` (a page number) was found to have every other view
 /// guarded; `still` says so again, under the page's lock: noted quiet.
 pub(crate) fn note_quiet(page: usize, still: impl FnOnce() -> bool) {
-    let _lock = quiet_lock(page);
+    struct ActiveNoteGuard(usize);
+    impl Drop for ActiveNoteGuard {
+        fn drop(&mut self) {
+            QUIET_LOCKS[self.0].active_note.fetch_sub(1, Ordering::Release);
+        }
+    }
+    let stripe = page & (QUIET_STRIPES - 1);
+    QUIET_LOCKS[stripe].active_note.fetch_add(1, Ordering::SeqCst);
+    let _active = ActiveNoteGuard(stripe);
+    let _lock = QUIET_LOCKS[stripe].lock.lock().unwrap_or_else(|e| e.into_inner());
     if SOFT.get(page) && still() {
         QUIET.set(page, true);
     }
@@ -495,6 +645,7 @@ pub(crate) fn note_quiet(page: usize, still: impl FnOnce() -> bool) {
 /// `crate::inplace`): not quiet any more, if the table shows it. (A page the
 /// table does not show has no use of the bit, and gets it cleared when it
 /// is put in the table: [`title_memory_soft`].)
+#[allow(dead_code)]
 pub(crate) fn quiet_lost_of(page: usize) {
     // What the caller changed is seen before the table's bit is read: a
     // look that finds the page in the table after this finds the change too.
@@ -504,27 +655,74 @@ pub(crate) fn quiet_lost_of(page: usize) {
     }
 }
 
+fn clear_quiet_batched(pages: &[usize], only_if_soft: bool) {
+    if pages.is_empty() {
+        return;
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if pages.len() <= 8 {
+        let mut cleared = false;
+        for &page in pages {
+            let stripe = page & (QUIET_STRIPES - 1);
+            if (!only_if_soft || SOFT.get(page))
+                && (QUIET_LOCKS[stripe].active_note.load(Ordering::SeqCst) != 0 || QUIET.get(page))
+            {
+                let _lock = quiet_lock(page);
+                cleared |= QUIET.clear_bit_release(page);
+            }
+        }
+        if cleared {
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+        return;
+    }
+    thread_local! {
+        static STRIPE_BUCKETS: std::cell::RefCell<Box<[Vec<usize>; QUIET_STRIPES]>> =
+            std::cell::RefCell::new(Box::new(std::array::from_fn(|_| Vec::new())));
+    }
+    let cleared = STRIPE_BUCKETS.with_borrow_mut(|buckets| {
+        for bucket in buckets.iter_mut() {
+            bucket.clear();
+        }
+        for &page in pages {
+            if !only_if_soft || SOFT.get(page) {
+                buckets[page & (QUIET_STRIPES - 1)].push(page);
+            }
+        }
+        let mut any_cleared = false;
+        for (stripe, bucket) in buckets.iter_mut().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let need_lock = QUIET_LOCKS[stripe].active_note.load(Ordering::SeqCst) != 0
+                || bucket.iter().any(|&p| QUIET.get(p));
+            if need_lock {
+                let _lock = QUIET_LOCKS[stripe].lock.lock().unwrap_or_else(|e| e.into_inner());
+                for &page in bucket.iter() {
+                    any_cleared |= QUIET.clear_bit_release(page);
+                }
+            }
+            bucket.clear();
+            if bucket.capacity() > 512 {
+                bucket.shrink_to(512);
+            }
+        }
+        any_cleared
+    });
+    if cleared {
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
+
 /// Table pages (page numbers) whose bit must go ([`QUIET`]).
 pub(crate) fn quiet_lost(pages: &[usize]) {
-    for &page in pages {
-        let _lock = quiet_lock(page);
-        QUIET.set(page, false);
-    }
+    clear_quiet_batched(pages, false);
 }
 
 /// Clears [`QUIET`] for any page in `pages` currently shown by the soft table,
 /// using a single leading `SeqCst` fence for the batch.
 pub(crate) fn quiet_lost_if_soft(pages: &[usize]) {
-    if pages.is_empty() {
-        return;
-    }
-    std::sync::atomic::fence(Ordering::SeqCst);
-    for &page in pages {
-        if SOFT.get(page) {
-            let _lock = quiet_lock(page);
-            QUIET.set(page, false);
-        }
-    }
+    clear_quiet_batched(pages, true);
 }
 
 /// The guards opened view block `block`, which other views' guards counted
@@ -618,13 +816,17 @@ fn stamp(pages: &[usize]) {
     let first_shard = stamp_shard_index(pages[0]);
     if pages.iter().all(|&p| stamp_shard_index(p) == first_shard) {
         let mut stamps = STAMPS[first_shard].0.write().unwrap_or_else(|e| e.into_inner());
-        for &page in pages {
-            STAMPED.set(page, true);
-        }
+        let _changed = STAMPED.set_sorted_iter_no_fence(pages.iter().copied(), true);
         let now = crate::watch::next_asking();
-        // The bound before the stamps it bounds ([`newest_in`]).
+        // The bound before the stamps it bounds ([`newest_in`] / [`newest_within`]).
+        let mut prev_chunk = usize::MAX;
         for &page in pages {
-            STAMP_NEWEST[(page >> STAMP_NEWEST_SHIFT) % STAMP_NEWEST.len()].fetch_max(now, Ordering::AcqRel);
+            raise_stamp_newest_page(page, now);
+            let chunk = page >> STAMP_NEWEST_CHUNK_SHIFT;
+            if chunk != prev_chunk {
+                prev_chunk = chunk;
+                raise_stamp_newest_chunk(chunk, now);
+            }
         }
         for &page in pages {
             let at = stamps.entry(page).or_insert((now, frame));
@@ -643,12 +845,16 @@ fn stamp(pages: &[usize]) {
             end += 1;
         }
         let mut stamps = STAMPS[shard].0.write().unwrap_or_else(|e| e.into_inner());
-        for &(_, page) in &by_shard[i..end] {
-            STAMPED.set(page, true);
-        }
+        let _changed = STAMPED.set_sorted_iter_no_fence(by_shard[i..end].iter().map(|&(_, page)| page), true);
         let now = crate::watch::next_asking();
+        let mut prev_chunk = usize::MAX;
         for &(_, page) in &by_shard[i..end] {
-            STAMP_NEWEST[(page >> STAMP_NEWEST_SHIFT) % STAMP_NEWEST.len()].fetch_max(now, Ordering::AcqRel);
+            raise_stamp_newest_page(page, now);
+            let chunk = page >> STAMP_NEWEST_CHUNK_SHIFT;
+            if chunk != prev_chunk {
+                prev_chunk = chunk;
+                raise_stamp_newest_chunk(chunk, now);
+            }
         }
         for &(_, page) in &by_shard[i..end] {
             let at = stamps.entry(page).or_insert((now, frame));
@@ -679,20 +885,24 @@ fn tell_textures(pages: &[usize]) {
     TOLD.lock()
         .unwrap_or_else(|e| e.into_inner())
         .extend(pages.iter().copied());
+    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut run: Option<(usize, usize)> = None;
     for &page in pages {
         match run {
             Some((first, last)) if last == page => run = Some((first, page + 1)),
             _ => {
                 if let Some((first, last)) = run {
-                    crate::descriptor::host::remapped(first * PAGE, (last - first) * PAGE);
+                    runs.push((first * PAGE, (last - first) * PAGE));
                 }
                 run = Some((page, page + 1));
             }
         }
     }
     if let Some((first, last)) = run {
-        crate::descriptor::host::remapped(first * PAGE, (last - first) * PAGE);
+        runs.push((first * PAGE, (last - first) * PAGE));
+    }
+    if !runs.is_empty() {
+        crate::descriptor::host::remapped_batch(&runs);
     }
 }
 
@@ -731,6 +941,30 @@ fn waiting(first: usize, last: usize) -> Vec<(usize, u64)> {
         .collect()
 }
 
+/// Batched [`waiting`] acquiring `PENDING` once across non-empty page ranges.
+fn waiting_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, u64)> {
+    let mut need_lock: Vec<(usize, usize)> = Vec::new();
+    let check_bits = bits_first();
+    for &(first, last) in ranges {
+        if first >= last {
+            continue;
+        }
+        if last - first <= BITS_MOST && check_bits && !WAITING.any_in(first, last) {
+            continue;
+        }
+        need_lock.push((first, last));
+    }
+    if need_lock.is_empty() {
+        return Vec::new();
+    }
+    let set = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for (first, last) in need_lock {
+        out.extend(set.range(first..last).map(|(&page, &n)| (page, n)));
+    }
+    out
+}
+
 /// Of `waiting` (as [`waiting`] gave them, and stamped since), those `keep`
 /// does not hold leave [`PENDING`], but a page with a newer notice (a view
 /// of it opened again after the look) stays.
@@ -753,20 +987,65 @@ fn unstamp_pages(pages: &[usize]) {
     if pages.is_empty() || !ANY.load(Ordering::Acquire) {
         return;
     }
-    let mut i = 0;
-    while i < pages.len() {
-        let shard = stamp_shard_index(pages[i]);
-        let mut j = i + 1;
-        while j < pages.len() && stamp_shard_index(pages[j]) == shard {
-            j += 1;
-        }
-        let mut stamps = STAMPS[shard].0.write().unwrap_or_else(|e| e.into_inner());
-        for &page in &pages[i..j] {
-            if stamps.remove(&page).is_some() {
-                STAMPED.set(page, false);
+    let mut removed_pages = Vec::new();
+    let mut any_changed = false;
+    let wrap = pages
+        .last()
+        .zip(pages.first())
+        .is_some_and(|(&hi, &lo)| hi - lo >= STAMP_FULL_CYCLE);
+    if !wrap {
+        let mut i = 0;
+        while i < pages.len() {
+            let shard = stamp_shard_index(pages[i]);
+            let mut j = i + 1;
+            while j < pages.len() && stamp_shard_index(pages[j]) == shard {
+                j += 1;
             }
+            if !pages[i..j].iter().any(|&p| STAMPED.get(p)) {
+                i = j;
+                continue;
+            }
+            let mut stamps = STAMPS[shard].0.write().unwrap_or_else(|e| e.into_inner());
+            removed_pages.clear();
+            for &page in &pages[i..j] {
+                if stamps.remove(&page).is_some() {
+                    removed_pages.push(page);
+                }
+            }
+            if !removed_pages.is_empty() {
+                any_changed |= STAMPED.set_sorted_iter_no_fence(removed_pages.iter().copied(), false);
+            }
+            i = j;
         }
-        i = j;
+    } else {
+        let mut by_shard: Vec<(usize, usize)> = pages.iter().map(|&p| (stamp_shard_index(p), p)).collect();
+        by_shard.sort_unstable();
+        let mut i = 0;
+        while i < by_shard.len() {
+            let shard = by_shard[i].0;
+            let mut j = i + 1;
+            while j < by_shard.len() && by_shard[j].0 == shard {
+                j += 1;
+            }
+            if !by_shard[i..j].iter().any(|&(_, p)| STAMPED.get(p)) {
+                i = j;
+                continue;
+            }
+            let mut stamps = STAMPS[shard].0.write().unwrap_or_else(|e| e.into_inner());
+            removed_pages.clear();
+            for &(_, page) in &by_shard[i..j] {
+                if stamps.remove(&page).is_some() {
+                    removed_pages.push(page);
+                }
+            }
+            if !removed_pages.is_empty() {
+                any_changed |= STAMPED.set_sorted_iter_no_fence(removed_pages.iter().copied(), false);
+            }
+            i = j;
+        }
+    }
+    if any_changed {
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 }
 
@@ -787,7 +1066,8 @@ fn page_runs(pages: &[usize]) -> Vec<(usize, usize)> {
 /// releasing the table lock so GPU-side locks (`STAMPS`, `FINALS`, descriptors)
 /// are never acquired under the table write lock.
 pub fn title_memory_soft_clear_bit(at: usize) {
-    SOFT.set(at / PAGE, false);
+    let mut clear = SoftClearScope::begin();
+    clear.note_cleared(SOFT.clear_was_seq_cst(at / PAGE));
 }
 
 /// Batched version of [`title_memory_soft`] for 64 KiB page-aligned addresses
@@ -796,18 +1076,33 @@ pub fn title_memory_soft_clear_bit(at: usize) {
 /// exact `(at, false)` then `(at, true)` semantics while taking each GPU-side
 /// lock (`STAMPS`, `STAMP_FRAMES`, `FINALS`, descriptor remap) once per batch.
 pub fn title_memory_soft_batch(removed: &[usize], added: &[usize]) {
+    title_memory_soft_batch_impl(removed, added, false);
+}
+
+/// Variant of [`title_memory_soft_batch`] for callers that immediately follow
+/// with [`crate::watch::title_memory_soft_remapped_batch`] under `Remapping`,
+/// omitting the duplicate `shown_with_batch` and `note_other_pages_batch` work.
+pub fn title_memory_soft_batch_for_remap(removed: &[usize], added: &[usize]) {
+    title_memory_soft_batch_impl(removed, added, true);
+}
+
+fn title_memory_soft_batch_impl(removed: &[usize], added: &[usize], remapped_follows: bool) {
     if !removed.is_empty() {
         let mut rem_pages: Vec<usize> = removed.iter().map(|&at| at / PAGE).collect();
         rem_pages.sort_unstable();
         rem_pages.dedup();
-        for &page in &rem_pages {
-            SOFT.set(page, false);
+        {
+            let mut clear = SoftClearScope::begin();
+            if SOFT.set_sorted_iter_no_fence(rem_pages.iter().copied(), false) {
+                std::sync::atomic::fence(Ordering::SeqCst);
+                clear.note_cleared(true);
+            }
         }
         quiet_lost(&rem_pages);
-        let rem_runs = page_runs(&rem_pages);
-        for &(at, bytes) in &rem_runs {
-            quiet_lost(&shown_with(at, bytes));
-            crate::watch::note_other_pages(at, bytes);
+        if !remapped_follows {
+            let rem_runs = page_runs(&rem_pages);
+            quiet_lost(&shown_with_batch(&rem_runs));
+            crate::watch::note_other_pages_batch(&rem_runs);
         }
         unstamp_pages(&rem_pages);
     }
@@ -816,20 +1111,26 @@ pub fn title_memory_soft_batch(removed: &[usize], added: &[usize]) {
         let mut add_pages: Vec<usize> = added.iter().map(|&at| at / PAGE).collect();
         add_pages.sort_unstable();
         add_pages.dedup();
-        quiet_lost(&add_pages);
-        for &page in &add_pages {
-            SOFT.set(page, true);
+        if !remapped_follows {
+            quiet_lost(&add_pages);
         }
-        let add_runs = page_runs(&add_pages);
-        for &(at, bytes) in &add_runs {
-            crate::watch::note_other_pages(at, bytes);
-            if crate::watch::gpu_only(at, at.saturating_add(bytes)) {
-                COUNTS[5].fetch_add((bytes / PAGE) as u64, Ordering::Relaxed);
+        SOFT.set_sorted_pages(&add_pages, true);
+        if !remapped_follows || crate::watch::gpu_only_active() || cfg!(feature = "diagnostics") {
+            let add_runs = page_runs(&add_pages);
+            if !remapped_follows {
+                crate::watch::note_other_pages_batch(&add_runs);
             }
-            #[cfg(feature = "diagnostics")]
-            crate::late::mapped(at, bytes);
+            for &(at, bytes) in &add_runs {
+                if crate::watch::gpu_only(at, at.saturating_add(bytes)) {
+                    COUNTS[5].fetch_add((bytes / PAGE) as u64, Ordering::Relaxed);
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::late::mapped(at, bytes);
+            }
         }
-        note(&add_pages, Seen::Done);
+        if !remapped_follows {
+            note(&add_pages, Seen::Done);
+        }
     }
 }
 
@@ -898,6 +1199,39 @@ fn shown_with(at: usize, len: usize) -> Vec<usize> {
     pages
 }
 
+/// Batched [`shown_with`] across `(at, bytes)` runs under a single `VIEWS` lock.
+fn shown_with_batch(runs: &[(usize, usize)]) -> Vec<usize> {
+    if !ANY.load(Ordering::Acquire) || runs.is_empty() {
+        return Vec::new();
+    }
+    let mut clamped: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    let mut pages: Vec<usize> = Vec::new();
+    for &(at, len) in runs {
+        if len == 0 {
+            continue;
+        }
+        let capped = len.min(NOTICE_MOST);
+        let end = at.saturating_add(capped);
+        for page in at / PAGE..end.div_ceil(PAGE) {
+            if SOFT.get(page) {
+                pages.push(page);
+            }
+        }
+        clamped.push((at, capped));
+    }
+    if !clamped.is_empty() {
+        pages.extend(
+            crate::inplace::shown_elsewhere_batch(&clamped)
+                .into_iter()
+                .map(|other| other / PAGE)
+                .filter(|&page| SOFT.get(page)),
+        );
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+}
+
 /// The runtime's table shows `[at, at + len)` (whole pages) from now on
 /// (`soft`), with new contents (a change of mapping: [`Seen::Done`]), or no
 /// longer (unmapped, or mapped by a fault: ordinary memory again).
@@ -916,8 +1250,17 @@ pub fn title_memory_soft(at: usize, len: usize, soft: bool) {
     if soft {
         quiet_lost(&range());
     }
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        SOFT.set(page, soft);
+    if !soft {
+        let mut clear = SoftClearScope::begin();
+        let mut cleared = false;
+        for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+            cleared |= SOFT.clear_was_seq_cst(page);
+        }
+        clear.note_cleared(cleared);
+    } else {
+        for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+            SOFT.set(page, true);
+        }
     }
     if !soft {
         quiet_lost(&range());
@@ -963,6 +1306,16 @@ pub fn title_memory_leaving(at: usize, leaves: bool) {
     if !leaves {
         LEAVES.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+#[inline]
+pub(crate) fn leaving_any() -> bool {
+    LEAVES.load(Ordering::SeqCst) != 0
+}
+
+#[inline]
+pub(crate) fn leaving_word(word: usize) -> u64 {
+    LEAVING.word(word)
 }
 
 /// Whether a view of `[start, end)` leaves ([`title_memory_leaving`]). To be
@@ -1137,17 +1490,83 @@ pub(crate) fn coming_waits() -> bool {
 /// the same physical pages see what is written here ([`Seen::Opening`]).
 /// Called from the fault's handling.
 pub fn title_memory_soft_mapped(at: usize, len: usize, section: usize, offset: u64) {
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        SOFT.set(page, false);
+    title_memory_soft_mapped_access(at, len, section, offset, false);
+}
+
+/// Variant of [`title_memory_soft_mapped`] recording whether the CPU fault that
+/// opened `[at, at + len)` was a write (`write = true` grants cold alias rest
+/// immediately so the block is not re-protected before the write settles).
+pub fn title_memory_soft_mapped_access(at: usize, len: usize, section: usize, offset: u64, write: bool) {
+    {
+        let mut clear = SoftClearScope::begin();
+        let mut cleared = false;
+        for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+            cleared |= SOFT.clear_was_seq_cst(page);
+        }
+        clear.note_cleared(cleared);
     }
     // (The table's other pages of these physical pages do not count this
     // address as guarded from here on: a look at them made before it did may
     // have found them quiet.)
-    quiet_lost(&shown_with(at, len));
-    crate::watch::views_mapped(section, offset, len);
-    crate::watch::soft_page_mapped(at, len);
+    crate::watch::soft_page_mapped_access(at, len, write);
+    let need_fallback = crate::watch::views_mapped_checked(at, len, section, offset);
     unstamp(at, len);
-    view_opened(at, len);
+    if need_fallback {
+        quiet_lost(&shown_with(at, len));
+        view_opened(at, len);
+    }
+}
+
+/// Batched [`title_memory_soft_shown`] collecting all soft pages across `(at, bytes)`
+/// runs into a single `note(..., Seen::Done)` pass.
+pub fn title_memory_soft_shown_batch(runs: &[(usize, usize)]) {
+    soft_shown_batch_impl(runs, true);
+}
+
+/// Variant of [`title_memory_soft_shown_batch`] for callers that have already
+/// emitted `host::remapped_batch` via [`crate::watch::title_memory_soft_remapped_batch`],
+/// stamping `SOFT` pages (`Seen::Done`) without a duplicate `remapped_batch`.
+pub fn title_memory_soft_shown_batch_stamped(runs: &[(usize, usize)]) {
+    soft_shown_batch_impl(runs, false);
+}
+
+fn soft_shown_batch_impl(runs: &[(usize, usize)], tell_textures_now: bool) {
+    if !ANY.load(Ordering::Acquire) || runs.is_empty() {
+        return;
+    }
+    let cap: usize = runs.iter().map(|&(_, len)| len.div_ceil(PAGE)).sum();
+    let mut pages: Vec<usize> = Vec::with_capacity(cap);
+    let mut prev: Option<usize> = None;
+    let mut sorted_unique = true;
+    for &(at, len) in runs {
+        if len == 0 {
+            continue;
+        }
+        for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+            if SOFT.get(page) {
+                if let Some(p) = prev
+                    && page <= p
+                {
+                    sorted_unique = false;
+                }
+                prev = Some(page);
+                pages.push(page);
+            }
+        }
+    }
+    if pages.is_empty() {
+        return;
+    }
+    if !sorted_unique {
+        pages.sort_unstable();
+        pages.dedup();
+    }
+    if tell_textures_now {
+        note(&pages, Seen::Done);
+    } else {
+        crate::finals::end_pages(&pages, PAGE);
+        stamp(&pages);
+    }
 }
 
 /// The runtime has told all there is to tell of `[at, at + len)` (whole pages),
@@ -1174,6 +1593,54 @@ pub(crate) fn bytes_changed(at: usize, len: usize) {
     let pages = shown_with(at, len);
     COUNTS[3].fetch_add(pages.len() as u64, Ordering::Relaxed);
     note(&pages, Seen::Done);
+}
+
+/// Lock-free [`view_opened`] using pre-resolved 64 KiB `blocks` (`VIEWS` is not locked).
+pub(crate) fn view_opened_blocks(blocks: &[usize]) {
+    if !ANY.load(Ordering::Acquire) || blocks.is_empty() {
+        return;
+    }
+    let mut pages: Vec<usize> = blocks.iter().copied().filter(|&b| SOFT.get(b)).collect();
+    if pages.is_empty() {
+        return;
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    COUNTS[4].fetch_add(pages.len() as u64, Ordering::Relaxed);
+    quiet_lost(&pages);
+    note(&pages, Seen::Opening);
+}
+
+/// Marks any soft-table pages inside `ranges` (`(at, bytes)`) as [`Seen::Opening`]
+/// without locking `inplace::VIEWS` (used by `watch::views_mapped_ranges`, where
+/// `ranges` already holds every view sharing the mapped physical pages).
+pub(crate) fn view_opened_ranges(ranges: &[(usize, usize)]) {
+    if !ANY.load(Ordering::Acquire) || ranges.is_empty() {
+        return;
+    }
+    let mut pages = Vec::new();
+    for &(at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+        if !SOFT.any_in(first, last) {
+            continue;
+        }
+        for page in first..last {
+            if SOFT.get(page) {
+                pages.push(page);
+            }
+        }
+    }
+    if pages.is_empty() {
+        return;
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    COUNTS[4].fetch_add(pages.len() as u64, Ordering::Relaxed);
+    quiet_lost(&pages);
+    note(&pages, Seen::Opening);
 }
 
 /// A view at `[at, at + len)` (not the table's) was opened for writing: a
@@ -1218,7 +1685,7 @@ pub(crate) fn unchanged_since(at: usize, len: usize, asked: u64) -> bool {
     if asked == 0 || len == 0 || !all(at, at.saturating_add(len)) || WAITING.any_in(first, last) || COMING_BITS.any_in(first, last) {
         return false;
     }
-    if newest_in(first, last).is_some_and(|newest| newest <= asked) {
+    if newest_within(first, last, asked) == Some(true) {
         return true;
     }
     let mut pages = 0usize;
@@ -1286,8 +1753,54 @@ pub(crate) fn involved(start: usize, end: usize) -> bool {
 /// neighbor collisions on `nothing_new_soft` (`matter = 5`).
 static STAMP_NEWEST: [AtomicU64; 1 << 19] = [const { AtomicU64::new(0) }; 1 << 19];
 const STAMP_NEWEST_SHIFT: u32 = 0;
+const STAMP_NEWEST_CHUNK_SHIFT: u32 = 6;
+#[cfg(test)]
+const STAMP_NEWEST_CHUNK_SIZE: usize = 1 << STAMP_NEWEST_CHUNK_SHIFT;
+static STAMP_NEWEST_CHUNK: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
 /// Ranges of more pages than this are not looked at by [`newest_in`].
 const STAMP_NEWEST_MOST: usize = 1 << 12;
+
+#[inline]
+fn raise_stamp_newest_page(page: usize, now: u64) {
+    STAMP_NEWEST[(page >> STAMP_NEWEST_SHIFT) % STAMP_NEWEST.len()].fetch_max(now, Ordering::AcqRel);
+}
+
+#[inline]
+fn raise_stamp_newest_chunk(chunk: usize, now: u64) {
+    STAMP_NEWEST_CHUNK[chunk % STAMP_NEWEST_CHUNK.len()].fetch_max(now, Ordering::AcqRel);
+}
+
+#[cfg(test)]
+#[inline]
+fn raise_stamp_newest(page: usize, now: u64) {
+    raise_stamp_newest_page(page, now);
+    raise_stamp_newest_chunk(page >> STAMP_NEWEST_CHUNK_SHIFT, now);
+}
+
+/// Whether every page in `[first, last)` has high-water stamp `<= bound`;
+/// `None` if the range exceeds [`STAMP_NEWEST_MOST`].
+pub(crate) fn newest_within(first: usize, last: usize, bound: u64) -> Option<bool> {
+    if first >= last {
+        return Some(true);
+    }
+    if last - first > STAMP_NEWEST_MOST {
+        return None;
+    }
+    let mut cur = first;
+    while cur < last {
+        let chunk = cur >> STAMP_NEWEST_CHUNK_SHIFT;
+        let end = last.min((chunk + 1) << STAMP_NEWEST_CHUNK_SHIFT);
+        if STAMP_NEWEST_CHUNK[chunk % STAMP_NEWEST_CHUNK.len()].load(Ordering::Acquire) > bound {
+            for p in cur..end {
+                if STAMP_NEWEST[(p >> STAMP_NEWEST_SHIFT) % STAMP_NEWEST.len()].load(Ordering::Acquire) > bound {
+                    return Some(false);
+                }
+            }
+        }
+        cur = end;
+    }
+    Some(true)
+}
 
 /// A number at or above the newest stamp of pages `[first, last)`; `None` if
 /// the range is too long to look at.
@@ -1306,6 +1819,19 @@ pub(crate) fn newest_in(first: usize, last: usize) -> Option<u64> {
     )
 }
 
+/// Returns `(table_word, settled_word)` loading `SOFT.word(word)` once.
+#[inline]
+pub(crate) fn table_and_settled_word(word: usize) -> (u64, u64) {
+    let table = SOFT.word(word);
+    let quiet = table & QUIET.word(word);
+    let settled = if quiet == 0 || every_time() {
+        0
+    } else {
+        quiet & !WAITING.word(word)
+    };
+    (table, settled)
+}
+
 /// Of the 64 pages of word `word`, the table's that need nothing looked at
 /// ([`QUIET`]) or told (none of them waits, [`PENDING`]): what an asking
 /// about them says is their stamps, and nothing is to be done. (The quiet
@@ -1313,11 +1839,7 @@ pub(crate) fn newest_in(first: usize, last: usize) -> Option<u64> {
 /// it waiting was settled or after the notice that did was seen; a page
 /// found quiet and not waiting has been looked at since every notice of it.)
 pub(crate) fn settled_word(word: usize) -> u64 {
-    let quiet = SOFT.word(word) & QUIET.word(word);
-    if quiet == 0 || every_time() {
-        return 0;
-    }
-    quiet & !WAITING.word(word)
+    table_and_settled_word(word).1
 }
 
 /// The stamp of `page` (a page number), if the table shows it.
@@ -1462,10 +1984,7 @@ fn guard_views_ranges_scoped_inner(ranges: &[(usize, usize)], parallel: bool) ->
     page_ranges.truncate(w + 1);
 
     // (Before the views are guarded: see [`waiting`].)
-    let mut waiting_all = Vec::new();
-    for &(first, last) in &page_ranges {
-        waiting_all.extend(waiting(first, last));
-    }
+    let waiting_all = waiting_ranges(&page_ranges);
     let merged_bytes: Vec<(usize, usize)> = page_ranges.iter().map(|&(a, b)| (a * PAGE, b * PAGE)).collect();
     let (mut done, mut open) = (Vec::new(), Vec::new());
     for (page, opened, covered) in crate::watch::guard_soft_aliases_ranges_with(&merged_bytes, parallel) {
@@ -1563,6 +2082,11 @@ pub fn title_memory_unchanged(at: usize, len: usize, asked: u64) -> bool {
     unchanged_since(at, len, asked)
 }
 
+/// Maximum alias re-guard attempts issued in one [`look_again`] pass so
+/// post-stall `alias_hot_cap` expiry waves spread smoothly across frames
+/// instead of spiking hundreds of `VirtualProtect` syscalls in one frame.
+const MAX_LOOK_AGAIN_GUARD: usize = 192;
+
 /// [`each_frame`]'s work, whatever the frame.
 fn look_again() {
     // (Left in the set until stamped: see [`settle`].)
@@ -1579,32 +2103,52 @@ fn look_again() {
         settle(&waiting, |_| false);
         return;
     }
-    let ranges: Vec<(usize, usize)> = active
-        .iter()
-        .map(|&page| (page * PAGE, (page + 1) * PAGE))
-        .collect();
-    let answered = crate::watch::guard_soft_aliases_ranges(&ranges);
-    let (mut done, mut guarded_by_another, mut still) = (Vec::new(), Vec::new(), Vec::new());
-    let mut ai = 0usize;
+    let limit = MAX_LOOK_AGAIN_GUARD.min(crate::watch::vp_budget_remaining_calls());
+    let mut to_guard: Vec<usize> = Vec::with_capacity(active.len().min(limit));
+    let mut still: Vec<usize> = Vec::new();
+    let mut resting: Vec<usize> = Vec::new();
     for &page in &active {
-        let at = page * PAGE;
-        while ai < answered.len() && answered[ai].0 < at {
-            ai += 1;
-        }
-        let start_ai = ai;
-        while ai < answered.len() && answered[ai].0 == at {
-            ai += 1;
-        }
-        if start_ai == ai {
-            guarded_by_another.push(page);
-            continue;
-        }
-        done.push(page);
-        if answered[start_ai..ai].iter().any(|a| !a.2) {
+        if crate::watch::alias_is_resting(page * PAGE) {
             still.push(page);
+            resting.push(page);
+        } else if to_guard.len() >= limit {
+            still.push(page);
+        } else {
+            to_guard.push(page);
         }
     }
+    let (mut done, mut guarded_by_another) = (Vec::new(), Vec::new());
+    if !to_guard.is_empty() {
+        let ranges: Vec<(usize, usize)> = to_guard
+            .iter()
+            .map(|&page| (page * PAGE, (page + 1) * PAGE))
+            .collect();
+        let answered = crate::watch::guard_soft_aliases_ranges(&ranges);
+        let mut ai = 0usize;
+        for &page in &to_guard {
+            let at = page * PAGE;
+            while ai < answered.len() && answered[ai].0 < at {
+                ai += 1;
+            }
+            let start_ai = ai;
+            while ai < answered.len() && answered[ai].0 == at {
+                ai += 1;
+            }
+            if start_ai == ai {
+                guarded_by_another.push(page);
+                continue;
+            }
+            done.push(page);
+            if answered[start_ai..ai].iter().any(|a| !a.2) {
+                still.push(page);
+            }
+        }
+    }
+    if !still.is_empty() {
+        still.sort_unstable();
+    }
     note(&guarded_by_another, Seen::Done);
+    note(&resting, Seen::Done);
     note_stamped(&done, Seen::Done);
     // (`still` in page order, as `waiting` is.)
     settle(&waiting, |page| still.binary_search(&page).is_ok());
@@ -1747,6 +2291,7 @@ pub(crate) fn through(
                     if done == SOFT_BATCH_ABORTED {
                         if !write {
                             LAST_READ_RACED.set(true);
+                            title_memory_coming_raced(at, len);
                         }
                         ok = false;
                         break 'outer;
@@ -1764,6 +2309,7 @@ pub(crate) fn through(
                             // which would fault-map the soft page on a GPU worker thread.
                             if !write {
                                 LAST_READ_RACED.set(true);
+                                title_memory_coming_raced(at, len);
                             }
                             ok = false;
                             break 'outer;
@@ -1785,6 +2331,7 @@ pub(crate) fn through(
                 if SOFT.get(piece / PAGE) {
                     if !write {
                         LAST_READ_RACED.set(true);
+                        title_memory_coming_raced(at, len);
                     }
                     ok = false;
                     break 'outer;
@@ -1946,6 +2493,114 @@ mod preguarded_tests {
         assert!(coming_since(base, base + PAGE, mark));
         assert!(!coming_since(unrelated, unrelated + PAGE, mark));
         drop(guards);
+    }
+
+    #[test]
+    fn bits_set_sorted_pages_matches_single_set() {
+        let batched = Bits::new();
+        let single = Bits::new();
+        let set_a = [0usize, 1, 2, 63, 64, 65, 127, 130, 1023, 1024, 1025, 2000];
+        batched.set_sorted_pages(&set_a, true);
+        for &p in &set_a {
+            single.set(p, true);
+        }
+        for p in 0..2050 {
+            assert_eq!(batched.get(p), single.get(p), "after set page {p}");
+        }
+
+        let clear_a = [1usize, 63, 64, 130, 1024, 2000];
+        batched.set_sorted_pages(&clear_a, false);
+        for &p in &clear_a {
+            single.set(p, false);
+        }
+        for p in 0..2050 {
+            assert_eq!(batched.get(p), single.get(p), "after clear page {p}");
+        }
+    }
+
+    #[test]
+    fn newest_within_matches_chunk_summary_and_partial_edges() {
+        let base = 10_000usize * STAMP_NEWEST_CHUNK_SIZE;
+        let bound = crate::watch::next_asking();
+        raise_stamp_newest(base + 3, bound);
+        raise_stamp_newest(base + 2 * STAMP_NEWEST_CHUNK_SIZE + 5, bound + 10);
+
+        assert_eq!(newest_within(base, base, bound), Some(true));
+        assert_eq!(newest_within(base, base + STAMP_NEWEST_MOST + 1, bound), None);
+        assert_eq!(newest_within(base + 1, base + 4, bound), Some(true));
+        assert_eq!(newest_within(base + 1, base + 4, bound - 1), Some(false));
+        assert_eq!(
+            newest_within(base + STAMP_NEWEST_CHUNK_SIZE, base + 2 * STAMP_NEWEST_CHUNK_SIZE, bound),
+            Some(true)
+        );
+        assert_eq!(
+            newest_within(base + 5, base + 2 * STAMP_NEWEST_CHUNK_SIZE + 6, bound + 9),
+            Some(false)
+        );
+        assert_eq!(
+            newest_within(base + 5, base + 2 * STAMP_NEWEST_CHUNK_SIZE + 6, bound + 10),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn quiet_locks_active_note_lock_skip_and_soft_clear_epoch_stay_consistent() {
+        let base_page = 0x42_0000usize;
+        let base_addr = base_page * PAGE;
+        let pages: Vec<usize> = (0..12).map(|i| base_page + i * 256).collect();
+        let addrs: Vec<usize> = pages.iter().map(|&p| p * PAGE).collect();
+
+        title_memory_soft_batch(&[], &addrs);
+        for &p in &pages {
+            assert!(SOFT.get(p), "page {p} should be soft after add batch");
+        }
+        {
+            let _active_clear = SoftClearScope::begin();
+            assert!(!soft_clear_unchanged(soft_clear_epoch()));
+        }
+
+        // Mark even pages quiet, verify `clear_quiet_batched(..., true)` clears them even when others skip locking.
+        for &p in pages.iter().step_by(2) {
+            note_quiet(p, || true);
+            assert!(QUIET.get(p));
+        }
+        assert!(!QUIET.get(pages[1]));
+        quiet_lost_if_soft(&pages);
+        for &p in &pages {
+            assert!(!QUIET.get(p), "quiet bit must clear for page {p}");
+        }
+
+        // Concurrent `note_quiet` + `clear_quiet_batched` never drops an invalidation when `active_note > 0`.
+        let p_race = pages[3];
+        let ep1 = soft_clear_epoch();
+        let _active = QUIET_LOCKS[p_race & (QUIET_STRIPES - 1)]
+            .active_note
+            .fetch_add(1, Ordering::SeqCst);
+        let stripe_guard = QUIET_LOCKS[p_race & (QUIET_STRIPES - 1)]
+            .lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let handle = std::thread::spawn(move || {
+            quiet_lost_if_soft(&[p_race]);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(SOFT.get(p_race));
+        QUIET.set(p_race, true);
+        drop(stripe_guard);
+        QUIET_LOCKS[p_race & (QUIET_STRIPES - 1)]
+            .active_note
+            .fetch_sub(1, Ordering::Release);
+        handle.join().unwrap();
+        assert!(!QUIET.get(p_race));
+
+        // Clearing SOFT via clear_bit + batch advances `soft_clear_epoch` and invalidates `soft_clear_unchanged`.
+        title_memory_soft_clear_bit(base_addr);
+        let ep2 = soft_clear_epoch();
+        assert!(ep2 > ep1);
+        assert!(!soft_clear_unchanged(ep1));
+        title_memory_soft_batch(&addrs, &[]);
+        assert!(soft_clear_epoch() > ep2);
+        assert!(!soft_clear_unchanged(ep2));
     }
 }
 

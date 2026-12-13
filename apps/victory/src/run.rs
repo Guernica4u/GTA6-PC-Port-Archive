@@ -863,10 +863,88 @@ pub fn run(
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
 /// memory saved on a crash.
+/// Captures 3 zero-Heisenberg fast snapshots (`+0ms`, `+8ms`, `+16ms`) on `"victory-stood-watch"`
+/// using a pre-maintained `CaptureSet` and resolves symbols after releasing the capture lock.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn stood_empty_episode_dump(
+    capture: &std::sync::Mutex<victory_loader::CaptureSet>,
+    since_us: u64,
+) {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static EPISODE: AtomicU32 = AtomicU32::new(0);
+    static DUMP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static DUMP_FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+    let ep = EPISODE.fetch_add(1, Relaxed) + 1;
+    let mut snaps = Vec::with_capacity(3);
+    {
+        let set = capture.lock().unwrap_or_else(|e| e.into_inner());
+        for snap_idx in 1..=3u32 {
+            if snap_idx > 1 {
+                victory_gpu::queue::sleep_high_res_us(8_000);
+            }
+            let (still_empty, frame, waited_ms, summary) =
+                victory_gpu::queue::stood_empty_status(since_us);
+            let header = format!(
+                "STOOD_EMPTY ep={ep}/6 snap={snap_idx}/3 frame={frame} waited_ms={waited_ms} still_empty={still_empty} {summary}"
+            );
+            snaps.push(set.capture_fast(header));
+        }
+    }
+
+    let _guard = DUMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = DUMP_FILE.get_or_init(|| {
+        std::env::var_os("VICTORY_STOOD_EMPTY_DUMP_FILE")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    });
+    if let Some(path) = path
+        && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let mut writer = std::io::BufWriter::new(&mut file);
+        victory_loader::write_resolved(&snaps, &mut writer);
+        let _ = writer.flush();
+        return;
+    }
+    let mut err = std::io::stderr().lock();
+    victory_loader::write_resolved(&snaps, &mut err);
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
     victory_loader::dump_stacks_on_schedule();
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
+    if std::env::var_os("VICTORY_STOOD_EMPTY_DUMP_MS").is_some_and(|v| !v.is_empty() && v != "0") {
+        let title_base = image.base();
+        let title_size = image.info().size_of_image as usize;
+        let all_threads =
+            std::env::var_os("VICTORY_STOOD_EMPTY_ALL_THREADS").is_some_and(|v| v == "1");
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(victory_loader::CaptureSet::new(
+            Some((title_base, title_size)),
+            all_threads,
+        )));
+        let refresher_cap = std::sync::Arc::clone(&capture);
+        let _ = std::thread::Builder::new()
+            .name("victory-stood-refresh".into())
+            .spawn(move || {
+                victory_gpu::keep_on_other_cores("victory-stood-refresh");
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: our own thread's pseudo handle.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    if let Ok(mut set) = refresher_cap.try_lock() {
+                        set.refresh();
+                    }
+                }
+            });
+        victory_gpu::queue::set_stood_empty_hook(move |since_us, _dump_ms| {
+            stood_empty_episode_dump(&capture, since_us);
+        });
+    }
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     timers(image.base(), image.info().size_of_image as usize);

@@ -300,7 +300,13 @@ pub(super) unsafe fn send_with_wait(
                 }
             }
         }
-        let Some(made) = host.uav_buffer(size) else {
+        let made = if size <= crate::card_pool::MOST {
+            crate::card_pool::buffer(&host.device, size)
+        } else {
+            None
+        }
+        .or_else(|| host.later_uav_buffer(size));
+        let Some(made) = made else {
             q.free.push(slot);
             HELD.store(q.held, Relaxed);
             STATS[3].fetch_add(1, Relaxed);
@@ -376,19 +382,31 @@ pub(super) fn give_back(mut slot: Slot) {
 /// MB of them (`crate::vram::trim_idle`): each is as big as the most a
 /// submission of its slot ever sent.
 pub(super) fn trim() {
-    let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(q)) = guard.as_mut() else { return };
-    let now = super::now_ms();
-    let things: Vec<(u64, u64)> =
-        q.free.iter().map(|s| (s.bounce.as_ref().map_or(0, |b| b.1), now.saturating_sub(s.used))).collect();
-    // (Idle slots' buffers are not in use: their submissions ran.)
-    for i in crate::vram::idle_beyond(&things, 32 << 20) {
-        if let Some((_, gone)) = q.free[i].bounce.take() {
-            q.held -= gone;
-            crate::vram::TRIMMED[0].fetch_add(gone, Relaxed);
+    struct SendRes(#[allow(dead_code)] ID3D12Resource);
+    // SAFETY: D3D12 resources are free-threaded COM objects.
+    unsafe impl Send for SendRes {}
+
+    let dropped: Vec<SendRes> = {
+        let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(q)) = guard.as_mut() else { return };
+        let now = super::now_ms();
+        let things: Vec<(u64, u64)> =
+            q.free.iter().map(|s| (s.bounce.as_ref().map_or(0, |b| b.1), now.saturating_sub(s.used))).collect();
+        let mut out = Vec::new();
+        // (Idle slots' buffers are not in use: their submissions ran.)
+        for i in crate::vram::idle_beyond(&things, 32 << 20) {
+            if let Some((buf, gone)) = q.free[i].bounce.take() {
+                q.held -= gone;
+                crate::vram::TRIMMED[0].fetch_add(gone, Relaxed);
+                out.push(SendRes(buf));
+            }
         }
+        HELD.store(q.held, Relaxed);
+        out
+    };
+    for res in dropped {
+        super::drop_later(vec![res]);
     }
-    HELD.store(q.held, Relaxed);
 }
 
 /// For the frame-rate line.

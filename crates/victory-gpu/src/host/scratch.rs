@@ -252,6 +252,7 @@ pub(super) fn trim_spare_chunks() {
     };
     drop(freed_shared);
     crate::shared_pool::trim_empty();
+    crate::card_pool::trim_empty();
     for pool in &LIST_UPLOAD_SPARE {
         let freed_up = {
             let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -286,9 +287,9 @@ pub(crate) fn take_shared_buffer(host: &Host, size: u64, zero: bool) -> Option<(
         && let Some(chunk) = SHARED_RESIDENT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(alloc)
     {
         let data = chunk.data as *mut u8;
-        if zero && alloc > 0 {
-            // SAFETY: persistent mapping of `alloc` bytes owned exclusively here.
-            unsafe { std::ptr::write_bytes(data, 0, alloc as usize) };
+        if zero && size > 0 {
+            // SAFETY: persistent mapping of at least `size` bytes owned exclusively here.
+            unsafe { std::ptr::write_bytes(data, 0, size as usize) };
         }
         return Some((chunk.buffer, data));
     }

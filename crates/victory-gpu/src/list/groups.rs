@@ -217,16 +217,76 @@ pub(crate) enum Item {
 /// most 256 groups and 1,024 barriers of a kind before it calls).
 const MOST: usize = 1 << 14;
 
+/// Small inline-backed sequence avoiding heap allocations on common barrier counts.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Few<T: Copy, const N: usize> {
+    Inline { len: usize, data: [std::mem::MaybeUninit<T>; N] },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> Few<T, N> {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        if cap <= N {
+            Self::Inline { len: 0, data: [const { std::mem::MaybeUninit::uninit() }; N] }
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    pub(crate) fn push(&mut self, value: T) {
+        match self {
+            Self::Inline { len, data } if *len < N => {
+                data[*len].write(value);
+                *len += 1;
+            }
+            Self::Inline { len, data } => {
+                let mut vec = Vec::with_capacity(N.saturating_mul(2).max(1));
+                // SAFETY: `data[..*len]` were initialized via `MaybeUninit::write` and `T: Copy`.
+                vec.extend_from_slice(unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<T>(), *len) });
+                vec.push(value);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(value),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { len, data } => {
+                // SAFETY: `data[..*len]` were initialized via `MaybeUninit::write` and `T: Copy`.
+                unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<T>(), *len) }
+            }
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl<T: Copy, const N: usize> std::ops::Deref for Few<T, N> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy + std::fmt::Debug, const N: usize> std::fmt::Debug for Few<T, N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
 /// The barriers of `count` groups at `groups`; `None` if there are none to
 /// read or a group is of an unknown kind.
 ///
 /// # Safety
 /// `groups` is null or holds `count` groups whose barriers are readable.
-pub(crate) unsafe fn items(count: u32, groups: *const Group) -> Option<Vec<Item>> {
+pub(crate) unsafe fn items(count: u32, groups: *const Group) -> Option<Few<Item, 16>> {
     if groups.is_null() || count as usize > MOST {
         return None;
     }
-    let mut out = Vec::new();
+    let mut out = Few::with_capacity(0);
     for g in 0..count as usize {
         // SAFETY: the caller's; possibly unaligned (copied out).
         let group = unsafe { groups.add(g).read_unaligned() };
@@ -259,11 +319,11 @@ pub(crate) unsafe fn items(count: u32, groups: *const Group) -> Option<Vec<Item>
 ///
 /// # Safety
 /// As [`items`].
-pub(crate) unsafe fn blobs<'a>(count: u32, groups: *const Group) -> Option<Vec<&'a [u8]>> {
+pub(crate) unsafe fn blobs<'a>(count: u32, groups: *const Group) -> Option<Few<&'a [u8], 8>> {
     if groups.is_null() || count as usize > MOST {
         return None;
     }
-    let mut out = Vec::with_capacity(count as usize + 1);
+    let mut out = Few::with_capacity(count as usize + 1);
     // SAFETY: the caller's.
     out.push(unsafe { std::slice::from_raw_parts(groups.cast::<u8>(), count as usize * size_of::<Group>()) });
     let mut total = 0usize;
@@ -288,13 +348,13 @@ pub(crate) unsafe fn blobs<'a>(count: u32, groups: *const Group) -> Option<Vec<&
 /// The groups of a carried call (the words [`blobs`] became, each blob
 /// padded to whole words), pointing into `words`; `None` if they do not
 /// fit.
-pub(crate) fn rebuild(count: u32, words: &[u64]) -> Option<Vec<Group>> {
+pub(crate) fn rebuild(count: u32, words: &[u64]) -> Option<Few<Group, 8>> {
     let count = count as usize;
     let head = count * size_of::<Group>() / 8;
     if count > MOST || words.len() < head {
         return None;
     }
-    let mut groups = Vec::with_capacity(count);
+    let mut groups = Few::with_capacity(count);
     let mut at = head;
     for g in 0..count {
         // SAFETY: inside `words` (checked above); plain data.
@@ -1478,6 +1538,25 @@ mod tests {
             sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING
         );
         assert_eq!(widen_before(sync::EXECUTE_INDIRECT), sync::EXECUTE_INDIRECT);
+    }
+
+    #[test]
+    fn few_stays_inline_and_spills_past_capacity() {
+        let mut f: Few<u32, 4> = Few::with_capacity(0);
+        for x in 1..=4 {
+            f.push(x);
+        }
+        assert!(matches!(f, Few::Inline { len: 4, .. }));
+        assert_eq!(&*f, &[1, 2, 3, 4]);
+        f.push(5);
+        assert!(matches!(f, Few::Heap(_)));
+        assert_eq!(&*f, &[1, 2, 3, 4, 5]);
+        assert_eq!(format!("{f:?}"), "[1, 2, 3, 4, 5]");
+
+        let mut pre: Few<u32, 4> = Few::with_capacity(6);
+        assert!(matches!(pre, Few::Heap(_)));
+        pre.push(9);
+        assert_eq!(&*pre, &[9]);
     }
 
     #[test]
