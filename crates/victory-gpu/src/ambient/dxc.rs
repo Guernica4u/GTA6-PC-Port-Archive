@@ -279,7 +279,7 @@ fn compile_with_args(source: &str, label: &str, args: &[&str], require_signed: b
                 let len: unsafe extern "system" fn(Object) -> usize = method(err_raw, 4);
                 let bytes = std::slice::from_raw_parts(ptr(err_raw), len(err_raw));
                 let msg = String::from_utf8_lossy(bytes);
-                tracing::warn!(label, msg = msg.trim_end_matches('\0').trim(), "DXC cs_6_6 compile error");
+                tracing::warn!(label, msg = msg.trim_end_matches('\0').trim(), "DXC compile error");
                 release(err_raw);
             }
             release(res);
@@ -328,9 +328,9 @@ pub(super) fn compile_cs66(source: &str, entry: &str, caps: Caps) -> Option<Vec<
     compile_with_args(source, entry, &args, true)
 }
 
-/// Compiles a standalone HLSL compute replacement (`cs_6_6`, entry `main`,
+/// Compiles a standalone HLSL replacement (`cs_6_6` or `vs_6_6`, entry `main`,
 /// `-O3 -Qstrip_reflect`) via `dxcompiler.dll`. Container digest is verified
 /// or populated afterward by `crate::shader_replace`.
-pub(crate) fn compile_replace_cs66(source: &str, name: &str) -> Option<Vec<u8>> {
-    compile_with_args(source, name, &["-E", "main", "-T", "cs_6_6", "-O3", "-Qstrip_reflect"], false)
+pub(crate) fn compile_replace_66(source: &str, name: &str, target: &str) -> Option<Vec<u8>> {
+    compile_with_args(source, name, &["-E", "main", "-T", target, "-O3", "-Qstrip_reflect"], false)
 }

@@ -1674,7 +1674,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
         return None;
     }
     let made = host.mapped_card_buffer(alloc, true);
-    if alloc <= (4 << 20) && mapped_vram_ok(host, alloc) {
+    if alloc <= (8 << 20) && mapped_vram_ok(host, alloc) {
         rebar_ripen();
     }
     if let Some((buf, ptr)) = made {
@@ -6006,9 +6006,10 @@ fn window_victims(entries: &[(u64, u64, usize)], keep: u64) -> Vec<usize> {
 }
 
 /// Once VRAM window allocations (`ReBAR` or `card` windows) reach 75% of their
-/// cap, evicts unused VRAM windows so cold windows from earlier areas do not pin
-/// VRAM slots and force newly streamed areas onto PCIe system RAM (`L0`).
-/// Uses 5 s under `VICTORY_NVIDIA` (for both ReBAR and card caps) and 10 s on
+/// cap under `VICTORY_NVIDIA` or 87.5% (`7/8`) of the `ReBAR` cap on AMD GPUs,
+/// evicts unused VRAM windows so cold windows from earlier areas do not pin
+/// VRAM slots while avoiding premature churn of active ReBAR windows. Uses 5 s
+/// under `VICTORY_NVIDIA` (for both ReBAR and card caps) and 15 s on
 /// non-NVIDIA / AMD GPUs (for ReBAR `mapped_used`).
 fn vram_window_idle_ms(
     nvidia_mode: bool,
@@ -6017,10 +6018,11 @@ fn vram_window_idle_ms(
     card_used: u64,
     card_most: u64,
 ) -> Option<u64> {
-    let mapped_busy = mapped_most > 0 && mapped_used >= mapped_most * 3 / 4;
     if !nvidia_mode {
-        return mapped_busy.then_some(10_000);
+        let mapped_busy = mapped_most > 0 && mapped_used >= mapped_most * 7 / 8;
+        return mapped_busy.then_some(15_000);
     }
+    let mapped_busy = mapped_most > 0 && mapped_used >= mapped_most * 3 / 4;
     let card_busy = card_most > 0 && card_used >= card_most * 3 / 4;
     (mapped_busy || card_busy).then_some(5_000)
 }
@@ -12677,8 +12679,9 @@ mod held_tests {
     fn vram_window_idle_evicts_cold_slots_when_cap_is_busy() {
         const MIB: u64 = 1 << 20;
         assert_eq!(super::vram_window_idle_ms(false, 100 * MIB, 512 * MIB, 800 * MIB, 1024 * MIB), None);
-        assert_eq!(super::vram_window_idle_ms(false, 400 * MIB, 512 * MIB, 0, 1024 * MIB), Some(10_000));
-        assert_eq!(super::vram_window_idle_ms(false, 512 * MIB, 512 * MIB, 1024 * MIB, 1024 * MIB), Some(10_000));
+        assert_eq!(super::vram_window_idle_ms(false, 400 * MIB, 512 * MIB, 0, 1024 * MIB), None);
+        assert_eq!(super::vram_window_idle_ms(false, 448 * MIB, 512 * MIB, 0, 1024 * MIB), Some(15_000));
+        assert_eq!(super::vram_window_idle_ms(false, 512 * MIB, 512 * MIB, 1024 * MIB, 1024 * MIB), Some(15_000));
         assert_eq!(super::vram_window_idle_ms(true, 100 * MIB, 512 * MIB, 200 * MIB, 1024 * MIB), None);
         assert_eq!(super::vram_window_idle_ms(true, 400 * MIB, 512 * MIB, 0, 1024 * MIB), Some(5_000));
         assert_eq!(super::vram_window_idle_ms(true, 0, 512 * MIB, 800 * MIB, 1024 * MIB), Some(5_000));

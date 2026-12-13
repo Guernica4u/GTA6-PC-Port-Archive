@@ -2063,29 +2063,21 @@ pub(crate) fn aside_texture_pass(at: usize) {
 /// lists of a frame. Skipped immediately when `victory-submit` is waiting.
 fn handed_textures(list: &HostList, heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, us: u64) {
     let us = if crate::list::thin::translating() { us.min(100) } else { us };
+    // Keep at most one thread in texture handback at a time: without this
+    // guard, multiple thin workers enter concurrently before SPENT_US updates
+    // and burn 20+ ms of thin-list budget during cruise. Check atomics and
+    // per-frame budget before touching `host.handed` so workers never convoy
+    // on the lock.
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if us == 0
         || crate::list::thin::current_work_heavy()
         || crate::list::thin::submit_waiting()
         || crate::list::thin::current_submitted()
         || crate::list::thin::urgent_waiting()
-        || host.handed.lock().unwrap_or_else(|e| e.into_inner()).len() == 0
+        || BUSY.load(Ordering::Relaxed)
     {
         return;
     }
-    // Keep at most one thin translating thread in texture handback at a time:
-    // without this guard, multiple thin workers enter concurrently before
-    // SPENT_US updates and burn 20+ ms of thin-list budget during cruise.
-    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if BUSY.swap(true, Ordering::Acquire) {
-        return;
-    }
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            BUSY.store(false, Ordering::Release);
-        }
-    }
-    let _busy = Guard;
     static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     static SPENT_US: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
@@ -2096,6 +2088,19 @@ fn handed_textures(list: &HostList, heap: &crate::descriptor::Heap, host: &crate
     if left == 0 {
         return;
     }
+    if host.handed.try_lock().map_or(true, |g| g.len() == 0) {
+        return;
+    }
+    if BUSY.swap(true, Ordering::Acquire) {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release);
+        }
+    }
+    let _busy = Guard;
     let _stall = crate::StallProbe::begin("handed_textures", us as usize, 0);
     let _cost = crate::list::thin::timed(crate::list::thin::Cost::Handed);
     let began = std::time::Instant::now();
@@ -4448,17 +4453,11 @@ impl State {
                 "a draw of the title's decoration bake: textures picked by index are uploaded first (VICTORY_BAKE_TEXTURES_MS=0: not)"
             );
         }
+        if aside && !bake && crate::host::aside::texture_pass(std::ptr::from_ref(heap) as usize) {
+            return;
+        }
         let _stall = crate::StallProbe::begin("early_textures", usize::from(bake), left as usize);
         let began = std::time::Instant::now();
-        if aside && !bake {
-            // The frame's first draw: the pass beside the lists is asked for
-            // (no list waits for it), and this list takes on a few of the
-            // slots it handed back.
-            handed_textures(list, heap, host, early_ms.saturating_mul(1000).min(handed_us()));
-            if crate::host::aside::texture_pass(std::ptr::from_ref(heap) as usize) {
-                return;
-            }
-        }
         // Fast path for exact decoration bakes (`Picks::These`): `bake::named()`
         // scrapes every 32-bit word `< heap.count()` (including `0u32`, small
         // ints, and buffer SRV/CBV slots), so non-texture slots must be ignored
@@ -4846,12 +4845,18 @@ impl State {
             (due, known, 0usize, 0, false, false)
         } else if handed_back {
             let thin = crate::list::thin::translating();
-            let (take_n, max_unprep) = if thin { (4, 1) } else { (16, 16) };
-            handed = host
-                .handed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take_prefer_prepared(take_n, max_unprep);
+            let (take_n, max_unprep) = (16, if thin { 1 } else { 16 });
+            handed = if thin {
+                let Ok(mut guard) = host.handed.try_lock() else {
+                    return End::Done;
+                };
+                guard.take_prefer_prepared(take_n, max_unprep)
+            } else {
+                host.handed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_prefer_prepared(take_n, max_unprep)
+            };
             let due: Vec<(u32, u64)> = handed.iter().map(|(index, slot)| (*index, slot.write)).collect();
             let known = vec![None; due.len()];
             (due, known, 0usize, HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed) as usize, false, false)
@@ -4996,6 +5001,7 @@ impl State {
         // Where in `due[due_start..]` the pass is, for slots handed back or
         // carried to the next aside piece.
         let mut reached = 0usize;
+        let mut aborted_unprepared = false;
         let mut last_uploaded: Option<u32> = None;
         for (offset, &(index, write)) in due[due_start..].iter().enumerate() {
             let knew = if has_known {
@@ -5464,6 +5470,22 @@ impl State {
                 }
                 continue;
             }
+            // Check thin-list urgency/time budget BEFORE hitting `ahead::take` or
+            // `readable()` so unprepared handback items abort without spinning
+            // `ahead` or stalling thin workers.
+            if handed_back
+                && crate::list::thin::translating()
+                && handed_slot.is_none_or(|s| s.prepared.is_none())
+                && (until.is_some_and(|u| std::time::Instant::now() >= u)
+                    || crate::list::thin::submit_waiting()
+                    || crate::list::thin::current_submitted()
+                    || crate::list::thin::urgent_waiting())
+            {
+                aborted_unprepared = true;
+                served = false;
+                end = End::Piece;
+                break;
+            }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
             let to_ahead = late && !tabled && texture.is_some_and(crate::pool::fresh);
@@ -5533,7 +5555,7 @@ impl State {
                         }
                         if crate::texture::handed_staged_full() {
                             served = false;
-                            end = End::Piece;
+                            end = End::Budget;
                             break;
                         }
                         let _ = crate::residency::take_staging_deferred();
@@ -5559,17 +5581,6 @@ impl State {
                     crate::list::ensure_state(list, resource, SHADER_RESOURCE);
                     prepared_used = Some(prep.clone());
                 } else {
-                    if handed_back
-                        && crate::list::thin::translating()
-                        && (until.is_some_and(|u| std::time::Instant::now() >= u)
-                            || crate::list::thin::submit_waiting()
-                            || crate::list::thin::current_submitted()
-                            || crate::list::thin::urgent_waiting())
-                    {
-                        served = false;
-                        end = End::Piece;
-                        break;
-                    }
                     if handed_back && crate::texture::ahead::pending(resource) {
                         tells.tell(index, write, Told::Later(frame, 1));
                         continue;
@@ -5755,7 +5766,12 @@ impl State {
             let upto = if end == End::Done { handed.len() } else { reached.saturating_sub(1) };
             let mut back = host.handed.lock().unwrap_or_else(|e| e.into_inner());
             back.release(&handed[..upto]);
-            back.put_back(&handed[upto..]);
+            if aborted_unprepared && upto < handed.len() {
+                back.put_back_tail(&handed[upto..upto + 1]);
+                back.put_back(&handed[upto + 1..]);
+            } else {
+                back.put_back(&handed[upto..]);
+            }
         }
         end
     }

@@ -5631,7 +5631,7 @@ fn alias_hot_cap() -> std::time::Duration {
 }
 
 /// Heat threshold at which a continuously-written aliased block escapes
-/// [`alias_hot_cap`] to full [`hot_rest`] (`VICTORY_ALIAS_HOT_ESCAPE`, default `2`;
+/// [`alias_hot_cap`] to full [`hot_rest`] (`VICTORY_ALIAS_HOT_ESCAPE`, default `3`;
 /// `0` keeps all alias blocks capped).
 fn alias_hot_escape() -> u8 {
     static ESCAPE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -5639,7 +5639,7 @@ fn alias_hot_escape() -> u8 {
         std::env::var("VICTORY_ALIAS_HOT_ESCAPE")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(2)
+            .unwrap_or(3)
     })
 }
 
@@ -5661,7 +5661,7 @@ fn alias_base_rest(rest: std::time::Duration) -> std::time::Duration {
     if rest.is_zero() || hot_rest().is_zero() {
         rest
     } else {
-        rest.max(std::time::Duration::from_millis(64))
+        rest.max(std::time::Duration::from_millis(28))
     }
 }
 

@@ -533,7 +533,13 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 let _ = std::panic::catch_unwind(sync_heaps_records);
                 // (What waits for the round has waited long enough.)
                 drop(_over);
-                let _ = std::panic::catch_unwind(maybe_sweep_idle_views);
+                let idle = {
+                    let r = rounds();
+                    r.0 == r.1
+                };
+                if idle {
+                    let _ = std::panic::catch_unwind(maybe_sweep_idle_views);
+                }
                 host::fresh_textures(view_heap_at);
             }
         });
@@ -740,15 +746,16 @@ fn sync_heaps_records() {
                 }
             }
         };
-        if before.len() < 64 {
+        if before.len() < 16 {
             run_before(&before);
         } else {
-            let jobs = before.len().div_ceil(records_a_job);
+            let before_chunk = if before.len() < 128 { 8 } else { records_a_job };
+            let jobs = before.len().div_ceil(before_chunk);
             if jobs <= 1 {
                 run_before(&before);
             } else {
                 crate::land::each_view(true, jobs, &|n| {
-                    run_before(before.chunks(records_a_job).nth(n).unwrap_or_default());
+                    run_before(before.chunks(before_chunk).nth(n).unwrap_or_default());
                 });
             }
         }
@@ -926,7 +933,7 @@ fn sync_heaps_records() {
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         };
-        if found.len() <= 1 || parts.len() < 128 {
+        if found.len() <= 1 || parts.len() < 16 {
             for n in 0..found.len() {
                 run_sync_job(n);
             }
@@ -963,10 +970,10 @@ fn sync_heaps_records() {
                 host.mirror(index, start + u64::from(index) * step, false);
             }
         };
-        if make.len() < 32 {
+        if make.len() < 8 {
             run_make(&make);
         } else {
-            let make_chunk = if make.len() < 128 { 16 } else { records_a_job };
+            let make_chunk = if make.len() < 128 { 8 } else { records_a_job };
             let jobs = make.len().div_ceil(make_chunk);
             if jobs <= 1 {
                 run_make(&make);
@@ -2846,8 +2853,8 @@ pub(crate) fn make_waiting_of(made: Vec<usize>) {
             }
         }
     }
-    const WAITING_CHUNK: usize = 16;
-    if work.len() < 32 {
+    const WAITING_CHUNK: usize = 8;
+    if work.len() < 8 {
         for &(host, index, handle) in &work {
             host.mirror(index, handle, true);
         }
