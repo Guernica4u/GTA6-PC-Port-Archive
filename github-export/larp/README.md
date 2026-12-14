@@ -1,15 +1,15 @@
 # larp GitHub export
 
-Issues, pull requests and comments from `larpcity/larp`, exported from the GitHub REST API on 2026-12-13.
+Issues, pull requests and comments from `larpcity/larp`, exported from the GitHub REST API on 2026-12-14.
 
 Each file in `data/` is gzipped JSON Lines: one API object per line, unchanged.
 
 | File | Contents | Items |
 |---|---|---|
-| `issues_and_prs.jsonl.gz` | every issue and PR (title, body, labels, state, author) | 5,828 |
-| `pulls.jsonl.gz` | PR details (head and base branch, merge state) | 2,748 |
-| `issue_comments.jsonl.gz` | conversation comments on issues and PRs | 31,357 |
-| `review_comments.jsonl.gz` | inline code-review comments | 608 |
+| `issues_and_prs.jsonl.gz` | every issue and PR (title, body, labels, state, author) | 5,831 |
+| `pulls.jsonl.gz` | PR details (head and base branch, merge state) | 2,750 |
+| `issue_comments.jsonl.gz` | conversation comments on issues and PRs | 31,590 |
+| `review_comments.jsonl.gz` | inline code-review comments | 610 |
 | `labels.jsonl.gz` | labels | 51 |
 
 Not included: PR approval reviews and images attached to comments (only their links).
