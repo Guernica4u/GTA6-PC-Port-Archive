@@ -6027,6 +6027,33 @@ fn vram_window_idle_ms(
     (mapped_busy || card_busy).then_some(5_000)
 }
 
+/// Combines the cap-based window idle timeout with live VRAM pressure tiers
+/// using `.min()`, so urgent VRAM pressure (`wanted`, `high_vram`, `over_target`)
+/// never waits behind the 15 s cap timeout.
+fn effective_vram_window_idle_ms(
+    cap_idle: Option<u64>,
+    mapped_most: u64,
+    wanted: bool,
+    high_vram: bool,
+    over_target: bool,
+) -> Option<u64> {
+    let pressure_idle = if mapped_most == 0 {
+        None
+    } else if wanted {
+        Some(2_000)
+    } else if high_vram {
+        Some(8_000)
+    } else if over_target {
+        Some(15_000)
+    } else {
+        None
+    };
+    match (cap_idle, pressure_idle) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Kept between sweeps so one sample near a watermark does not toggle the
 /// policy on the next submission.
 static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
@@ -6131,25 +6158,15 @@ pub(crate) fn let_go_idle() {
     let mapped_at_share = mapped_most > 0
         && vmem.is_some_and(|[budget, used, ..]| used >= budget / 100 * window_mapped_share());
     let over_target = vmem.is_some_and(|[budget, used, ..]| used > budget / 100 * (target + 1));
-    let high_vram = vmem.is_some_and(|[budget, used, ..]| used > budget / 100 * (target + 5));
-    let vram_idle = vram_window_idle_ms(
+    let high_vram = vmem.is_some_and(|[budget, used, ..]| used > budget / 100 * (target + 3));
+    let cap_idle = vram_window_idle_ms(
         victory_shader::emit::nvidia_mode(),
         WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
         mapped_most,
         WINDOW_CARD_BYTES.load(Ordering::Relaxed),
         window_card_most(),
-    )
-    .or(if mapped_most == 0 {
-        None
-    } else if wanted {
-        Some(2_000)
-    } else if high_vram {
-        Some(10_000)
-    } else if over_target {
-        Some(30_000)
-    } else {
-        None
-    });
+    );
+    let vram_idle = effective_vram_window_idle_ms(cap_idle, mapped_most, wanted, high_vram, over_target);
     let can_repromote_l0 = mapped_most > 0
         && !over_target
         && ((!mapped_at_share
@@ -12685,6 +12702,17 @@ mod held_tests {
         assert_eq!(super::vram_window_idle_ms(true, 100 * MIB, 512 * MIB, 200 * MIB, 1024 * MIB), None);
         assert_eq!(super::vram_window_idle_ms(true, 400 * MIB, 512 * MIB, 0, 1024 * MIB), Some(5_000));
         assert_eq!(super::vram_window_idle_ms(true, 0, 512 * MIB, 800 * MIB, 1024 * MIB), Some(5_000));
+    }
+
+    #[test]
+    fn effective_vram_window_idle_takes_min_with_pressure_tiers() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::effective_vram_window_idle_ms(Some(15_000), 512 * MIB, true, false, false), Some(2_000));
+        assert_eq!(super::effective_vram_window_idle_ms(Some(15_000), 512 * MIB, false, true, true), Some(8_000));
+        assert_eq!(super::effective_vram_window_idle_ms(None, 512 * MIB, false, false, true), Some(15_000));
+        assert_eq!(super::effective_vram_window_idle_ms(Some(5_000), 512 * MIB, false, true, true), Some(5_000));
+        assert_eq!(super::effective_vram_window_idle_ms(Some(15_000), 0, true, true, true), Some(15_000));
+        assert_eq!(super::effective_vram_window_idle_ms(None, 0, true, true, true), None);
     }
 
     #[test]

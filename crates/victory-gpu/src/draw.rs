@@ -4845,7 +4845,7 @@ impl State {
             (due, known, 0usize, 0, false, false)
         } else if handed_back {
             let thin = crate::list::thin::translating();
-            let (take_n, max_unprep) = (16, if thin { 1 } else { 16 });
+            let (take_n, max_unprep) = (16, if thin { 4 } else { 16 });
             handed = if thin {
                 let Ok(mut guard) = host.handed.try_lock() else {
                     return End::Done;
@@ -5554,18 +5554,17 @@ impl State {
                             continue;
                         }
                         if crate::texture::handed_staged_full() {
-                            served = false;
-                            end = End::Budget;
-                            break;
+                            None
+                        } else {
+                            let _ = crate::residency::take_staging_deferred();
+                            let p = crate::texture::prepare_staging_detached(resource, first);
+                            if crate::residency::take_staging_deferred() || crate::residency::upload_refused() {
+                                served = false;
+                                end = End::Budget;
+                                break;
+                            }
+                            p
                         }
-                        let _ = crate::residency::take_staging_deferred();
-                        let p = crate::texture::prepare_staging_detached(resource, first);
-                        if crate::residency::take_staging_deferred() || crate::residency::upload_refused() {
-                            served = false;
-                            end = End::Budget;
-                            break;
-                        }
-                        p
                     } else {
                         None
                     };

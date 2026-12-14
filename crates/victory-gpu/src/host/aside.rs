@@ -284,22 +284,55 @@ pub(crate) struct HandedSlot {
     pub(crate) there: Option<u64>,
 }
 
+type SlotMap<V> = std::collections::HashMap<u32, V, std::hash::BuildHasherDefault<AddressHash>>;
+
 /// Slots the texture pass beside the lists left to them, in the order they
 /// were handed back, each once (a view heap's, `HostHeap::handed`), and
 /// those a list has taken and serves now. The pass leaves them alone while
 /// they are here as the same write.
 #[derive(Default)]
 pub(crate) struct Handed {
-    order: std::collections::VecDeque<u32>,
-    slots: std::collections::HashMap<u32, HandedSlot>,
-    serving: std::collections::HashMap<u32, u64>,
+    /// Queued indices whose slot is fast on lists (`slot.same || slot.prepared.is_some()`).
+    fast_order: std::collections::VecDeque<u32>,
+    /// Queued indices whose slot has no detached staging and is not `same`.
+    unprep_order: std::collections::VecDeque<u32>,
+    slots: SlotMap<HandedSlot>,
+    serving: SlotMap<u64>,
 }
 
 impl Handed {
+    #[inline]
+    fn is_fast(slot: &HandedSlot) -> bool {
+        slot.same || slot.prepared.is_some()
+    }
+
+    #[inline]
+    fn push_order(&mut self, index: u32, fast: bool, front: bool) {
+        let queue = if fast { &mut self.fast_order } else { &mut self.unprep_order };
+        if front {
+            queue.push_front(index);
+        } else {
+            queue.push_back(index);
+        }
+    }
+
+    fn restore_slot(&mut self, index: u32, slot: &HandedSlot, front: bool) {
+        if self.slots.get(&index).is_some_and(|cur| cur.write > slot.write) {
+            return;
+        }
+        let fast = Self::is_fast(slot);
+        let prev = self.slots.insert(index, slot.clone()).map(|s| Self::is_fast(&s));
+        if prev != Some(fast) {
+            self.push_order(index, fast, front);
+        }
+    }
+
     /// Slot `index` waits for a list.
     pub(crate) fn hand(&mut self, index: u32, slot: HandedSlot) {
-        if self.slots.insert(index, slot).is_none() {
-            self.order.push_back(index);
+        let fast = Self::is_fast(&slot);
+        let prev = self.slots.insert(index, slot).map(|s| Self::is_fast(&s));
+        if prev != Some(fast) {
+            self.push_order(index, fast, false);
         }
     }
 
@@ -315,34 +348,39 @@ impl Handed {
         self.take_prefer_prepared(n, n)
     }
 
-    /// Up to `n` slots for a list to serve, preferring entries that are fast
-    /// on lists (`slot.same` or detached `prepared` staging) and capping
-    /// unprepared fallback entries at `max_unprepared` while preserving FIFO
-    /// ordering among skipped unprepared entries.
+    /// Up to `n` slots for a list to serve in O(n) amortized time: fast entries
+    /// (`slot.same || slot.prepared.is_some()`) pop first in FIFO order, followed
+    /// by up to `max_unprepared` unprepared entries in FIFO order.
     pub(crate) fn take_prefer_prepared(&mut self, n: usize, max_unprepared: usize) -> Vec<(u32, HandedSlot)> {
-        let mut out = Vec::new();
-        let mut deferred = Vec::new();
-        let mut unprep_taken = 0usize;
+        let mut out = Vec::with_capacity(n.min(self.slots.len()));
         while out.len() < n
-            && let Some(index) = self.order.pop_front()
+            && let Some(index) = self.fast_order.pop_front()
         {
             let Some(slot) = self.slots.get(&index) else {
                 continue;
             };
-            let prepared = slot.same || slot.prepared.is_some();
-            if !prepared && unprep_taken >= max_unprepared {
-                deferred.push(index);
+            if !Self::is_fast(slot) {
                 continue;
-            }
-            if !prepared {
-                unprep_taken += 1;
             }
             let slot = self.slots.remove(&index).expect("checked");
             self.serving.insert(index, slot.write);
             out.push((index, slot));
         }
-        for index in deferred.into_iter().rev() {
-            self.order.push_front(index);
+        let mut unprep_taken = 0usize;
+        while out.len() < n
+            && unprep_taken < max_unprepared
+            && let Some(index) = self.unprep_order.pop_front()
+        {
+            let Some(slot) = self.slots.get(&index) else {
+                continue;
+            };
+            if Self::is_fast(slot) {
+                continue;
+            }
+            unprep_taken += 1;
+            let slot = self.slots.remove(&index).expect("checked");
+            self.serving.insert(index, slot.write);
+            out.push((index, slot));
         }
         out
     }
@@ -360,9 +398,7 @@ impl Handed {
     pub(crate) fn put_back(&mut self, slots: &[(u32, HandedSlot)]) {
         self.release(slots);
         for (index, slot) in slots.iter().rev() {
-            if self.slots.insert(*index, slot.clone()).is_none() {
-                self.order.push_front(*index);
-            }
+            self.restore_slot(*index, slot, true);
         }
     }
 
@@ -371,9 +407,7 @@ impl Handed {
     pub(crate) fn put_back_tail(&mut self, slots: &[(u32, HandedSlot)]) {
         self.release(slots);
         for (index, slot) in slots.iter() {
-            if self.slots.insert(*index, slot.clone()).is_none() {
-                self.order.push_back(*index);
-            }
+            self.restore_slot(*index, slot, false);
         }
     }
 
@@ -595,17 +629,54 @@ mod tests {
         handed.hand(22, slot(3, true));
         handed.hand(23, slot(4, false));
 
-        // 21 and 22 have `same == true`, so both pop alongside the single unprepared slot 20.
+        // 21 and 22 have `same == true`, so both fast slots pop first, then the single unprepared slot 20.
         let taken = handed.take_prefer_prepared(4, 1);
-        assert_eq!(taken.iter().map(|s| s.0).collect::<Vec<_>>(), vec![20, 21, 22]);
+        assert_eq!(taken.iter().map(|s| s.0).collect::<Vec<_>>(), vec![21, 22, 20]);
         assert_eq!(handed.len(), 1);
 
         // Moving aborted unprepared slot 20 to the tail leaves 23 ahead of it.
-        handed.put_back_tail(&taken[..1]);
-        handed.release(&taken[1..]);
+        handed.release(&taken[..2]);
+        handed.put_back_tail(&taken[2..]);
         let next = handed.take_prefer_prepared(4, 4);
         assert_eq!(next.iter().map(|s| s.0).collect::<Vec<_>>(), vec![23, 20]);
         handed.release(&next);
+    }
+
+    #[test]
+    fn take_prefer_prepared_handles_fast_flip_and_large_unprep_backlog() {
+        let slot = |write, same| HandedSlot {
+            write,
+            same,
+            soon: false,
+            prepared: None,
+            there: None,
+        };
+        let mut handed = Handed::default();
+        for i in 0..2_000u32 {
+            handed.hand(i, slot(u64::from(i) + 1, false));
+        }
+        // Flip an existing unprepared slot (1500) to fast and add two fast slots at the tail.
+        handed.hand(1500, slot(2_001, true));
+        handed.hand(3000, slot(2_002, true));
+        handed.hand(3001, slot(2_003, true));
+
+        let taken = handed.take_prefer_prepared(4, 1);
+        assert_eq!(taken.iter().map(|s| s.0).collect::<Vec<_>>(), vec![1500, 3000, 3001, 0]);
+        assert_eq!(handed.len(), 1_998);
+        handed.release(&taken);
+
+        // Next call yields unprepared 1..=2 in FIFO order without duplicating flipped 1500.
+        let next = handed.take_prefer_prepared(2, 2);
+        assert_eq!(next.iter().map(|s| s.0).collect::<Vec<_>>(), vec![1, 2]);
+        handed.release(&next);
+
+        let drain = handed.take_prefer_prepared(3_000, 3_000);
+        assert_eq!(drain.len(), 1_996);
+        assert!(!drain.iter().any(|s| s.0 == 1500));
+        assert_eq!(drain.first().map(|s| s.0), Some(3));
+        assert_eq!(drain.last().map(|s| s.0), Some(1999));
+        assert_eq!(handed.len(), 0);
+        handed.release(&drain);
     }
 
     #[test]
