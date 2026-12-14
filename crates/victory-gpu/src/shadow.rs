@@ -6054,6 +6054,23 @@ fn effective_vram_window_idle_ms(
     }
 }
 
+/// VRAM percentage above `target` where aggressive 8 s ReBAR window eviction
+/// activates (`90%` for the default `85%` target, right below `room_percent`).
+#[inline]
+fn high_vram_percent(target: u64) -> u64 {
+    target + 5
+}
+
+/// Whether VRAM-driven pinned-window sweeps should force a lockstep
+/// `MirrorCache` flush across all translating threads. `MirrorCache` already
+/// self-expires on a staggered 180–300 frame (~3–5 s) cadence, so a forced
+/// global reset is only warranted for `<= 5 s` timeouts (`nvidia_mode` or
+/// active texture `wanted` pressure).
+#[inline]
+fn should_flush_mirror_caches_for_vram(nvidia_mode: bool, wanted: bool) -> bool {
+    nvidia_mode || wanted
+}
+
 /// Kept between sweeps so one sample near a watermark does not toggle the
 /// policy on the next submission.
 static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
@@ -6101,18 +6118,33 @@ pub(crate) fn let_go_idle() {
     // Clear thread-local `MirrorCache` and `HELD` caches periodically when
     // RAM pressure OR ruled/budget window eviction is active so idle windows
     // are not permanently pinned by thread-local caches.
-    let flush_caches = |interval_ms: u64| {
-        static ANEW: AtomicU64 = AtomicU64::new(0);
+    let flush_caches = |interval_ms: u64, flush_mirror: bool| {
+        static HELD_ANEW: AtomicU64 = AtomicU64::new(0);
+        static MIRROR_ANEW: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
-        let last = ANEW.load(Ordering::Relaxed);
-        if now >= last + interval_ms && ANEW.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            crate::descriptor::host::mirror_caches_anew();
+        let mut flushed = false;
+        if flush_mirror {
+            let last = MIRROR_ANEW.load(Ordering::Relaxed);
+            if now >= last + interval_ms
+                && MIRROR_ANEW.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            {
+                crate::descriptor::host::mirror_caches_anew();
+                flushed = true;
+            }
+        }
+        let last = HELD_ANEW.load(Ordering::Relaxed);
+        if now >= last + interval_ms
+            && HELD_ANEW.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
             let_go_held_everywhere();
+            flushed = true;
+        }
+        if flushed {
             LET_GO[2].fetch_add(1, Ordering::Relaxed);
         }
     };
     if idle_ms < 10_000 {
-        flush_caches(2_000);
+        flush_caches(2_000, true);
     }
     let mut keep = u64::MAX;
     if let Some(bytes) = budget
@@ -6149,7 +6181,7 @@ pub(crate) fn let_go_idle() {
             && ruled
             && loose_bytes > WINDOWS_MANY + (1 << 30))
     {
-        flush_caches(30_000);
+        flush_caches(30_000, true);
     }
     let mapped_most = window_mapped_most();
     let vmem = crate::host::host().and_then(|h| h.video_memory_cached());
@@ -6158,7 +6190,7 @@ pub(crate) fn let_go_idle() {
     let mapped_at_share = mapped_most > 0
         && vmem.is_some_and(|[budget, used, ..]| used >= budget / 100 * window_mapped_share());
     let over_target = vmem.is_some_and(|[budget, used, ..]| used > budget / 100 * (target + 1));
-    let high_vram = vmem.is_some_and(|[budget, used, ..]| used > budget / 100 * (target + 3));
+    let high_vram = vmem.is_some_and(|[budget, used, ..]| used > budget / 100 * high_vram_percent(target));
     let cap_idle = vram_window_idle_ms(
         victory_shader::emit::nvidia_mode(),
         WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
@@ -6277,13 +6309,18 @@ pub(crate) fn let_go_idle() {
         victims.into_iter().map(|i| eligible[i].2).collect()
     };
     if has_pinned_expired {
-        flush_caches(if victory_shader::emit::nvidia_mode() || wanted {
-            5_000
-        } else if high_vram {
-            15_000
-        } else {
-            30_000
-        });
+        let nvidia = victory_shader::emit::nvidia_mode();
+        let flush_mirror = should_flush_mirror_caches_for_vram(nvidia, wanted);
+        flush_caches(
+            if nvidia || wanted {
+                5_000
+            } else if high_vram {
+                15_000
+            } else {
+                30_000
+            },
+            flush_mirror,
+        );
     }
     if !candidate_keys.is_empty() {
         let gone: Vec<Arc<Shadow>> = {
@@ -12713,6 +12750,15 @@ mod held_tests {
         assert_eq!(super::effective_vram_window_idle_ms(Some(5_000), 512 * MIB, false, true, true), Some(5_000));
         assert_eq!(super::effective_vram_window_idle_ms(Some(15_000), 0, true, true, true), Some(15_000));
         assert_eq!(super::effective_vram_window_idle_ms(None, 0, true, true, true), None);
+    }
+
+    #[test]
+    fn vram_pressure_threshold_and_mirror_flush_gate() {
+        assert_eq!(super::high_vram_percent(85), 90);
+        assert!(!super::should_flush_mirror_caches_for_vram(false, false));
+        assert!(super::should_flush_mirror_caches_for_vram(false, true));
+        assert!(super::should_flush_mirror_caches_for_vram(true, false));
+        assert!(super::should_flush_mirror_caches_for_vram(true, true));
     }
 
     #[test]
