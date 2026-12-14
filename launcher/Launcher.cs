@@ -25,8 +25,8 @@ using System.Xml;
 [assembly: AssemblyTitle("GTA VI Launcher")]
 [assembly: AssemblyDescription("Runs your game dump through the PC port runtimes")]
 [assembly: AssemblyProduct("GTA VI Launcher")]
-[assembly: AssemblyVersion("1.13.0.0")]
-[assembly: AssemblyFileVersion("1.12.0.0")]
+[assembly: AssemblyVersion("1.14.1.0")]
+[assembly: AssemblyFileVersion("1.14.1.0")]
 
 // One runtime project, as the archive's site describes it.
 class Runtime
@@ -74,7 +74,7 @@ class Runtime
             var b = Known;
             if (Key == "leonida-new") return Path.Combine(Dir, @"d3d12\target\diag\leonida.exe"); // its own build script makes the diag profile, and its play script runs that
             return Path.Combine(Dir, @"target\release\" + (b != null ? b[0] : Key == "xcl" ? "xcl.exe" : Key == "kelvaroq" ? "kelvaroq.exe" :
-                Key == "larp" ? "larp.exe" : Key == "revictory-rdna3" ? "ReVictory-RDNA3.exe" : "victory.exe"));
+                Key == "larp" ? "larp.exe" : Key == "revictory-rdna3" ? "ReVictory-RDNA3.exe" : Key == "vodka" ? "vodka.exe" : "victory.exe"));
         }
     }
     public bool Installed { get { return File.Exists(Exe); } }
@@ -87,6 +87,7 @@ class Runtime
         get
         {
             if (LinuxOnly) return null;
+            if (Key == "vodka") return VodkaInstall;
             if (Release == null)
             {
                 string clone = Directory.Exists(Dir) ? "" :
@@ -111,7 +112,31 @@ class Runtime
     }
 
     // Pulls the archive's newest copy of its branch into its folder and rebuilds it there.
-    public string Update { get { return "cd /d \"" + Dir + "\" && git fetch --depth 1 origin " + Branch + "/main && git reset -q --hard FETCH_HEAD && " + Build; } }
+    public string Update { get { return Key == "vodka" ? VodkaInstall : "cd /d \"" + Dir + "\" && git fetch --depth 1 origin " + Branch + "/main && git reset -q --hard FETCH_HEAD && " + Build; } }
+
+    // VODKA (skuza-oss/vodka) isn't in the archive: its newest GitHub release, checked against that release's SHA256SUMS.txt,
+    // unpacked into target\release (the old copy replaced; saves and caches live in victory-data), then its own get-runtimes.ps1
+    // fetches the D3D12, DLSS, Streamline, FSR and SDL3 files it needs, each hash-pinned by its author.
+    public const string VodkaApi = "https://api.github.com/repos/skuza-oss/vodka/releases/latest";
+    string VodkaInstall
+    {
+        get
+        {
+            string d = Path.Combine(Dir, @"target\release");
+            return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; " +
+                "[Net.ServicePointManager]::SecurityProtocol='Tls12'; $r=Invoke-RestMethod -UseBasicParsing '" + VodkaApi + "'; " +
+                "$t=Join-Path '" + Launcher.Data + "' 'tmp\\vodka'; Remove-Item -Recurse -Force $t -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $t | Out-Null; " +
+                "foreach ($n in 'vodka-win64.zip','SHA256SUMS.txt') { Write-Host ('Downloading ' + $n + ' (VODKA ' + $r.tag_name + ')...'); " +
+                "Invoke-WebRequest -UseBasicParsing ($r.assets | ? { $_.name -eq $n }).browser_download_url -OutFile (Join-Path $t $n) }; " +
+                "$z=Join-Path $t 'vodka-win64.zip'; $want=((Get-Content (Join-Path $t 'SHA256SUMS.txt') | ? { $_ -match 'vodka-win64.zip' }) -split '\\s+')[0]; " +
+                "if (-not $want -or (Get-FileHash $z -Algorithm SHA256).Hash -ne $want) { Remove-Item -Recurse -Force $t; throw 'vodka-win64.zip does not match its release checksum. Nothing was kept.' }; " +
+                "$x=Join-Path $t 'x'; Expand-Archive $z $x -Force; $e=Get-ChildItem $x -Recurse -Filter 'vodka.exe' | Select-Object -First 1; if (-not $e) { throw 'No vodka.exe in the download.' }; " +
+                "$d='" + d + "'; Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $d | Out-Null; " +
+                "Get-ChildItem $e.DirectoryName | Move-Item -Destination $d -Force; Remove-Item -Recurse -Force $t; " +
+                "& (Join-Path $d 'scripts\\get-runtimes.ps1') -Destination $d -Components D3D12,DLSS,Streamline,MFG,FSR,SDL3; " +
+                "Set-Content (Join-Path $d 'vodka-version.txt') $r.tag_name; Write-Host ('Installed VODKA ' + $r.tag_name + '.')\"";
+        }
+    }
 
     public const string LarpFull = "https://github.com/larpcity/larp/releases/download/v1.3.0/larp-v1.3.0-windows-FULL.zip";
     public const string LarpFullSha = "4B8E5AA91FEB90FF199679624EFEF402DC9864D11773533FC7D075D734873BE7";
@@ -146,6 +171,9 @@ class Runtime
         }
     }
 
+    // The console profile from the tool's config (Conversion tab → Config): series-s or series-x.
+    string Console { get { string c; return Launcher.ToolConfig(Key).TryGetValue("console", out c) && c == "series-x" ? "series-x" : "series-s"; } }
+
     public string Run(string game)
     {
         // A ready-made build starts through the script it ships with.
@@ -158,7 +186,14 @@ class Runtime
         if (Key == "dexnom") return exe + "run \"" + game + "\" --execute --console series-x --unimplemented trap";
         // Its play.ps1 sets the tuned VICTORY_* switches and keeps our paths; exit with victory's code so a failure stays readable.
         // As LarpCity's own series-s.cmd: Series S (1080p, DLSS/FSR from the dlss\ fsr\ folders beside larp.exe) suits 8 GB cards; -skipToIIS skips the intro movies.
-        if (Key == "larp") return exe + "run \"" + game + "\" --execute --console series-s -- -skipToIIS";
+        if (Key == "larp") return exe + "run \"" + game + "\" --execute --console " + Console + " -- -skipToIIS";
+        if (Key == "vodka") // as its README's command line: the runtimes get-runtimes.ps1 put beside vodka.exe
+        {
+            string d = Path.GetDirectoryName(Exe);
+            return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"$d='" + d + "'; $env:LARP_DLSS_PATH=Join-Path $d 'dlss'; " +
+                "$env:LARP_STREAMLINE_DIR=Join-Path $d 'streamline'; $env:LARP_MFG_UNLOCKER=Join-Path $d 'mfg\\MFGUnlocker.dll'; $env:LARP_FSR_PATH=Join-Path $d 'fsr'; " +
+                "& (Join-Path $d 'vodka.exe') run '" + game + "' --execute --console " + Console + "; exit $LASTEXITCODE\"";
+        }
         if (Key == "revictory-rdna3") // its play.ps1 sets larp's switches and its data folder, as its own launcher's Play
             return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& '" + Path.Combine(Dir, @"scripts\play.ps1") + "' -Exe '" + game + "'; exit $LASTEXITCODE\"";
         if (Key == "leonida-new")
@@ -183,12 +218,12 @@ static class Launcher
     public const string Archive = "https://github.com/Guernica4u/GTA6-PC-Port-Archive.git";
     const string ArchiveSite = "https://raw.githubusercontent.com/Guernica4u/GTA6-PC-Port-Archive/main/docs/index.html";
     static readonly string[] Wanted = { "ztrx", "hyphenn", "victory-fork", "victory", "xcl", "cool-fox", "kelvaroq", "victory-nvidia", "belobug", "victory-7900xtx",
-        "larp", "revictory-rdna3", "victory-xmem", "revictory", "foxhound", "leonida-new" }; // the user's picks, plus every project the site adds; kept even once gone or unpinned
+        "larp", "revictory-rdna3", "victory-xmem", "revictory", "foxhound", "leonida-new", "vodka" }; // the user's picks, plus every project the site adds; kept even once gone or unpinned
     public const string Repo = "https://github.com/Guernica4u/GTA6-PC-Port-Archive"; // the site's ${REPO}
     static readonly string[] Excluded = { "anyxboxx" }; // the user doesn't want it, even when it ranks
     static readonly Dictionary<string, string> Names = new Dictionary<string, string>
     {
-        { "hyphenn", "Hyphen" }, { "victory-fork", "Hyphen" }, { "dexnom", "DexNom" }, { "belobug", "Belobug" }, { "victory-7900xtx", "7900XTX" }, { "larp", "LarpCity" },
+        { "hyphenn", "Hyphen" }, { "victory-fork", "Hyphen" }, { "dexnom", "DexNom" }, { "belobug", "Belobug" }, { "victory-7900xtx", "7900XTX" }, { "larp", "LarpCity" }, { "vodka", "VODKA" },
     }; // cool_fox :CGBJ and NEWEST CGBJ private keep the site's names, as the user asked
     // The cards each is made for, where the site doesn't say: from their READMEs (ztrx: NVIDIA RTX only; VIctory tested on an RX 6700 XT; xcl developed on RDNA4).
     static readonly Dictionary<string, string> Gpus = new Dictionary<string, string> { { "ztrx", "nvidia" }, { "victory", "amd" }, { "xcl", "amd" } };
@@ -253,8 +288,12 @@ static class Launcher
 
     // Top 3 exactly as the site ranks its live projects (pinned places, then how far each gets, then name), plus the
     // user's picks, which stay listed even once gone: the archive still has their last copy.
+    // Portwatch's VODKA (2026-12-11: playable, 30-33 fps from 116 testers' reports, nearly all on NVIDIA).
+    const string Vodka = "  vodka: { repo: \"skuza-oss/vodka\", name: \"VODKA\", gpu: \"nvidia\", reached: 5, note: \"LarpCity fork for RTX cards: playable at 30-33 fps in testers' reports, DLSS frame generation on RTX 20-50.\" },\n";
+
     public static List<Runtime> Choose(List<Runtime> all)
     {
+        if (!all.Any(r => r.Key == "vodka")) all = all.Concat(ParseArchive(Vodka)).ToList();
         var ranked = all.Where(r => !Excluded.Contains(r.Key) && (!r.Gone || Wanted.Contains(r.Key)))
             .OrderBy(r => r.Top > 0 ? r.Top : int.MaxValue).ThenByDescending(r => r.Reached).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList();
         var top = ranked.Where(r => !r.Gone).Take(3).ToList();
@@ -287,6 +326,46 @@ static class Launcher
         "  \"victory-nvidia\": { repo: \"trustno1-coder/VIctory-NVIDIA\", name: \"VIctory-NVIDIA\", gpu: \"nvidia\", top: 8, branch: \"victory-nvidia\", reached: 5, note: \"Opening rooms at 26-30 fps on an RTX 5070 with DLSS. Needs 32 GB of RAM.\" },\n" +
         "  victory: { repo: \"Marvisak/VIctory\", name: \"VIctory\", branch: \"victory\", reached: 3, note: \"Menus and the world intro.\" },\n" +
         "  xcl: { repo: \"ivall/xcl\", name: \"xcl\", branch: \"xcl\", reached: 2, note: \"Its own code, not VIctory. Menus at 30 fps; gameplay not reached yet.\" },\n";
+
+    public static string ConfigFile(string key) { return Path.Combine(Data, "config", key + ".txt"); }
+    static bool Larpish(string key) { return key == "larp" || key == "vodka" || key == "revictory-rdna3"; }
+    public static string ConfigTemplate(string key, string name)
+    {
+        var t = new StringBuilder();
+        t.AppendLine("# " + name + ": settings PLAY starts it with. One per line, NAME=value; a line starting with # is off.");
+        if (key == "larp" || key == "vodka")
+            t.AppendLine("# console: series-s (1080p, suits 8 GB cards) or series-x (higher resolution, 12 GB or more)").AppendLine("console=series-s");
+        if (Larpish(key))
+            t.AppendLine("# Window: windowed, or borderless (fullscreen). Alt+Enter switches in the game.").AppendLine("LARP_DISPLAY_MODE=windowed")
+             .AppendLine("# Pipelines: all ~93,000 are built at the first start, which takes hours and ignores input until done; what is built is")
+             .AppendLine("# kept, so it can be closed and carried on later. Take the # off to skip that: starts in about a minute, but freezes")
+             .AppendLine("# for seconds and runs choppy whenever something new is drawn.").AppendLine("#LARP_LAZY_PIPELINES=1")
+             .AppendLine("# Output size: 1920x1080, 1440p, 4k ...").AppendLine("#LARP_RESOLUTION=1920x1080")
+             .AppendLine("# Frame rate cap: 30, 40, 60 ...").AppendLine("#LARP_FRAME_RATE=60")
+             .AppendLine("# Input: auto, mnk (mouse and keyboard) or pad").AppendLine("#LARP_CONTROLS=auto")
+             .AppendLine("# Button icons: auto, keys, xbox or playstation").AppendLine("#LARP_PROMPTS=auto")
+             .AppendLine("# NVIDIA Reflex: off, on or boost").AppendLine("#LARP_REFLEX=on")
+             .AppendLine("# FPS panel: small, medium or off").AppendLine("#LARP_PERF_OVERLAY=small");
+        else t.AppendLine("# Any environment variable the tool reads, e.g. from its README.");
+        return t.ToString();
+    }
+    public static Dictionary<string, string> ParseConfig(string text)
+    {
+        var d = new Dictionary<string, string>();
+        foreach (var line in text.Split('\n'))
+        {
+            string l = line.Trim();
+            int eq = l.IndexOf('=');
+            if (l.Length == 0 || l[0] == '#' || eq < 1) continue;
+            d[l.Substring(0, eq).Trim()] = l.Substring(eq + 1).Trim();
+        }
+        return d;
+    }
+    public static Dictionary<string, string> ToolConfig(string key)
+    {
+        try { var f = ConfigFile(key); if (File.Exists(f)) return ParseConfig(File.ReadAllText(f)); } catch { }
+        return ParseConfig(ConfigTemplate(key, key)); // nothing saved: the template's own lines
+    }
 
     public static string CachedArchive { get { return Path.Combine(Data, "archive.html"); } }
 
@@ -323,13 +402,15 @@ static class Launcher
         return best;
     }
 
-    public static Version CheckLauncher()
+    public static Version CheckLauncher() { return NewestLauncher(Fetch("https://api.github.com/repos/Guernica4u/GTA6-PC-Port-Archive/releases?per_page=100")); }
+
+    public static string Fetch(string url)
     {
         ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
         using (var wc = new WebClient { Encoding = Encoding.UTF8 })
         {
             wc.Headers["User-Agent"] = "GTA-VI-Launcher"; // GitHub's API refuses requests without one
-            return NewestLauncher(wc.DownloadString("https://api.github.com/repos/Guernica4u/GTA6-PC-Port-Archive/releases?per_page=100"));
+            return wc.DownloadString(url);
         }
     }
 
@@ -345,6 +426,15 @@ static class Launcher
     public static List<string> Outdated(IEnumerable<Runtime> list)
     {
         var res = new List<string>();
+        var vodka = list.FirstOrDefault(r => r.Key == "vodka" && r.Installed);
+        if (vodka != null)
+            try
+            {
+                string have = File.ReadAllText(Path.Combine(Path.GetDirectoryName(vodka.Exe), "vodka-version.txt")).Trim();
+                var m = Regex.Match(Fetch(Runtime.VodkaApi), "\"tag_name\": *\"([^\"]+)\"");
+                if (m.Success && m.Groups[1].Value != have) res.Add(vodka.Dir);
+            }
+            catch { } // offline, rate-limited, or installed without a version file
         string heads, o;
         if (Git("ls-remote " + Archive + " \"refs/heads/*/main\"", Here, out heads) != 0) return res;
         foreach (var rt in list.Where(r => r.Release == null && r.Installed && Directory.Exists(Path.Combine(r.Dir, ".git"))))
@@ -407,7 +497,7 @@ static class Launcher
             "  tuxbox: { repo: \"brcly/TuxBox\", name: \"TuxBox\", branch: \"tuxbox\", reached: 2 },\n" +
             "  \"leonida-old\": { repo: \"x/L\", gone: \"23 Nov 2026\", name: \"Leonida\", reached: 9 },\n";
         var keys = string.Join(",", Choose(ParseArchive(site)).Select(r => r.Key + r.Rank).ToArray());
-        if (keys != "larp1,revictory-rdna32,victory-xmem3,revictory0,leonida-new0,foxhound0,cool-fox0,victory-nvidia0,kelvaroq0,hyphenn0,victory-7900xtx0,ztrx0,belobug0,victory0,xcl0") return 5;
+        if (keys != "larp1,revictory-rdna32,victory-xmem3,revictory0,leonida-new0,foxhound0,cool-fox0,victory-nvidia0,kelvaroq0,hyphenn0,victory-7900xtx0,vodka0,ztrx0,belobug0,victory0,xcl0") return 5;
         // The download picker: ready-made builds install by download with their pinned checksum and start through their
         // own script; the last choice builds from source. A release-only entry is one build, no source.
         var all = ParseArchive(Builtin);
@@ -439,9 +529,16 @@ static class Launcher
             !rk("leonida-new").Run(@"C:\g\game.exe").Contains(@"play-d3d12.ps1' -Game 'C:\g'") || !rk("leonida-new").Build.Contains("build-nvidia.ps1") ||
             rk("victory-xmem").Install != null || !rk("victory-xmem").LinuxOnly || rk("larp").Name != "LarpCity" ||
             !rk("larp").Build.Contains(Runtime.LarpFullSha) || rk("revictory-rdna3").Build.Contains(Runtime.LarpFullSha)) return 17;
+        var vk = rk("vodka");
+        if (vk.Name != "VODKA" || !vk.Exe.EndsWith(@"runtimes\vodka\target\release\vodka.exe") || !vk.Install.Contains("SHA256SUMS.txt") || vk.Update != vk.Install ||
+            !vk.Install.Contains("get-runtimes.ps1") || !vk.Run(@"C:\g\game.exe").Contains(@"run 'C:\g\game.exe' --execute --console series-s")) return 18;
+        // Config files: NAME=value lines, # comments and blank lines skipped, the last value wins.
+        var cf = ParseConfig("# x=1\r\nconsole = series-x\r\n\r\nLARP_FRAME_RATE=60\r\nbad line\r\nLARP_FRAME_RATE=40\r\n");
+        if (cf.Count != 2 || cf["console"] != "series-x" || cf["LARP_FRAME_RATE"] != "40" || !ConfigTemplate("vodka", "VODKA").Contains("console=series-s") ||
+            ParseConfig(ConfigTemplate("vodka", "VODKA")).ContainsKey("LARP_LAZY_PIPELINES") || ParseConfig(ConfigTemplate("vodka", "VODKA"))["LARP_DISPLAY_MODE"] != "windowed" || ToolConfig("xcl").Count != 0) return 19;
         // Every runtime says which cards it's made for: the site's gpu, else the launcher's own list.
         if (string.Join(",", Choose(ParseArchive(Builtin)).Select(r => r.Key + ":" + r.Gpu).ToArray()) !=
-            "larp:nvidia amd,revictory-rdna3:nvidia amd,victory-xmem:amd,revictory:amd,leonida-new:amd nvidia,foxhound:nvidia amd,cool-fox:amd,victory-nvidia:nvidia,kelvaroq:nvidia,hyphenn:nvidia,victory-7900xtx:amd,ztrx:nvidia,belobug:amd,victory:amd,xcl:amd") return 14;
+            "larp:nvidia amd,revictory-rdna3:nvidia amd,victory-xmem:amd,revictory:amd,leonida-new:amd nvidia,foxhound:nvidia amd,cool-fox:amd,victory-nvidia:nvidia,kelvaroq:nvidia,hyphenn:nvidia,victory-7900xtx:amd,vodka:nvidia,ztrx:nvidia,belobug:amd,victory:amd,xcl:amd") return 14;
 
         // Opus packet lengths: 20 ms CELT, 2x10 ms SILK, 3x20 ms CELT (code 3, count in byte 2).
         if (OpusDecoder.Samples(new byte[] { 0xF8 }, 0, 1) != 960 || OpusDecoder.Samples(new byte[] { 0x01 }, 0, 1) != 960 ||
@@ -467,6 +564,24 @@ class LauncherForm : Form
     string exe, title, hover, state = "", runtimeKey; // state: "", "installing", "updating", "running"
     HashSet<string> outdated = new HashSet<string>(); // runtime folders with new code in the archive
     int scroll; // the Conversion list's first row shown
+    bool configOpen; // the Conversion tab shows the selected tool's config instead of the list
+    TextBox configBox;
+
+    void ShowConfig(bool open)
+    {
+        configOpen = open && tab == 1;
+        if (configOpen)
+        {
+            var rt = Current;
+            string f = Launcher.ConfigFile(rt.Key);
+            configBox.Tag = null; // no saving while it loads
+            configBox.Text = File.Exists(f) ? File.ReadAllText(f) : Launcher.ConfigTemplate(rt.Key, rt.Name);
+            configBox.Tag = f;
+            configBox.Select(0, 0);
+        }
+        configBox.Visible = configOpen;
+        Invalidate();
+    }
     Version newer; // a newer launcher release, once GitHub says so
     bool muted, moving, musicBusy;
     int tab, song; // tab: 0 Launcher, 1 Conversion, 2 Settings; song: index into GameMusic.Songs
@@ -554,6 +669,19 @@ class LauncherForm : Form
             catch { } // offline or rate-limited
         }) { IsBackground = true }.Start();
 
+        configBox = new TextBox
+        {
+            Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, WordWrap = false, BorderStyle = BorderStyle.None, Visible = false,
+            BackColor = Color.FromArgb(24, 20, 34), ForeColor = Color.White, Font = Fnt("Consolas", 14, "Courier New"),
+        };
+        configBox.TextChanged += (o, e) =>
+        {
+            var f = configBox.Tag as string;
+            if (f == null) return;
+            try { Directory.CreateDirectory(Path.GetDirectoryName(f)); File.WriteAllText(f, configBox.Text); }
+            catch (Exception ex) { Launcher.Error("Couldn't save the config: " + ex.Message); configBox.Tag = null; }
+        };
+        Controls.Add(configBox);
         LayoutUi();
         LoadGame(false);
         var timer = new System.Windows.Forms.Timer { Interval = 40 };
@@ -708,7 +836,8 @@ class LauncherForm : Form
                 Invalidate();
             }
             else if (h == "folder") { Directory.CreateDirectory(Backgrounds); Process.Start("explorer.exe", "\"" + Backgrounds + "\""); }
-            else if (h != null && h.StartsWith("tab")) { tab = int.Parse(h.Substring(3)); hover = null; Invalidate(); }
+            else if (h != null && h.StartsWith("tab")) { tab = int.Parse(h.Substring(3)); hover = null; ShowConfig(false); }
+            else if (h == "config") ShowConfig(!configOpen);
             else if (h != null && h.StartsWith("opt") && state == "")
             {
                 var rt = runtimes[int.Parse(h.Substring(3))];
@@ -816,6 +945,7 @@ class LauncherForm : Form
             psi.EnvironmentVariables["VICTORY_CACHE_DIR"] = Path.Combine(Launcher.Data, Path.GetFileName(rt.Dir), "cache"); // one per build
             psi.EnvironmentVariables["VICTORY_DATA_DIR"] = Path.Combine(Launcher.Data, "data");
             if (rt.Key == "dexnom") psi.EnvironmentVariables["VICTORY_DEBUG_HUD"] = "1"; // as victory-play.exe sets it
+            foreach (var kv in Launcher.ToolConfig(rt.Key)) if (kv.Key != "console") psi.EnvironmentVariables[kv.Key] = kv.Value; // the user's config
         });
         SetState("running");
         p.Exited += (o, e) => OnUi(() => SetState(""));
@@ -1226,9 +1356,27 @@ class LauncherForm : Form
     // Every runtime as a row: rank, name, how far it gets, installed or not. Click one to use it.
     void ConversionPage(Graphics g, int x, int w, Runtime cur, Color muted2)
     {
-        TextRenderer.DrawText(g, "CONVERSION TOOL", tagF, new Point(x, S(52)), Accent);
-        TextRenderer.DrawText(g, "The PC port runtime PLAY runs the game with. #1 to #3 are the archive's current top 3.", pathF, new Point(x, S(74)), muted2);
-        int y0 = S(108), rw = w - x - S(40);
+        TextRenderer.DrawText(g, configOpen ? "CONFIG · " + cur.Name.ToUpperInvariant() : "CONVERSION TOOL", tagF, new Point(x, S(52)), Accent);
+        string link = configOpen ? "‹ Back to the tools" : "Config for " + cur.Name + "  ›";
+        var lr = new Rectangle(w - S(40) - TextRenderer.MeasureText(link, pillF).Width - S(24), S(46), TextRenderer.MeasureText(link, pillF).Width + S(24), S(32));
+        hits["config"] = lr;
+        using (var path = Rounded(lr, S(6)))
+        using (var b = new SolidBrush(Color.FromArgb(hover == "config" ? 70 : 38, 255, 255, 255)))
+            g.FillPath(b, path);
+        TextRenderer.DrawText(g, link, pillF, lr, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        if (configOpen)
+        {
+            TextRenderer.DrawText(g, "Saved as you type, used the next time PLAY starts it. Lines starting with # are off.", pathF, new Point(x, S(84)), muted2);
+            var box = new Rectangle(x, S(116), w - x - S(40), ClientSize.Height - S(116) - S(20));
+            using (var path = Rounded(Rectangle.Inflate(box, S(2), S(2)), S(8)))
+            using (var b = new SolidBrush(Color.FromArgb(255, 24, 20, 34)))
+                g.FillPath(b, path);
+            var inner = Rectangle.Inflate(box, -S(12), -S(10));
+            if (configBox.Bounds != inner) configBox.Bounds = inner;
+            return;
+        }
+        TextRenderer.DrawText(g, "The PC port runtime PLAY runs the game with. #1 to #3 are the archive's current top 3.", pathF, new Point(x, S(84)), muted2);
+        int y0 = S(116), rw = w - x - S(40);
         var mid = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis;
         // Fixed-height rows; the mouse wheel scrolls them a whole row at a time when they don't all fit
         // (whole rows, since TextRenderer ignores a clip and half rows would spill over the heading).
