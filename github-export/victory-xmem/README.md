@@ -1,6 +1,6 @@
 # VIctory xmem GitHub export
 
-Issues, pull requests and comments from `lobomfz/VIctory-xmem`, exported from the GitHub REST API on 2026-12-14.
+Issues, pull requests and comments from `lobomfz/VIctory-xmem`, exported from the GitHub REST API on 2026-12-15.
 
 Each file in `data/` is gzipped JSON Lines: one API object per line, unchanged.
 
@@ -8,7 +8,7 @@ Each file in `data/` is gzipped JSON Lines: one API object per line, unchanged.
 |---|---|---|
 | `issues_and_prs.jsonl.gz` | every issue and PR (title, body, labels, state, author) | 583 |
 | `pulls.jsonl.gz` | PR details (head and base branch, merge state) | 800 |
-| `issue_comments.jsonl.gz` | conversation comments on issues and PRs | 2,413 |
+| `issue_comments.jsonl.gz` | conversation comments on issues and PRs | 2,417 |
 | `review_comments.jsonl.gz` | inline code-review comments | 9 |
 | `labels.jsonl.gz` | labels | 13 |
 
