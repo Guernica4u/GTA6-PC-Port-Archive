@@ -125,6 +125,12 @@ fi
 if [ -f "$root/deps/xess/libxess.dll" ]; then
   export VICTORY_XESS_DIR=$(win "$root/deps/xess")
 fi
+if [ -f "$root/deps/xefg/libxess_fg.dll" ] && [ -f "$root/deps/xefg/libxell.dll" ]; then
+  export VICTORY_XEFG_DIR=$(win "$root/deps/xefg")
+fi
+if [ -f "$root/deps/apex-nr/Apex Neural Rendering FG/dlssg/nvngx_dlssg.dll" ]; then
+  export VICTORY_APEX_NR_DIR=$(win "$root/deps/apex-nr/Apex Neural Rendering FG/dlssg")
+fi
 # Quiet: Wine, vkd3d-proton and DXVK log lines are off unless VERBOSE=1.
 if [ "${VERBOSE:-0}" != 1 ]; then
   export WINEDEBUG=-all VKD3D_DEBUG=none VKD3D_SHADER_DEBUG=none DXVK_LOG_LEVEL=none
@@ -274,7 +280,8 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   fi
   export BENCH_PROFILE="$bench_profile"
   if [ "${BENCH_USE_CONF:-0}" != 1 ]; then
-    unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FSR_HOST VICTORY_XESS VICTORY_XESS_HOST VICTORY_XESS_MV \
+    unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FRAMEGEN_PROVIDER VICTORY_FRAMEGEN_MULTIPLIER \
+      VICTORY_FSR_HOST VICTORY_XESS VICTORY_XESS_HOST VICTORY_XESS_MV \
       VICTORY_XESS_JITTER VICTORY_XESS_LOG VICTORY_UI_PLANE VICTORY_RENDER_SCALE VICTORY_PILLARBOX \
       VICTORY_ULTRAWIDE VICTORY_HUD_SCALE \
       VICTORY_LOD_SCALE VICTORY_SMALL_CULL VICTORY_VEHICLE_LOD_BIAS VICTORY_QUAD_GUARD VICTORY_BVH_HARDWARE \
@@ -310,8 +317,31 @@ source "$root/tools/ui-plane-default.sh"
 ui_plane_default "$mode" "$bench"
 source "$root/tools/display-env.sh"
 display_env_apply "$mode"
-if [ "${VICTORY_FIDELITYFX_FRAMEGEN:-}" = 1 ] && [ "$mode" = play ] && [ ! -f "$root/deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll" ]; then
-  stop "frame generation is not installed" "Run ./setup.sh fsr4 in $root, then start again. (Or take VICTORY_FIDELITYFX_FRAMEGEN out of run.conf.)"
+fg_provider=${VICTORY_FRAMEGEN_PROVIDER:-}
+fg_provider=${fg_provider#"${fg_provider%%[![:space:]]*}"}
+fg_provider=${fg_provider%"${fg_provider##*[![:space:]]}"}
+fg_provider=${fg_provider,,}
+if [ -z "$fg_provider" ] && [ "${VICTORY_FIDELITYFX_FRAMEGEN:-}" = 1 ]; then
+  fg_provider=fsr
+fi
+if [ "$mode" = play ]; then
+  case "$fg_provider" in
+    fsr|ffx|amd)
+      if [ ! -f "$root/deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll" ]; then
+        stop "frame generation is not installed" "Run ./setup.sh fsr4 in $root, then start again. (Or turn frame generation off in run.conf.)"
+      fi
+      ;;
+    xefg|xess|intel)
+      if [ -z "${VICTORY_XEFG_DIR:-}" ] && { [ ! -f "$root/deps/xefg/libxess_fg.dll" ] || [ ! -f "$root/deps/xefg/libxell.dll" ]; }; then
+        stop "Intel XeFG is not installed" "Run ./setup.sh xefg in $root, then start again. (Or change VICTORY_FRAMEGEN_PROVIDER in run.conf.)"
+      fi
+      ;;
+    apex|apex-nr|anr)
+      if [ -z "${VICTORY_APEX_NR_DIR:-}" ] && [ ! -f "$root/deps/apex-nr/Apex Neural Rendering FG/dlssg/nvngx_dlssg.dll" ]; then
+        stop "Apex NR frame generation is not installed" "Run ./setup.sh apex-nr in $root, then start again. (Or change VICTORY_FRAMEGEN_PROVIDER in run.conf.)"
+      fi
+      ;;
+  esac
 fi
 if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
 # lsfg-vk (Lossless Scaling frame generation, a Vulkan layer) only when asked for, by naming the profile

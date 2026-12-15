@@ -52,6 +52,11 @@
   <releases>
     <release version="@VERSION@" date="2026-12-15">
       <description>
+        <p>Add full Intel XeSS Frame Generation (XeFG) and Apex Neural Rendering (Apex NR 2×–6×) support: provider and multiplier selectors in Settings, one-click setup and SHA-256 freshness checks (./setup.sh xefg and ./setup.sh apex-nr) in Dashboard and Setup/Prepare, tailored 4K HUD companion banners, benchmark config labels, and 8 GB GPU VRAM recommendations.</p>
+      </description>
+    </release>
+    <release version="0.3.7" date="2026-12-15">
+      <description>
         <p>Add the in-game Quick Access Menu (QAM) with live PC and Console (Pindu Lobby) overlay styles, Mod Hub bridge, and GE-Proton Wayland Steam Overlay integration; add a native Saves and Profiles tab with atomic backups, cross-emulator import, and sync-folder checks; add Add to Steam, Quick Play desktop shortcut, inline crash recovery, play session history, filterable logs, keybinds editor, mod profiles, PipeWire Spotify bridge, and launch wrappers; ship matching DXVK d3d10core.dll for Direct2D mods; and fix startup log burst UI freezes and compact-width Mods hero layout.</p>
       </description>
     </release>

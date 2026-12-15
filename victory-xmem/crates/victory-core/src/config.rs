@@ -19,6 +19,10 @@ pub struct Config {
     pub fidelityfx_dir: Option<PathBuf>,
     /// Folder containing Intel XeSS (`libxess.dll`) for the optional XeSS profile.
     pub xess_dir: Option<PathBuf>,
+    /// Folder containing Intel XeSS Frame Generation (`libxess_fg.dll`, `libxell.dll`).
+    pub xefg_dir: Option<PathBuf>,
+    /// Folder containing Apex NR Frame Generation (`nvngx_dlssg.dll` and model packs).
+    pub apex_nr_dir: Option<PathBuf>,
     /// Root for all derived data. Always outside the repository.
     pub cache_dir: PathBuf,
     /// What titles write and must keep (persistent local storage). Never
@@ -43,6 +47,8 @@ struct FilePaths {
     game_dir: Option<PathBuf>,
     fidelityfx_dir: Option<PathBuf>,
     xess_dir: Option<PathBuf>,
+    xefg_dir: Option<PathBuf>,
+    apex_nr_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     #[serde(default)]
@@ -101,6 +107,8 @@ impl Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
             fidelityfx_dir: env_path("VICTORY_FIDELITYFX_DIR").or(file.fidelityfx_dir),
             xess_dir: env_path("VICTORY_XESS_DIR").or(file.xess_dir),
+            xefg_dir: env_path("VICTORY_XEFG_DIR").or(file.xefg_dir),
+            apex_nr_dir: env_path("VICTORY_APEX_NR_DIR").or(file.apex_nr_dir),
             cache_dir,
             data_dir,
             test_titles,
@@ -178,6 +186,32 @@ mod tests {
         let env = |k: &str| (k == "VICTORY_XESS_DIR").then(|| OsString::from("xess-from-env"));
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.xess_dir, Some(PathBuf::from("xess-from-env")));
+    }
+
+    #[test]
+    fn framegen_dirs_resolve_from_env_and_file() {
+        let file = FilePaths {
+            xefg_dir: Some("xefg-from-file".into()),
+            apex_nr_dir: Some("apex-from-file".into()),
+            ..Default::default()
+        };
+        let cfg = Config::resolve(file, None, |_| None).unwrap();
+        assert_eq!(cfg.xefg_dir, Some(PathBuf::from("xefg-from-file")));
+        assert_eq!(cfg.apex_nr_dir, Some(PathBuf::from("apex-from-file")));
+
+        let file = FilePaths {
+            xefg_dir: Some("xefg-from-file".into()),
+            apex_nr_dir: Some("apex-from-file".into()),
+            ..Default::default()
+        };
+        let env = |k: &str| match k {
+            "VICTORY_XEFG_DIR" => Some(OsString::from("xefg-from-env")),
+            "VICTORY_APEX_NR_DIR" => Some(OsString::from("apex-from-env")),
+            _ => None,
+        };
+        let cfg = Config::resolve(file, None, env).unwrap();
+        assert_eq!(cfg.xefg_dir, Some(PathBuf::from("xefg-from-env")));
+        assert_eq!(cfg.apex_nr_dir, Some(PathBuf::from("apex-from-env")));
     }
 
     #[test]

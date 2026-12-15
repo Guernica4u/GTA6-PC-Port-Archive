@@ -9410,6 +9410,13 @@ fn present_pace() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_PACE").is_none_or(|v| v != "0"))
 }
 
+#[derive(Clone, Copy)]
+struct DeferredDirect {
+    frame: u64,
+    next_extra: usize,
+    total_extra: usize,
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -9433,13 +9440,14 @@ struct Presenter {
     panel: panel::Panel,
     framegen: Option<crate::framegen::Presentation>,
     direct: Option<crate::framegen::Presentation>,
-    /// Four views per present list.
+    /// Eight views per present list (scene, ui, real, and up to 5 generated frames).
     direct_composer: Option<crate::compose::Composer>,
     direct_composer_failed: bool,
-    /// Lists copying the real frame to the back buffer, with the submission each last flew in.
+    /// Lists copying deferred frames to the back buffer, with the submission each last flew in.
     direct_copies: Vec<(HostList, u64)>,
-    /// The frame whose real image waits for its present.
-    deferred: Option<u64>,
+    /// The frame whose remaining generated frames (`3×–6×`) and real image wait
+    /// for their scheduled sub-slot presents.
+    deferred: Option<DeferredDirect>,
     present_timing: crate::framegen::PresentTiming,
 }
 
@@ -10203,7 +10211,7 @@ impl Host {
             let resized = unsafe {
                 p.swap_chain.ResizeBuffers(
                     if p.direct.is_some() {
-                        crate::framegen::DIRECT_BUFFERS
+                        crate::framegen::direct_buffers()
                     } else {
                         BUFFERS
                     },
@@ -10329,8 +10337,15 @@ impl Host {
                     frame,
                 )
             });
-            // The proxy composes the interface over real and generated frames
-            // alike, so it is not interpolated with the scene.
+            // Proxy UI handling: AMD's proxy composes the UI plane over both real
+            // and generated frames, while Intel XeFG expects the composed image in
+            // the real back buffer and uses tagged UI + HUD-less color for generated
+            // frames only.
+            let proxy_composes_real = p
+                .framegen
+                .as_ref()
+                .is_some_and(|fg| fg.proxy_composes_real_ui());
+            let ui_compose_slot = slot.map_or(0, |i| i + 1) * 2 + 1;
             let ui = planes
                 .filter(|_| generated)
                 .and_then(|(over, over_state, ..)| {
@@ -10338,7 +10353,7 @@ impl Host {
                     p.framegen.as_mut()?.ui_plane(
                         self,
                         p.composer.as_mut(),
-                        slot.map_or(0, |i| i + 1),
+                        ui_compose_slot,
                         copy,
                         over,
                         over_state,
@@ -10348,9 +10363,21 @@ impl Host {
                     )
                 });
             if let Some(fg) = &mut p.framegen {
-                fg.set_ui(ui.as_ref());
+                if proxy_composes_real {
+                    fg.set_ui(ui.as_ref());
+                } else {
+                    let hudless = ui
+                        .as_ref()
+                        .filter(|_| {
+                            [width, height] == [back_width, back_height]
+                                && frame_rect_arr == [0, 0, back_width, back_height]
+                                && crate::framegen::same_family(desc.Format, format)
+                        })
+                        .map(|_| (texture, [width, height], state));
+                    fg.set_xefg_ui(ui.as_ref().filter(|_| hudless.is_some()), hudless);
+                }
             }
-            let planes = planes.filter(|_| ui.is_none());
+            let planes = planes.filter(|_| !(proxy_composes_real && ui.is_some()));
             let composed = if let Some((over, over_state, base_fmt, over_fmt, over_cs)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
@@ -10375,7 +10402,7 @@ impl Host {
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
                     ));
                     list.ResourceBarrier(&pre);
-                    let compose_slot = slot.map_or(0, |i| i + 1);
+                    let compose_slot = slot.map_or(0, |i| i + 1) * 2;
                     let mode = blend_mode(format, hdr(), over_cs, over_fmt);
                     if let Err(err) = composer.record(
                         self,
@@ -10545,22 +10572,28 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            // With the interface composed by the frame generation proxy, the
-            // panel goes on it too: on the back buffer it would be interpolated
-            // and drawn under the interface. Either is the back buffer's size.
-            let panel_target = ui.as_ref().map_or(&back, |u| u.texture());
+            // With AMD's proxy composing the UI plane over both real and generated
+            // frames, draw the panel onto the UI plane alone; with Intel XeFG, draw
+            // it onto the real back buffer and onto any tagged UI plane as well.
             let panel_size = (p.width, p.height);
-            // The panel is laid out at the size it is drawn on, but reports
-            // the title's frame: with black bars that is the frame, not the
-            // window ([`crate::pillarbox`]).
-            p.panel.draw(
-                self,
-                copy,
-                panel_target,
-                panel_size,
-                (width, height),
-                format,
-            );
+            if proxy_composes_real {
+                let panel_target = ui.as_ref().map_or(&back, |u| u.texture());
+                p.panel.draw(
+                    self,
+                    copy,
+                    panel_target,
+                    panel_size,
+                    (width, height),
+                    format,
+                );
+            } else {
+                p.panel
+                    .draw(self, copy, &back, panel_size, (width, height), format);
+                if let Some(u) = &ui {
+                    p.panel
+                        .draw(self, copy, u.texture(), panel_size, (width, height), format);
+                }
+            }
             if let Some(u) = &ui {
                 u.finish(copy);
             }
@@ -10650,8 +10683,15 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             let timing = crate::framegen::PresentTiming::enabled();
             let started = timing.then(std::time::Instant::now);
-            // The proxy paces generated frames against the display.
-            let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
+            // The proxy paces generated frames: AMD proxy uses SyncInterval=1,
+            // Intel XeFG uses SyncInterval=0 so its background thread paces
+            // without stalling VIctory's submission sender on vblank.
+            let sync_interval = p
+                .framegen
+                .as_ref()
+                .filter(|_| generated)
+                .map_or(0, |fg| fg.proxy_sync_interval());
+            let status = p.swap_chain.Present(sync_interval, DXGI_PRESENT(0));
             let kind = if generated { "proxy" } else { "real" };
             let presented =
                 self.after_present(p, frame, started, status, generated, kind, &mut showing);
@@ -10715,7 +10755,7 @@ impl Host {
             match crate::compose::Composer::new(self, *format) {
                 Ok(c) => *direct_composer = Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, "FidelityFX frame generation (direct): no composer; real frames only");
+                    tracing::warn!(error = %e, "frame generation (direct): no composer; real frames only");
                     *direct_composer_failed = true;
                     fg.disable(swap_chain);
                     crate::framegen::discard_inputs();
@@ -10736,6 +10776,7 @@ impl Host {
         let crate::framegen::DirectTextures {
             scene,
             generated,
+            extra_composed,
             real,
         } = fg.direct_textures(self, copy, display, rect)?;
         // SAFETY: our swap chain.
@@ -10744,7 +10785,7 @@ impl Host {
         let Ok(gen_back) = (unsafe { swap_chain.GetBuffer::<ID3D12Resource>(gen_index) }) else {
             return None;
         };
-        let slot = |k: usize| i * 4 + k;
+        let slot = |k: usize| i * 8 + k;
         let (rect_t, full) = (
             (rect[0], rect[1], rect[2], rect[3]),
             (0, 0, display[0], display[1]),
@@ -10841,15 +10882,17 @@ impl Host {
             }
         };
         if let Err(e) = drawn {
-            tracing::warn!(error = %e, "FidelityFX frame generation (direct): the frame was not drawn for the generator");
+            tracing::warn!(error = %e, "frame generation (direct): the frame was not drawn for the generator");
             ui.finish(copy);
             return None;
         }
         fg.mark(self, copy, i, 2);
-        if !fg.generate_into(swap_chain, copy, &scene, &generated, display, rect) {
+        let made = fg.generate_into_many(swap_chain, copy, &scene, &generated, display, rect);
+        if made == 0 {
             ui.finish(copy);
             return None;
         }
+        let extra = (made - 1).min(extra_composed.len());
         fg.mark(self, copy, i, 3);
         panel.draw(
             self,
@@ -10866,12 +10909,15 @@ impl Host {
         let real_state = crate::framegen::REAL_STATE;
         // SAFETY: an open list; every texture lives through it.
         let composed = unsafe {
-            list.ResourceBarrier(&[
-                transition(&gen_back, present, target),
-                transition(&real, real_state, target),
-            ]);
+            let mut pre = Vec::with_capacity(2 + extra);
+            pre.push(transition(&gen_back, present, target));
+            pre.push(transition(&real, real_state, target));
+            for dst in extra_composed.iter().take(extra) {
+                pre.push(transition(dst, real_state, target));
+            }
+            list.ResourceBarrier(&pre);
             let ui_mode = blend_mode(fmt, hdr(), 0, fmt);
-            let composed = [(&generated, &gen_back, slot(2)), (&scene, &real, slot(3))]
+            let mut composed = [(&generated[0], &gen_back, slot(2)), (&scene, &real, slot(3))]
                 .into_iter()
                 .try_for_each(|(from, to, at)| {
                     composer.record(
@@ -10885,14 +10931,38 @@ impl Host {
                         ui_mode,
                     )
                 });
-            list.ResourceBarrier(&[
-                transition(&gen_back, target, present),
-                transition(&real, target, real_state),
-            ]);
+            if composed.is_ok() {
+                for (j, (from, to)) in generated[1..=extra]
+                    .iter()
+                    .zip(extra_composed.iter().take(extra))
+                    .enumerate()
+                {
+                    composed = composer.record(
+                        self,
+                        slot(4 + j),
+                        list,
+                        [(from, fmt), (ui.texture(), fmt)],
+                        to,
+                        (display[0], display[1]),
+                        full,
+                        ui_mode,
+                    );
+                    if composed.is_err() {
+                        break;
+                    }
+                }
+            }
+            let mut post = Vec::with_capacity(2 + extra);
+            post.push(transition(&gen_back, target, present));
+            post.push(transition(&real, target, real_state));
+            for dst in extra_composed.iter().take(extra) {
+                post.push(transition(dst, target, real_state));
+            }
+            list.ResourceBarrier(&post);
             composed
         };
         if let Err(e) = composed {
-            tracing::warn!(error = %e, "FidelityFX frame generation (direct): not composed");
+            tracing::warn!(error = %e, "frame generation (direct): not composed");
             return None;
         }
         fg.mark(self, copy, i, 4);
@@ -10905,7 +10975,7 @@ impl Host {
         crate::replay::record::present(texture, state);
         let mut showing = crate::timeline::span("the host's Present");
         let started = std::time::Instant::now();
-        // SAFETY: our swap chain; its current buffer holds G+U.
+        // SAFETY: our swap chain; its current buffer holds G[0]+U.
         let status = unsafe { swap_chain.Present(DIRECT_SYNC_INTERVAL, DXGI_PRESENT(0)) };
         crate::framegen::direct_presented(true, started.elapsed().as_micros() as u64);
         if crate::framegen::PresentTiming::enabled() {
@@ -10920,8 +10990,12 @@ impl Host {
             );
         }
         if status == windows::Win32::Foundation::S_OK {
-            *deferred = Some(frame);
-            crate::framegen::deferred(flown);
+            *deferred = Some(DeferredDirect {
+                frame,
+                next_extra: 0,
+                total_extra: extra,
+            });
+            crate::framegen::deferred(flown, extra + 1);
             showing.end();
             return Some(Some(false));
         }
@@ -10930,7 +11004,7 @@ impl Host {
             tracing::warn!(
                 ?status,
                 frame,
-                "FidelityFX frame generation (direct): a generated frame was not presented; the real one goes at once"
+                "frame generation (direct): a generated frame was not presented; the real one goes at once"
             );
         });
         let failed = status.is_err();
@@ -10938,23 +11012,69 @@ impl Host {
             fg.present_failed(swap_chain, status.0 as u32);
         }
         crate::framegen::direct_broken();
-        let presented = self.present_real(p, frame, !failed, &mut showing);
+        let presented = self.present_real(p, frame, 0, extra, !failed, &mut showing);
         showing.end();
         Some(presented.then_some(false))
     }
 
-    /// Whether the frame meter counted it.
+    /// Presents one composed extra generated frame (`extra_composed[idx]`) on
+    /// its scheduled sub-slot.
+    fn present_extra(&self, p: &mut Presenter, frame: u64, idx: usize) -> bool {
+        let Some(tex) = p
+            .direct
+            .as_ref()
+            .and_then(|fg| fg.extra_composed_texture(idx))
+        else {
+            return false;
+        };
+        if !self.copy_direct_texture(p, &tex) {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        // SAFETY: our swap chain; its current buffer holds G[idx+1]+U.
+        let status = unsafe { p.swap_chain.Present(DIRECT_SYNC_INTERVAL, DXGI_PRESENT(0)) };
+        crate::framegen::direct_presented(true, started.elapsed().as_micros() as u64);
+        if crate::framegen::PresentTiming::enabled() {
+            let count = p.direct.as_ref().map_or(0, |fg| fg.generated_count());
+            p.present_timing.record(
+                &p.swap_chain,
+                frame,
+                started,
+                status,
+                count,
+                true,
+                "gen",
+            );
+        }
+        status.is_ok()
+    }
+
+    /// Presents any remaining composed generated frames (`start_extra..total_extra`
+    /// for 3×–6×) followed by the deferred real frame. Returns whether the frame
+    /// meter counted the real frame.
     fn present_real(
         &self,
         p: &mut Presenter,
         frame: u64,
+        start_extra: usize,
+        total_extra: usize,
         generated: bool,
         showing: &mut crate::timeline::Span,
     ) -> bool {
-        if !self.copy_real(p) {
+        if generated {
+            for j in start_extra..total_extra {
+                if !self.present_extra(p, frame, j) {
+                    break;
+                }
+            }
+        }
+        let Some(real) = p.direct.as_ref().and_then(|fg| fg.real_texture()) else {
+            return false;
+        };
+        if !self.copy_direct_texture(p, &real) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
-                tracing::warn!(frame, "FidelityFX frame generation (direct): a real frame not copied to the back buffer; not presented");
+                tracing::warn!(frame, "frame generation (direct): a real frame not copied to the back buffer; not presented");
             });
             return false;
         }
@@ -10966,10 +11086,7 @@ impl Host {
     }
 
     // On the host queue right before its Present, so DXGI's current back buffer is the one written.
-    fn copy_real(&self, p: &mut Presenter) -> bool {
-        let Some(real) = p.direct.as_ref().and_then(|fg| fg.real_texture()) else {
-            return false;
-        };
+    fn copy_direct_texture(&self, p: &mut Presenter, src: &ID3D12Resource) -> bool {
         let finished = FINISHED.load(Ordering::Acquire);
         let Some(i) = p
             .direct_copies
@@ -10993,7 +11110,7 @@ impl Host {
                 copy.close();
                 return false;
             };
-            copy.keep(&real);
+            copy.keep(src);
             copy.keep(&back);
             let list = &copy.list;
             list.ResourceBarrier(&[transition(
@@ -11001,7 +11118,7 @@ impl Host {
                 D3D12_RESOURCE_STATE_PRESENT,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list.CopyResource(&back, &real);
+            list.CopyResource(&back, src);
             list.ResourceBarrier(&[transition(
                 &back,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -11049,7 +11166,7 @@ impl Host {
                 tracing::warn!(
                     ?status,
                     frame,
-                    "FidelityFX frame generation: present failed; off"
+                    "frame generation: present failed; off"
                 );
                 fg.present_failed(&p.swap_chain, status.0 as u32);
             }
@@ -11066,13 +11183,33 @@ impl Host {
     }
 
     fn flush_deferred(&self, p: &mut Presenter, trigger: crate::framegen::Trigger) {
-        let Some(frame) = p.deferred.take() else {
+        let Some(d) = p.deferred.take() else {
             return;
         };
         let mut showing = crate::timeline::span("the host's deferred Present");
-        self.present_real(p, frame, true, &mut showing);
+        self.present_real(p, d.frame, d.next_extra, d.total_extra, true, &mut showing);
         showing.end();
         crate::framegen::deferred_presented(trigger);
+    }
+
+    fn step_deferred(&self, p: &mut Presenter, trigger: crate::framegen::Trigger) {
+        let Some(mut d) = p.deferred else {
+            return;
+        };
+        if d.next_extra < d.total_extra {
+            let showing = crate::timeline::span("the host's deferred generated Present");
+            let _ = self.present_extra(p, d.frame, d.next_extra);
+            showing.end();
+            d.next_extra += 1;
+            p.deferred = Some(d);
+            crate::framegen::deferred_step_presented();
+        } else {
+            p.deferred = None;
+            let mut showing = crate::timeline::span("the host's deferred Present");
+            self.present_real(p, d.frame, d.total_extra, d.total_extra, true, &mut showing);
+            showing.end();
+            crate::framegen::deferred_presented(trigger);
+        }
     }
 
     /// On the sender between submissions.
@@ -11084,7 +11221,7 @@ impl Host {
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
         match presenter.as_mut() {
-            Some(p) if p.deferred.is_some() => self.flush_deferred(p, trigger),
+            Some(p) if p.deferred.is_some() => self.step_deferred(p, trigger),
             _ => crate::framegen::deferred_presented(crate::framegen::Trigger::Flush),
         }
     }
@@ -11119,7 +11256,7 @@ impl Host {
             let direct = crate::framegen::Presentation::direct(&self.queue, &desc);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 BufferCount: if direct.is_some() {
-                    crate::framegen::DIRECT_BUFFERS
+                    crate::framegen::direct_buffers()
                 } else {
                     BUFFERS
                 },

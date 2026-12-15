@@ -242,7 +242,7 @@ def setup_script_command(
     use_distrobox: bool = False,
 ) -> HostCommand:
     """Build command for `./setup.sh [step...]` (optionally via distrobox)."""
-    valid_steps = {"sdk", "dlls", "mesa", "vkd3d", "wine", "prefix", "victory", "fsr4", "xess"}
+    valid_steps = {"sdk", "dlls", "mesa", "vkd3d", "wine", "prefix", "victory", "fsr4", "xess", "xefg", "apex-nr"}
     for step in steps:
         if step not in valid_steps:
             raise ValueError(f"Unsupported setup.sh step: {step!r}")

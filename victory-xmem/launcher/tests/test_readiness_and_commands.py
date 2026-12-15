@@ -857,6 +857,101 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             self.assertTrue(rep_stale.xess_stale)
             self.assertIn("xess", rep_stale.missing_prepare_steps)
 
+    def test_xefg_and_apex_nr_readiness_commands_and_stale_pins(self) -> None:
+        from victory_launcher.core.version_control import detect_changed_setup_steps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            fg_bytes = b"fake-libxess-fg"
+            xell_bytes = b"fake-libxell"
+            apex_bytes = b"fake-nvngx-dlssg"
+            fg_hash = hashlib.sha256(fg_bytes).hexdigest()
+            xell_hash = hashlib.sha256(xell_bytes).hexdigest()
+            apex_hash = hashlib.sha256(apex_bytes).hexdigest()
+            (repo / "setup.sh").write_text(
+                f"XEFG_DLL=(https://example.invalid/libxess_fg.dll {fg_hash})\n"
+                f"XELL_DLL=(https://example.invalid/libxell.dll {xell_hash})\n"
+                f"APEX_NR=(https://example.invalid/anr.zip {'a' * 64})\n"
+                f"APEX_NR_DLL_SHA={apex_hash}\n",
+                encoding="utf-8",
+            )
+            (repo / "run.conf.default").write_text(
+                "VICTORY_FSR=\nVICTORY_FRAMEGEN_PROVIDER=\nVICTORY_FRAMEGEN_MULTIPLIER=2\n"
+                "VICTORY_FIDELITYFX_FRAMEGEN=0\n",
+                encoding="utf-8",
+            )
+            (repo / "run.conf").write_text("GAME=/game\n", encoding="utf-8")
+
+            self.assertEqual(
+                setup_script_command(repo, ["xefg"]).argv,
+                ("bash", str(repo / "setup.sh"), "xefg"),
+            )
+            self.assertEqual(
+                setup_script_command(repo, ["apex-nr"]).argv,
+                ("bash", str(repo / "setup.sh"), "apex-nr"),
+            )
+            self.assertEqual(
+                detect_changed_setup_steps([], setup_sh_diff="+XEFG_DLL=(u h)\n+APEX_NR_DLL_SHA=abc\n"),
+                ["xefg", "apex-nr"],
+            )
+
+            # Both optional when off and not installed.
+            doc_off = RunConfDocument.load(repo)
+            rep_off = inspect_readiness(repo, doc_off, game_dir_valid=True)
+            self.assertEqual(next(i for i in rep_off.items if i.step_id == "xefg").status, StepStatus.OPTIONAL)
+            self.assertEqual(next(i for i in rep_off.items if i.step_id == "apex-nr").status, StepStatus.OPTIONAL)
+            self.assertNotIn("xefg", rep_off.missing_prepare_steps)
+            self.assertNotIn("apex-nr", rep_off.missing_prepare_steps)
+
+            # Selecting xefg demands setup.sh xefg (not fsr4).
+            (repo / "run.conf").write_text(
+                "GAME=/game\nVICTORY_FRAMEGEN_PROVIDER=xefg\n",
+                encoding="utf-8",
+            )
+            doc_xefg = RunConfDocument.load(repo)
+            rep_xefg_miss = inspect_readiness(repo, doc_xefg, game_dir_valid=True)
+            self.assertTrue(rep_xefg_miss.xefg_requested)
+            self.assertFalse(rep_xefg_miss.framegen_requested)
+            self.assertIn("xefg", rep_xefg_miss.missing_prepare_steps)
+            self.assertEqual(next(i for i in rep_xefg_miss.items if i.step_id == "xefg").status, StepStatus.NEEDS_ACTION)
+
+            # Installing matching XeFG DLLs marks OK; mutating libxell marks stale.
+            xefg_dir = repo / "deps" / "xefg"
+            xefg_dir.mkdir(parents=True)
+            (xefg_dir / "libxess_fg.dll").write_bytes(fg_bytes)
+            (xefg_dir / "libxell.dll").write_bytes(xell_bytes)
+            rep_xefg_ok = inspect_readiness(repo, doc_xefg, game_dir_valid=True)
+            self.assertEqual(next(i for i in rep_xefg_ok.items if i.step_id == "xefg").status, StepStatus.OK)
+            self.assertNotIn("xefg", rep_xefg_ok.missing_prepare_steps)
+            (xefg_dir / "libxell.dll").write_bytes(b"stale")
+            rep_xefg_stale = inspect_readiness(repo, doc_off, game_dir_valid=True)
+            self.assertTrue(rep_xefg_stale.xefg_stale)
+            self.assertIn("xefg", rep_xefg_stale.missing_prepare_steps)
+
+            # Selecting apex demands setup.sh apex-nr, marks OK once installed, and detects stale DLL.
+            (repo / "run.conf").write_text(
+                "GAME=/game\nVICTORY_FRAMEGEN_PROVIDER=apex\nVICTORY_FRAMEGEN_MULTIPLIER=4\n",
+                encoding="utf-8",
+            )
+            doc_apex = RunConfDocument.load(repo)
+            rep_apex_miss = inspect_readiness(repo, doc_apex, game_dir_valid=True)
+            self.assertTrue(rep_apex_miss.apex_requested)
+            self.assertIn("apex-nr", rep_apex_miss.missing_prepare_steps)
+
+            apex_dir = repo / "deps" / "apex-nr" / "Apex Neural Rendering FG" / "dlssg"
+            apex_dir.mkdir(parents=True)
+            (apex_dir / "nvngx_dlssg.dll").write_bytes(apex_bytes)
+            (apex_dir / "nr_fg.ini").write_text("build = user\n", encoding="utf-8")
+            rep_apex_ok = inspect_readiness(repo, doc_apex, game_dir_valid=True)
+            self.assertEqual(next(i for i in rep_apex_ok.items if i.step_id == "apex-nr").status, StepStatus.OK)
+            self.assertNotIn("apex-nr", rep_apex_ok.missing_prepare_steps)
+
+            (apex_dir / "nvngx_dlssg.dll").write_bytes(b"outdated")
+            rep_apex_stale = inspect_readiness(repo, doc_off, game_dir_valid=True)
+            self.assertTrue(rep_apex_stale.apex_stale)
+            self.assertIn("apex-nr", rep_apex_stale.missing_prepare_steps)
+
     def test_returning_from_unstable_to_main_does_not_loop_shaders_stale(self) -> None:
         """Regression test: returning to main after unstable leaves newer unstable VSH2 files in
         local/cache/shaders/. Running `./run.sh shaders` on main hits the older main VSH2 files

@@ -343,6 +343,42 @@ _CURATED: dict[str, SettingMeta] = {
         },
         impacts=("FPS: High", "Requires FSR 4 Upscaling = Off"),
     ),
+    "VICTORY_FRAMEGEN_PROVIDER": SettingMeta(
+        key="VICTORY_FRAMEGEN_PROVIDER",
+        title="Frame Generation Provider",
+        group="Upscaling & Display",
+        summary=(
+            "Selects the frame-generation backend on top of any active host upscaler (FSR 4 or Intel XeSS): "
+            "AMD FidelityFX ('./setup.sh fsr4'), Intel XeFG ('./setup.sh xefg', 2× on AMD/NVIDIA, up to 4× on Intel Arc), "
+            "or Apex NR ('./setup.sh apex-nr', 2×–6× on the direct pipeline). Leave blank to follow AMD Frame Generation."
+        ),
+        default_label="Default (Auto — follows AMD FG)",
+        choice_labels={
+            "off": "Off — Rendered frames only",
+            "fsr": "AMD FSR FG — FidelityFX (needs ./setup.sh fsr4)",
+            "xefg": "Intel XeFG — XeSS-FG proxy swap chain (needs ./setup.sh xefg)",
+            "apex": "Apex NR — Neural multi-frame direct 2×–6× (needs ./setup.sh apex-nr)",
+        },
+        impacts=("Smoothness: High", "Requires FSR 4 or Intel XeSS"),
+    ),
+    "VICTORY_FRAMEGEN_MULTIPLIER": SettingMeta(
+        key="VICTORY_FRAMEGEN_MULTIPLIER",
+        title="Frame Generation Multiplier",
+        group="Upscaling & Display",
+        summary=(
+            "Target displayed-frame multiplier (2× to 6×). Automatically clamped to the active provider's maximum "
+            "(2× for AMD FSR FG, 2× for non-Intel XeFG / up to 4× on Intel Arc XeFG, and 2×–6× for Apex NR)."
+        ),
+        default_label="Default (2×)",
+        choice_labels={
+            "2": "2× — 1 generated frame per real frame",
+            "3": "3× — 2 generated frames per real frame (Apex NR / Intel Arc XeFG)",
+            "4": "4× — 3 generated frames per real frame (Apex NR / Intel Arc XeFG)",
+            "5": "5× — 4 generated frames per real frame (Apex NR)",
+            "6": "6× — 5 generated frames per real frame (Apex NR)",
+        },
+        impacts=("Smoothness: High", "VRAM: Low–Medium"),
+    ),
     "VICTORY_FIDELITYFX_FRAMEGEN": SettingMeta(
         key="VICTORY_FIDELITYFX_FRAMEGEN",
         title="AMD Frame Generation",

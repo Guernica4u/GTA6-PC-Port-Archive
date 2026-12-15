@@ -611,6 +611,13 @@ def generate_recommendations(
                 "0",
                 "Turns off Frame Generation on 8 GB cards to save ~200–400 MiB of swapchain and history VRAM.",
             )
+        fg_provider = (explicit.get("VICTORY_FRAMEGEN_PROVIDER") or "").strip().lower()
+        if fg_provider in ("fsr", "amd", "fidelityfx", "xefg", "intel", "xess", "apex", "anr", "apex-nr"):
+            add(
+                "VICTORY_FRAMEGEN_PROVIDER",
+                "off",
+                "Turns off Frame Generation on 8 GB cards to save ~200–400 MiB of swapchain and model VRAM.",
+            )
         add("VICTORY_MIP_DROP", "1", "Drops the finest streamed texture mip band to prevent VRAM ceiling stalls on 8 GB cards.")
         if explicit.get("VICTORY_POOL_MOVE") == "0":
             add(

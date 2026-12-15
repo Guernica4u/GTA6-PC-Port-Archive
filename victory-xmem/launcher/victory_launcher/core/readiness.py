@@ -24,7 +24,7 @@ import re
 import struct
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -97,6 +97,9 @@ class SetupPins:
     fsr4_fg_sha256: str = ""
     fsr4_driver_sha256: str = ""
     xess_sha256: str = ""
+    xefg_sha256: str = ""
+    xell_sha256: str = ""
+    apex_nr_dll_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -186,6 +189,7 @@ class LauncherCacheStamps:
 
 
 _ARRAY_PIN_RE = re.compile(r"^([A-Z0-9_]+)=\(([^)]*)\)", re.MULTILINE)
+_SCALAR_PIN_RE = re.compile(r"^([A-Z0-9_]+)=([^\s#()]+)", re.MULTILINE)
 _TRANSLATOR_VER_RE = re.compile(r"pub\s+const\s+TRANSLATOR_VERSION\s*:\s*u32\s*=\s*(\d+)")
 _FORK_REV_RE = re.compile(r"pub\s+const\s+FORK_TRANSLATOR_REVISION\s*:\s*u32\s*=\s*(\d+)")
 _RECORDS_REV_RE = re.compile(r"pub\s+const\s+RECORDS_REVISION\s*:\s*u32\s*=\s*(\d+)")
@@ -577,6 +581,9 @@ def parse_setup_pins(repo: Path) -> SetupPins:
         key = m.group(1)
         tokens = [tok.strip().strip("'\"") for tok in m.group(2).split() if tok.strip()]
         arrays[key] = tokens
+    scalars: dict[str, str] = {}
+    for m in _SCALAR_PIN_RE.finditer(text):
+        scalars[m.group(1)] = m.group(2).strip().strip("'\"")
 
     def _tok(name: str, idx: int) -> str:
         vals = arrays.get(name, [])
@@ -596,7 +603,49 @@ def parse_setup_pins(repo: Path) -> SetupPins:
         fsr4_fg_sha256=_tok("FSR4_FG", 1),
         fsr4_driver_sha256=_tok("FSR4_DRIVER", 1),
         xess_sha256=_tok("XESS", 1),
+        xefg_sha256=_tok("XEFG_DLL", 1),
+        xell_sha256=_tok("XELL_DLL", 1),
+        apex_nr_dll_sha256=scalars.get("APEX_NR_DLL_SHA", ""),
     )
+
+
+def resolve_framegen_provider(
+    doc: RunConfDocument,
+    *,
+    pending: Mapping[str, str | None] | None = None,
+) -> str:
+    """Resolve the active frame-generation provider (`off`, `fsr`, `xefg`, `apex`).
+
+    Mirrors `victory_core::framegen::FrameGenProvider::from_env`: an explicit
+    `VICTORY_FRAMEGEN_PROVIDER` takes precedence; when blank/unset, legacy
+    `VICTORY_FIDELITYFX_FRAMEGEN=1` selects `fsr`.
+    """
+    raw, _ = doc.effective_value("VICTORY_FRAMEGEN_PROVIDER", pending=pending)
+    norm = (raw or "").strip().lower()
+    if norm in ("off", "0", "false", "none"):
+        return "off"
+    if norm in ("fsr", "amd", "fidelityfx"):
+        return "fsr"
+    if norm in ("xefg", "intel", "xess"):
+        return "xefg"
+    if norm in ("apex", "anr", "apex-nr"):
+        return "apex"
+    legacy, _ = doc.effective_value("VICTORY_FIDELITYFX_FRAMEGEN", pending=pending)
+    return "fsr" if (legacy or "").strip() == "1" else "off"
+
+
+def resolve_framegen_multiplier(
+    doc: RunConfDocument,
+    *,
+    pending: Mapping[str, str | None] | None = None,
+) -> int:
+    """Resolve the requested frame-generation multiplier (`2..6`, default `2`)."""
+    raw, _ = doc.effective_value("VICTORY_FRAMEGEN_MULTIPLIER", pending=pending)
+    try:
+        val = int((raw or "").strip())
+    except ValueError:
+        return 2
+    return max(2, min(6, val))
 
 
 def compute_patch_stamp(repo: Path, name: str, ref: str) -> str:
@@ -974,6 +1023,14 @@ class ReadinessReport:
     xess_requested: bool = False
     xess_stale: bool = False
     xess_reason: str = ""
+    xefg_exists: bool = False
+    xefg_requested: bool = False
+    xefg_stale: bool = False
+    xefg_reason: str = ""
+    apex_exists: bool = False
+    apex_requested: bool = False
+    apex_stale: bool = False
+    apex_reason: str = ""
     shaders_stale: bool = False
     shaders_reason: str = ""
     warm_stale: bool = False
@@ -997,6 +1054,10 @@ class ReadinessReport:
         if not self.binary.exists or self.binary.is_stale:
             return False
         if self.framegen_requested and (not self.fsr4_framegen_exists or self.fsr4_stale):
+            return False
+        if self.xefg_requested and (not self.xefg_exists or self.xefg_stale):
+            return False
+        if self.apex_requested and (not self.apex_exists or self.apex_stale):
             return False
         return True
 
@@ -1031,6 +1092,12 @@ class ReadinessReport:
 
         if (self.xess_requested and not self.xess_exists) or self.xess_stale:
             steps.append("xess")
+
+        if (self.xefg_requested and not self.xefg_exists) or self.xefg_stale:
+            steps.append("xefg")
+
+        if (self.apex_requested and not self.apex_exists) or self.apex_stale:
+            steps.append("apex-nr")
 
         if (not self.binary.exists or self.binary.is_stale) and "setup" not in steps:
             steps.append("build")
@@ -1198,17 +1265,27 @@ def inspect_readiness(
     xess_dll = deps / "xess" / "libxess.dll"
     xess_exists = xess_dll.is_file()
 
+    xefg_dll = deps / "xefg" / "libxess_fg.dll"
+    xell_dll = deps / "xefg" / "libxell.dll"
+    xefg_exists = xefg_dll.is_file() and xell_dll.is_file()
+
+    apex_dir = deps / "apex-nr" / "Apex Neural Rendering FG" / "dlssg"
+    apex_dll = apex_dir / "nvngx_dlssg.dll"
+    apex_exists = apex_dll.is_file() and (apex_dir / "nr_fg.ini").is_file()
+
     fsr_eff, _ = doc.effective_value("VICTORY_FSR")
     fsr_host_eff, _ = doc.effective_value("VICTORY_FSR_HOST")
     xess_eff, _ = doc.effective_value("VICTORY_XESS")
     xess_host_eff, _ = doc.effective_value("VICTORY_XESS_HOST")
-    fg_eff, _ = doc.effective_value("VICTORY_FIDELITYFX_FRAMEGEN")
+    fg_provider = resolve_framegen_provider(doc)
     xess_requested = (
         bool(xess_eff and xess_eff.strip().lower() not in ("0", "off"))
         or xess_host_eff == "1"
     )
     fsr4_requested = (not xess_requested) and (bool(fsr_eff) or fsr_host_eff == "1")
-    framegen_requested = fg_eff == "1"
+    framegen_requested = fg_provider == "fsr"
+    xefg_requested = fg_provider == "xefg"
+    apex_requested = fg_provider == "apex"
 
     binary = locate_victory_binary(repo, expected_source_id=expected_source_id)
 
@@ -1375,6 +1452,30 @@ def inspect_readiness(
         if _file_sha256(xess_dll) != pins.xess_sha256:
             xess_stale = True
             xess_reason = "Pinned Intel XeSS library (libxess.dll) changed in setup.sh — run ./setup.sh xess."
+
+    # --- 6c. Intel XeFG DLL freshness ---
+    xefg_stale = False
+    xefg_reason = ""
+    if pins.has_setup_sh and (xefg_dll.is_file() or xell_dll.is_file()):
+        bad_xefg: list[str] = []
+        if not xefg_dll.is_file() or (pins.xefg_sha256 and _file_sha256(xefg_dll) != pins.xefg_sha256):
+            bad_xefg.append("libxess_fg.dll")
+        if not xell_dll.is_file() or (pins.xell_sha256 and _file_sha256(xell_dll) != pins.xell_sha256):
+            bad_xefg.append("libxell.dll")
+        if bad_xefg:
+            xefg_stale = True
+            xefg_reason = f"Pinned Intel XeFG file(s) changed or incomplete ({', '.join(bad_xefg)}) — run ./setup.sh xefg."
+
+    # --- 6d. Apex NR DLL freshness ---
+    apex_stale = False
+    apex_reason = ""
+    if pins.has_setup_sh and apex_dll.is_file():
+        if not apex_exists:
+            apex_stale = True
+            apex_reason = "Apex NR installation in deps/apex-nr/ is incomplete — run ./setup.sh apex-nr."
+        elif pins.apex_nr_dll_sha256 and _file_sha256(apex_dll) != pins.apex_nr_dll_sha256:
+            apex_stale = True
+            apex_reason = "Pinned Apex NR DLL (nvngx_dlssg.dll) changed in setup.sh — run ./setup.sh apex-nr."
 
     # --- 7. Translated shaders staleness ---
     shaders_stale = False
@@ -1819,6 +1920,88 @@ def inspect_readiness(
             )
         )
 
+    # 3c. Intel XeFG DLLs
+    if xefg_stale:
+        items.append(
+            ReadinessItem(
+                step_id="xefg",
+                title="Intel XeSS Frame Generation (XeFG)",
+                status=StepStatus.NEEDS_ACTION,
+                summary=xefg_reason,
+                action_label="Update XeFG",
+            )
+        )
+    elif xefg_exists:
+        items.append(
+            ReadinessItem(
+                step_id="xefg",
+                title="Intel XeSS Frame Generation (XeFG)",
+                status=StepStatus.OK,
+                summary="libxess_fg.dll and libxell.dll match setup.sh in deps/xefg/.",
+            )
+        )
+    elif xefg_requested:
+        items.append(
+            ReadinessItem(
+                step_id="xefg",
+                title="Intel XeSS Frame Generation (XeFG)",
+                status=StepStatus.NEEDS_ACTION,
+                summary="Your run.conf selects Intel XeFG, but deps/xefg/ DLLs are missing.",
+                action_label="Install XeFG",
+            )
+        )
+    else:
+        items.append(
+            ReadinessItem(
+                step_id="xefg",
+                title="Intel XeSS Frame Generation (XeFG)",
+                status=StepStatus.OPTIONAL,
+                summary="Optional — install if you want Intel XeSS Frame Generation (2× on AMD/NVIDIA, up to 4× on Arc).",
+                action_label="Install XeFG",
+            )
+        )
+
+    # 3d. Apex NR Frame Generation
+    if apex_stale:
+        items.append(
+            ReadinessItem(
+                step_id="apex-nr",
+                title="Apex Neural Rendering (2×–6× FG)",
+                status=StepStatus.NEEDS_ACTION,
+                summary=apex_reason,
+                action_label="Update Apex NR",
+            )
+        )
+    elif apex_exists:
+        items.append(
+            ReadinessItem(
+                step_id="apex-nr",
+                title="Apex Neural Rendering (2×–6× FG)",
+                status=StepStatus.OK,
+                summary="nvngx_dlssg.dll and model packs match setup.sh in deps/apex-nr/.",
+            )
+        )
+    elif apex_requested:
+        items.append(
+            ReadinessItem(
+                step_id="apex-nr",
+                title="Apex Neural Rendering (2×–6× FG)",
+                status=StepStatus.NEEDS_ACTION,
+                summary="Your run.conf selects Apex NR frame generation, but deps/apex-nr/ is missing.",
+                action_label="Install Apex NR",
+            )
+        )
+    else:
+        items.append(
+            ReadinessItem(
+                step_id="apex-nr",
+                title="Apex Neural Rendering (2×–6× FG)",
+                status=StepStatus.OPTIONAL,
+                summary="Optional — install if you want Apex NR direct multi-frame generation (2×–6× on AMD/Intel/NVIDIA).",
+                action_label="Install Apex NR",
+            )
+        )
+
     # 4. VIctory binary & victory.source freshness
     if not binary.exists:
         items.append(
@@ -1986,6 +2169,14 @@ def inspect_readiness(
         xess_requested=xess_requested,
         xess_stale=xess_stale,
         xess_reason=xess_reason,
+        xefg_exists=xefg_exists,
+        xefg_requested=xefg_requested,
+        xefg_stale=xefg_stale,
+        xefg_reason=xefg_reason,
+        apex_exists=apex_exists,
+        apex_requested=apex_requested,
+        apex_stale=apex_stale,
+        apex_reason=apex_reason,
         shaders_stale=shaders_stale,
         shaders_reason=shaders_reason,
         warm_stale=warm_stale,

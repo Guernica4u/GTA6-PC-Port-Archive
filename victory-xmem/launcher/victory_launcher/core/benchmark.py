@@ -20,6 +20,10 @@ from enum import Enum
 from pathlib import Path
 
 from victory_launcher.core.commands import HostCommand, run_script_command
+from victory_launcher.core.readiness import (
+    resolve_framegen_multiplier,
+    resolve_framegen_provider,
+)
 from victory_launcher.core.run_conf import RunConfDocument
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -356,10 +360,18 @@ def summarize_my_config(doc: RunConfDocument | None) -> MyConfigSummary:
     else:
         rt_label = "RT Off"
 
-    fg_val, _ = doc.effective_value("VICTORY_FIDELITYFX_FRAMEGEN")
-    fg_on = _truthy(fg_val)
+    fg_provider = resolve_framegen_provider(doc)
+    fg_on = fg_provider != "off"
+    fg_mult = resolve_framegen_multiplier(doc)
     fg_direct_val, _ = doc.effective_value("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT")
-    fg_label = "FG Direct" if (fg_on and _truthy(fg_direct_val)) else ("Frame Gen" if fg_on else "FG Off")
+    if fg_provider == "apex":
+        fg_label = f"Apex NR {fg_mult}×"
+    elif fg_provider == "xefg":
+        fg_label = f"Intel XeFG {min(fg_mult, 4)}×"
+    elif fg_provider == "fsr":
+        fg_label = "FG Direct" if _truthy(fg_direct_val) else "Frame Gen"
+    else:
+        fg_label = "FG Off"
 
     display_tags: list[str] = []
     wl_val, _ = doc.effective_value("VICTORY_WAYLAND")

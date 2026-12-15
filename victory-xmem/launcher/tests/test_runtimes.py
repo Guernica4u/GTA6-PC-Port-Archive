@@ -61,11 +61,20 @@ class RuntimesCoreTests(unittest.TestCase):
             (repo / "deps" / "fsr4" / "system32" / "amdxcffx64.dll").write_bytes(b"drv")
             (repo / "deps" / "xess").mkdir(parents=True)
             (repo / "deps" / "xess" / "libxess.dll").write_bytes(b"xess")
+            (repo / "deps" / "xefg").mkdir(parents=True)
+            (repo / "deps" / "xefg" / "libxess_fg.dll").write_bytes(b"xefg")
+            (repo / "deps" / "xefg" / "libxell.dll").write_bytes(b"xell")
+            apex_dir = repo / "deps" / "apex-nr" / "Apex Neural Rendering FG" / "dlssg"
+            apex_dir.mkdir(parents=True)
+            (apex_dir / "nvngx_dlssg.dll").write_bytes(b"apex")
+            (apex_dir / "nr_fg.ini").write_text("build = user\n", encoding="utf-8")
 
             inv = inspect_runtimes(repo, home=fake_home, include_system_paths=False)
             self.assertTrue(inv.has_compatible_proton)
             self.assertTrue(inv.fsr4_installed)
             self.assertTrue(inv.xess_installed)
+            self.assertTrue(inv.xefg_installed)
+            self.assertTrue(inv.apex_nr_installed)
             assert inv.selected_proton is not None
             self.assertEqual(inv.selected_proton.name, "GE-Proton11-16")
             self.assertTrue(inv.selected_proton.has_amdxc64)

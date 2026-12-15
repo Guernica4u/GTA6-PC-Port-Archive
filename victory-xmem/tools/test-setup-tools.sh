@@ -105,4 +105,25 @@ EOF
   grep -Fq 'rustup is installed but not set up: run rustup-init once' <<<"$out"
 )
 
+# Host-only lightweight steps (prefix/fsr4/xess/xefg/apex-nr/dlls) do not require build tools.
+(
+  find_clang_cl() { return 1; }
+  command() {
+    if [ "$1" = -v ]; then
+      case "$2" in
+        curl|xz|unzip|tar) return 0;;
+        *) return 1;;
+      esac
+    else
+      builtin command "$@"
+    fi
+  }
+  step_tools prefix
+  step_tools fsr4
+  step_tools xess
+  step_tools xefg
+  step_tools apex-nr
+  step_tools dlls
+)
+
 echo "setup dependency checks passed"

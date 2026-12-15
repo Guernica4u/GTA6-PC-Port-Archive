@@ -1,15 +1,19 @@
-//! AMD FidelityFX frame generation for the frames the host upscales
-//! (`VICTORY_FIDELITYFX_FRAMEGEN=1` beside `VICTORY_FIDELITYFX_DIR`). The
-//! title asks for none: each host upscale's depth, motion vectors and
+//! Host frame generation for the frames the host upscales:
+//!
+//! - AMD FidelityFX (`VICTORY_FRAMEGEN_PROVIDER=fsr` or legacy
+//!   `VICTORY_FIDELITYFX_FRAMEGEN=1` beside `VICTORY_FIDELITYFX_DIR`), via
+//!   AMD's proxy swap chain or direct presentation (`VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1`).
+//! - Intel XeSS Frame Generation (`VICTORY_FRAMEGEN_PROVIDER=xefg` beside
+//!   `VICTORY_XEFG_DIR`), via Intel's D3D12 proxy swap chain (`libxess_fg.dll`
+//!   + `libxell.dll`).
+//! - Apex Neural Rendering (`VICTORY_FRAMEGEN_PROVIDER=apex` beside
+//!   `VICTORY_APEX_NR_DIR`), via native D3D12 NGX (`nvngx_dlssg.dll`) on the
+//!   direct presentation path (2×–6×).
+//!
+//! The title asks for none: each host upscale's depth, motion vectors and
 //! constants are kept ([`record`]), and those of the last submitted list feed
-//! the next present, whose swap chain is AMD's proxy
-//! (`amd_fidelityfx_framegeneration_dx12.dll`, the SDK's built-in 3.x
-//! provider). It inserts the generated frames, or without the proxy ([`direct`]).
-//!
-//! A separate interface plane is composed over every frame instead of
-//! interpolated ([`Presentation::ui_plane`]).
-//!
-//! shortcut: an RGBA8 swap chain only.
+//! the next present. A separate interface plane is composed over every frame
+//! instead of interpolated ([`Presentation::ui_plane`]).
 
 use std::ffi::{CStr, c_void};
 use std::path::Path;
@@ -18,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use victory_core::framegen::{FrameGenProvider, multiplier_from_env};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device,
@@ -38,7 +43,9 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::resource::HostTexture;
 
+mod apex;
 mod slot;
+mod xefg;
 pub(crate) use slot::Trigger;
 
 const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
@@ -88,7 +95,11 @@ fn ffx_surface_format(format: DXGI_FORMAT) -> Option<u32> {
 }
 
 pub(crate) fn supports_format(format: DXGI_FORMAT) -> bool {
-    ffx_surface_format(format).is_some()
+    match active_provider() {
+        FrameGenProvider::Xefg => xefg::supports_format(format),
+        FrameGenProvider::Apex => apex::supports_format(format),
+        FrameGenProvider::Fsr | FrameGenProvider::Off => ffx_surface_format(format).is_some(),
+    }
 }
 
 pub(crate) fn same_family(texture_format: DXGI_FORMAT, swap_format: DXGI_FORMAT) -> bool {
@@ -436,8 +447,30 @@ pub(crate) fn load(dir: &Path) -> Result<String, String> {
     Ok(path.display().to_string())
 }
 
+/// Loads Intel XeSS Frame Generation (`libxess_fg.dll` + `libxell.dll`) from `dir`.
+pub(crate) fn load_xefg(dir: &Path) -> Result<String, String> {
+    xefg::load(dir)
+}
+
+/// Loads Apex Neural Rendering (`nvngx_dlssg.dll` + model packs) from `dir`.
+pub(crate) fn load_apex(dir: &Path, cache_dir: &Path) -> Result<String, String> {
+    apex::load(dir, cache_dir)
+}
+
+pub(crate) fn active_provider() -> FrameGenProvider {
+    if apex::loaded() {
+        FrameGenProvider::Apex
+    } else if xefg::loaded() {
+        FrameGenProvider::Xefg
+    } else if API.get().is_some() && !proxy_failed() {
+        FrameGenProvider::Fsr
+    } else {
+        FrameGenProvider::Off
+    }
+}
+
 pub(crate) fn enabled() -> bool {
-    API.get().is_some() && !proxy_failed()
+    active_provider() != FrameGenProvider::Off
 }
 
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -448,11 +481,38 @@ pub(crate) fn proxy_failed() -> bool {
 }
 
 pub(crate) fn hud_tag() -> &'static str {
-    match (enabled(), ARMED.load(Ordering::Relaxed)) {
-        (false, _) => "FG:OFF",
-        (true, false) => "FG:IDLE",
-        (true, true) if direct() => "FG:DIRECT",
-        (true, true) => "FG:ON",
+    let armed = ARMED.load(Ordering::Relaxed);
+    match active_provider() {
+        FrameGenProvider::Off => "FG:OFF",
+        FrameGenProvider::Xefg => {
+            if !armed {
+                "XeFG:IDLE"
+            } else {
+                match xefg::active_multiplier() {
+                    4 => "XeFG:4X",
+                    3 => "XeFG:3X",
+                    _ => "XeFG:2X",
+                }
+            }
+        }
+        FrameGenProvider::Apex => {
+            if !armed {
+                "Apex:IDLE"
+            } else {
+                match apex::active_multiplier() {
+                    6 => "Apex:6X",
+                    5 => "Apex:5X",
+                    4 => "Apex:4X",
+                    3 => "Apex:3X",
+                    _ => "Apex:2X",
+                }
+            }
+        }
+        FrameGenProvider::Fsr => match armed {
+            false => "FG:IDLE",
+            true if direct() => "FG:DIRECT",
+            true => "FG:ON",
+        },
     }
 }
 
@@ -465,7 +525,15 @@ fn direct_switch() -> bool {
 }
 
 pub(crate) fn direct() -> bool {
-    API.get().is_some() && direct_switch()
+    apex::loaded() || (API.get().is_some() && direct_switch())
+}
+
+pub(crate) fn direct_buffers() -> u32 {
+    if apex::loaded() {
+        (multiplier_from_env() + 1).clamp(DIRECT_BUFFERS, 6)
+    } else {
+        DIRECT_BUFFERS
+    }
 }
 
 static DIRECT_WARNED: AtomicBool = AtomicBool::new(false);
@@ -573,17 +641,27 @@ fn watch(slot: &mut slot::Slot, now: Instant) {
     }
 }
 
-/// The present list `fg` was sent, its generated frame presented and its real frame deferred.
-pub(crate) fn deferred(fg: u64) {
+/// The present list `fg` was sent, its first generated frame presented, and
+/// `steps` remaining frames (`steps - 1` extra generated frames followed by the
+/// real frame) deferred.
+pub(crate) fn deferred(fg: u64, steps: usize) {
     let mut slot = slotting();
     let now = Instant::now();
-    let due = slot.sent(fg, UNITS.load(Ordering::Relaxed), now);
+    let due = slot.sent_many(fg, UNITS.load(Ordering::Relaxed), now, steps);
     watch(&mut slot, now);
     DUE.store(due, Ordering::Relaxed);
     DEFERRED.store(true, Ordering::Relaxed);
 }
 
-/// The deferred real frame was presented by `trigger`.
+/// An intermediate deferred generated frame (`3×–6×`) was presented; schedules
+/// the next sub-slot while keeping `DEFERRED` armed.
+pub(crate) fn deferred_step_presented() {
+    let mut slot = slotting();
+    let due = slot.step_presented();
+    DUE.store(due, Ordering::Relaxed);
+}
+
+/// The final deferred real frame was presented by `trigger`.
 pub(crate) fn deferred_presented(trigger: Trigger) {
     DUE.store(u64::MAX, Ordering::Relaxed);
     DEFERRED.store(false, Ordering::Relaxed);
@@ -694,6 +772,14 @@ fn camera_axes(
     Some([cast(right, 1.0), cast(up, 1.0), cast(back, -1.0), cast(at, 1.0)])
 }
 
+fn camera_basis_for(input: &Inputs) -> Option<[[f32; 3]; 4]> {
+    let [right, up, forward, position] = input
+        .camera
+        .as_ref()
+        .and_then(|c| camera_axes(c, &input.frame))?;
+    Some([position, up, right, forward])
+}
+
 /// An upscaled frame's depth and motion host copies, held until the
 /// present that reads them has run, and its constants.
 #[derive(Clone)]
@@ -723,7 +809,7 @@ pub(crate) fn record(list: &HostList, inputs: Inputs) {
         if replaced {
             let n = REPLACED.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
-                tracing::warn!(n, "FidelityFX frame generation: an upscale's inputs replaced before a present took them");
+                tracing::warn!(n, "frame generation: an upscale's inputs replaced before a present took them");
             }
         }
     });
@@ -847,13 +933,15 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
     code
 }
 
-/// Frame generation for one presenter: the proxy swap chain's context and
-/// the generator for the current sizes.
+/// Frame generation for one presenter: the proxy swap chain's context (AMD or
+/// Intel XeFG) or direct generator (AMD FSR Direct or Apex NR) for the current sizes.
 pub(crate) struct Presentation {
-    api: &'static Api,
+    api: Option<&'static Api>,
     format: DXGI_FORMAT,
-    /// `None` on the direct path.
+    /// `None` on the direct path or when using Intel XeFG.
     proxy: Option<Context>,
+    xefg: Option<xefg::XeFgProxy>,
+    apex: Option<apex::ApexGenerator>,
     pub(crate) direct: Option<Direct>,
     generator: Option<Box<Generator>>,
     key: Option<([u32; 2], [u32; 2], u32)>,
@@ -881,6 +969,39 @@ impl Presentation {
     ) -> Option<(IDXGISwapChain3, Self)> {
         if proxy_failed() {
             return None;
+        }
+        if xefg::loaded() {
+            let (swap_chain, proxy) = xefg::XeFgProxy::create(
+                factory,
+                device,
+                queue,
+                hwnd,
+                desc,
+                multiplier_from_env(),
+            )?;
+            return Some((
+                swap_chain,
+                Self {
+                    api: None,
+                    format: desc.Format,
+                    proxy: None,
+                    xefg: Some(proxy),
+                    apex: None,
+                    direct: None,
+                    generator: None,
+                    key: None,
+                    armed: false,
+                    next_id: 0,
+                    continuous: 0,
+                    last_frame: 0,
+                    base_presents: 0,
+                    logged: false,
+                    held: None,
+                    ui_registered: false,
+                    ui_texture: None,
+                    retry_after: None,
+                },
+            ));
         }
         let api = API.get()?;
         if !supports_format(desc.Format) {
@@ -958,9 +1079,11 @@ impl Presentation {
         Some((
             swap_chain,
             Self {
-                api,
+                api: Some(api),
                 format: desc.Format,
                 proxy: Some(proxy),
+                xefg: None,
+                apex: None,
                 direct: None,
                 generator: None,
                 key: None,
@@ -978,8 +1101,55 @@ impl Presentation {
         ))
     }
 
+    /// True when the proxy swap chain composes the registered UI plane over
+    /// both real and generated frames (AMD FidelityFX proxy). False for Intel
+    /// XeFG, which expects the composed real image in the swap chain back
+    /// buffer and uses tagged UI + HUD-less color for generated frames only.
+    pub(crate) fn proxy_composes_real_ui(&self) -> bool {
+        self.proxy.is_some()
+    }
+
+    /// DXGI `Present` sync interval for the active proxy swap chain.
+    ///
+    /// AMD's proxy paces generated frames against the display at `1`.
+    /// Intel XeFG paces via its own high-priority thread on non-Intel GPUs and
+    /// stalls VIctory's sender thread if `SyncInterval = 1` blocks on vblank,
+    /// so XeFG presents at `0`.
+    pub(crate) fn proxy_sync_interval(&self) -> u32 {
+        if self.xefg.is_some() { 0 } else { 1 }
+    }
+
+    /// Tags optional UI-only and HUD-less color textures for Intel XeFG.
+    pub(crate) fn set_xefg_ui(
+        &mut self,
+        ui: Option<&UiPlane>,
+        hudless: Option<(&ID3D12Resource, [u32; 2], D3D12_RESOURCE_STATES)>,
+    ) {
+        let Some(xefg) = &mut self.xefg else {
+            return;
+        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        xefg.set_ui(
+            ui.map(|u| {
+                (
+                    u.texture(),
+                    u.display,
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                )
+            }),
+            hudless,
+        );
+        self.ui_registered = ui.is_some();
+    }
+
     /// The interface the proxy composes over the coming presents, or none.
     pub(crate) fn set_ui(&mut self, ui: Option<&UiPlane>) {
+        if self.xefg.is_some() {
+            if ui.is_none() {
+                self.set_xefg_ui(None, None);
+            }
+            return;
+        }
         if ui.is_none() && !self.ui_registered {
             return;
         }
@@ -1016,6 +1186,20 @@ impl Presentation {
 
     /// Off for the coming presents: waits for the proxy's queued frames.
     pub(crate) fn disable(&mut self, chain: &IDXGISwapChain3) {
+        if let Some(xefg) = &mut self.xefg {
+            xefg.disable();
+            self.armed = false;
+            ARMED.store(false, Ordering::Relaxed);
+            return;
+        }
+        if self.apex.is_some() {
+            if let Some(d) = &mut self.direct {
+                d.pending = None;
+            }
+            self.armed = false;
+            ARMED.store(false, Ordering::Relaxed);
+            return;
+        }
         if !self.armed {
             return;
         }
@@ -1050,11 +1234,10 @@ impl Presentation {
     }
 
     /// Updates cached format/resolution state after `ResizeBuffers` on the
-    /// swap chain (`PengVIn #1957`): a format transition (e.g. SDR `RGBA8` to
-    /// HDR10 `R10G10B10A2` or scRGB `RGBA16F`) invalidates the FFX generator
-    /// context so the next `renew()` recreates it with the matching
-    /// `HIGH_DYNAMIC_RANGE` flag and `ffx_surface_format`, and drops stale
-    /// `Direct` / `UiPlane` textures.
+    /// swap chain: a format transition (e.g. SDR `RGBA8` to HDR10
+    /// `R10G10B10A2` or scRGB `RGBA16F`) invalidates the generator context so
+    /// the next `prepare()` recreates it with the matching format and drops
+    /// stale `Direct` / `UiPlane` textures.
     pub(crate) fn on_format_or_size_changed(
         &mut self,
         chain: &IDXGISwapChain3,
@@ -1074,7 +1257,8 @@ impl Presentation {
             hdr = is_hdr(format),
             format_changed,
             direct = self.direct.is_some(),
-            "FidelityFX frame generation: invalidated state after swap chain resize/format change"
+            provider = active_provider().name(),
+            "frame generation: invalidated state after swap chain resize/format change"
         );
     }
 
@@ -1083,7 +1267,8 @@ impl Presentation {
         self.ui_texture = None;
         if let Some(d) = &mut self.direct {
             d.scene = None;
-            d.generated = None;
+            d.generated.clear();
+            d.extra_composed.clear();
             d.real = None;
             d.cleared = None;
             d.pending = None;
@@ -1091,6 +1276,9 @@ impl Presentation {
         if format_changed {
             self.format = format;
             self.generator = None;
+            if let Some(apex) = &mut self.apex {
+                apex.invalidate();
+            }
             self.key = None;
             self.retry_after = None;
             self.next_id = 0;
@@ -1160,13 +1348,91 @@ impl Presentation {
                     tracing::warn!(
                         n,
                         frame,
-                        "FidelityFX frame generation: a present found no upscale's inputs"
+                        "frame generation: a present found no upscale's inputs"
                     );
                 }
             }
             self.disable(chain);
             return false;
         };
+        if self.xefg.is_some() {
+            if self.retry_after.is_some_and(|after| Instant::now() < after) {
+                return false;
+            }
+            let mut barriers = Vec::new();
+            let _ = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
+            let _ = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
+            if !barriers.is_empty() {
+                // SAFETY: open list and textures held by `input`.
+                unsafe { list.list.ResourceBarrier(&barriers) };
+            }
+            let cam = camera_basis_for(&input);
+            let sr_state = D3D12_RESOURCE_STATES(HOST_NON_PIXEL_SHADER_RESOURCE as i32);
+            let ok = self
+                .xefg
+                .as_mut()
+                .is_some_and(|fg| fg.prepare(display, rect, frame, &input, sr_state, sr_state, cam));
+            self.held = Some(input);
+            self.armed = ok;
+            ARMED.store(ok, Ordering::Relaxed);
+            if ok {
+                self.last_frame = frame;
+                self.next_id += 1;
+            }
+            return ok;
+        }
+        if self.apex.is_some() {
+            if self.retry_after.is_some_and(|after| Instant::now() < after) {
+                return false;
+            }
+            let mut barriers = Vec::new();
+            let _ = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
+            let _ = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
+            if !barriers.is_empty() {
+                // SAFETY: open list and textures held by `input`.
+                unsafe { list.list.ResourceBarrier(&barriers) };
+            }
+            let prepared = self.apex.as_mut().unwrap().prepare(
+                device,
+                list,
+                display,
+                input.frame.render,
+                self.format,
+                is_hdr(self.format),
+            );
+            let gen_count = match prepared {
+                Ok(n) => n,
+                Err(why) => {
+                    tracing::warn!(error = %why, "Apex NR: prepare failed; real frames only");
+                    self.failed(chain);
+                    return false;
+                }
+            };
+            if let Some(d) = &self.direct
+                && !DIRECT_CONFIGURED.swap(true, Ordering::Relaxed)
+            {
+                tracing::info!(
+                    buffers = direct_buffers(),
+                    generated_per_real = gen_count,
+                    multiplier = gen_count + 1,
+                    latency_frames = %d.latency,
+                    "Apex NR frame generation (direct): active"
+                );
+            }
+            let orphaned = self.direct.as_ref().is_some_and(|d| d.pending.is_some());
+            let reset =
+                input.frame.reset || !self.armed || self.last_frame + 1 != frame || orphaned;
+            self.held = Some(input);
+            self.armed = true;
+            ARMED.store(true, Ordering::Relaxed);
+            if let Some(d) = &mut self.direct {
+                d.pending = Some((self.next_id, reset));
+            }
+            self.last_frame = frame;
+            self.next_id += 1;
+            self.continuous += u64::from(!reset);
+            return true;
+        }
         let key = (
             display,
             input.frame.render,
@@ -1333,9 +1599,12 @@ impl Presentation {
         self.logged = false;
         // SAFETY: a live proxy swap chain; the presenter serializes us.
         self.base_presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0);
+        let Some(api) = self.api else {
+            return;
+        };
         let (screen, render, flags) = key;
         let (generator_id, with_device) =
-            select_provider(self.api.query, CREATE, device.as_raw(), self.api.generator);
+            select_provider(api.query, CREATE, device.as_raw(), api.generator);
         let create_with = |id: u64| {
             let mut backend = BackendDx12 {
                 header: header(BACKEND_DX12),
@@ -1365,7 +1634,7 @@ impl Presentation {
                 max_render: render,
                 format: ffx_surface_format(self.format).unwrap_or(RGBA8_UNORM),
             };
-            Context::create(self.api, &mut args.header)
+            Context::create(api, &mut args.header)
         };
         let (created, with_device) = match create_with(generator_id) {
             Ok(context) => (Ok(context), with_device),
@@ -1376,7 +1645,7 @@ impl Presentation {
                     ?render,
                     "FidelityFX frame generation: device 4.x generator failed; falling back to built-in provider"
                 );
-                (create_with(self.api.generator), false)
+                (create_with(api.generator), false)
             }
             Err(code) => (Err(code), false),
         };
@@ -1416,6 +1685,19 @@ impl Presentation {
     /// After presenting `frame`: a failed generation switches it off; the
     /// first steady stretch is logged.
     pub(crate) fn presented(&mut self, chain: &IDXGISwapChain3, frame: u64) {
+        if let Some(xefg) = &mut self.xefg {
+            let generated = xefg.presented(frame);
+            #[cfg(feature = "diagnostics")]
+            if generated > 0 {
+                crate::copystat::add(crate::copystat::C::GeneratedFrames, generated);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = generated;
+            return;
+        }
+        if self.apex.is_some() {
+            return;
+        }
         let Some(g) = &self.generator else {
             return;
         };
@@ -1452,6 +1734,12 @@ impl Presentation {
     }
 
     pub(crate) fn generated_count(&self) -> u64 {
+        if let Some(xefg) = &self.xefg {
+            return xefg.generated_count();
+        }
+        if let Some(apex) = &self.apex {
+            return apex.generated_count();
+        }
         self.generator
             .as_ref()
             .map_or(0, |g| g.generated.load(Ordering::Relaxed))
@@ -1481,17 +1769,23 @@ pub(crate) struct Direct {
     /// Set by a prepare until its dispatch takes it.
     pending: Option<(u64, bool)>,
     scene: Option<ID3D12Resource>,
-    generated: Option<ID3D12Resource>,
+    /// One generated texture per interpolated frame (`1` for AMD/Apex 2×, up to `5` for Apex 6×).
+    generated: Vec<ID3D12Resource>,
+    /// Composed (generated + UI) textures for extra interpolated frames `1..count` when `count > 1`.
+    extra_composed: Vec<ID3D12Resource>,
     real: Option<ID3D12Resource>,
     cleared: Option<[u32; 4]>,
     marks: Vec<Option<Marks>>,
     us_per_tick: f64,
 }
 
-/// S (the real frame the generator reads), G (generated) and R (real frame with the interface, copied to the back buffer at its present).
+/// S (the real frame the generator reads), G[0..count] (generated frames),
+/// extra_composed[0..count-1] (composed extra frames in `REAL_STATE`), and R
+/// (real frame with the interface, copied to the back buffer at its present).
 pub(crate) struct DirectTextures {
     pub(crate) scene: ID3D12Resource,
-    pub(crate) generated: ID3D12Resource,
+    pub(crate) generated: Vec<ID3D12Resource>,
+    pub(crate) extra_composed: Vec<ID3D12Resource>,
     pub(crate) real: ID3D12Resource,
 }
 
@@ -1538,7 +1832,7 @@ fn display_texture(
         )
     };
     if let Err(e) = made {
-        tracing::warn!(error = %e, what, "FidelityFX frame generation: no texture");
+        tracing::warn!(error = %e, what, "frame generation: no texture");
         return None;
     }
     texture
@@ -1553,34 +1847,47 @@ struct Marks {
 impl Presentation {
     pub(crate) fn direct(queue: &ID3D12CommandQueue, desc: &DXGI_SWAP_CHAIN_DESC1) -> Option<Self> {
         if !direct() {
-            if direct_switch() {
+            if direct_switch() && !xefg::loaded() {
                 tracing::warn!(
                     "VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1 needs frame generation (VICTORY_FIDELITYFX_FRAMEGEN=1 with FSR 4)"
                 );
             }
             return None;
         }
-        let api = API.get()?;
+        let is_apex = apex::loaded();
+        let api = if is_apex { None } else { Some(API.get()?) };
         if !supports_format(desc.Format) {
             tracing::warn!(
                 format = desc.Format.0,
-                "FidelityFX frame generation (direct): unsupported swap chain format; presenting without it"
+                provider = active_provider().name(),
+                "frame generation (direct): unsupported swap chain format; presenting without it"
             );
             return None;
         }
-        // vkd3d-proton's limit counts presents (two per frame here), and a block stalls every submission.
+        let apex_gen = if is_apex {
+            Some(apex::ApexGenerator::new(multiplier_from_env())?)
+        } else {
+            None
+        };
+        // vkd3d-proton's limit counts presents (2..6 per frame here), and a block stalls every submission.
         const LATENCY: &str = "VKD3D_SWAPCHAIN_LATENCY_FRAMES";
+        let default_latency = if is_apex {
+            (multiplier_from_env() + 4).max(6)
+        } else {
+            6
+        };
         let latency = match std::env::var(LATENCY) {
             Ok(value) => value,
             Err(_) => {
+                let text = default_latency.to_string();
                 // SAFETY: Windows locks its environment block; nothing keeps a pointer into it.
-                unsafe { std::env::set_var(LATENCY, "6") };
-                "6 (set here)".into()
+                unsafe { std::env::set_var(LATENCY, &text) };
+                format!("{text} (set here)")
             }
         };
         // SAFETY: a live queue.
         let frequency = unsafe { queue.GetTimestampFrequency() }.unwrap_or(0);
-        if debug_flags() & DEBUG_PACING_LINES != 0 {
+        if !is_apex && debug_flags() & DEBUG_PACING_LINES != 0 {
             tracing::warn!(
                 "VICTORY_FIDELITYFX_FRAMEGEN_DEBUG: pacing lines (16) are drawn by the proxy only"
             );
@@ -1589,11 +1896,14 @@ impl Presentation {
             api,
             format: desc.Format,
             proxy: None,
+            xefg: None,
+            apex: apex_gen,
             direct: Some(Direct {
                 latency,
                 pending: None,
                 scene: None,
-                generated: None,
+                generated: Vec::new(),
+                extra_composed: Vec::new(),
                 real: None,
                 cleared: None,
                 marks: Vec::new(),
@@ -1618,9 +1928,21 @@ impl Presentation {
         })
     }
 
+    pub(crate) fn desired_generated_count(&self) -> usize {
+        self.apex
+            .as_ref()
+            .map_or(1, apex::ApexGenerator::desired_generated_count)
+            .clamp(1, 5)
+    }
+
     /// G's bars are cleared here when the frame moved, as the generator writes only `rect`.
     pub(crate) fn real_texture(&self) -> Option<ID3D12Resource> {
         self.direct.as_ref()?.real.clone()
+    }
+
+    /// Extra composed generated frames (`1..count`) for 3×–6× direct presentation.
+    pub(crate) fn extra_composed_texture(&self, idx: usize) -> Option<ID3D12Resource> {
+        self.direct.as_ref()?.extra_composed.get(idx).cloned()
     }
 
     pub(crate) fn direct_textures(
@@ -1632,73 +1954,129 @@ impl Presentation {
     ) -> Option<DirectTextures> {
         use windows::Win32::Graphics::Direct3D12::*;
         let format = self.format;
+        let want_gen = self.desired_generated_count();
+        let want_extra = want_gen.saturating_sub(1);
         let d = self.direct.as_mut()?;
-        let stale = |t: &Option<ID3D12Resource>| {
-            t.as_ref().is_none_or(|t| {
-                // SAFETY: a live resource.
-                let have = unsafe { t.GetDesc() };
-                [have.Width as u32, have.Height] != display || have.Format != format
-            })
+        let stale_res = |t: &ID3D12Resource| {
+            // SAFETY: a live resource.
+            let have = unsafe { t.GetDesc() };
+            [have.Width as u32, have.Height] != display || have.Format != format
         };
-        if stale(&d.scene) || stale(&d.generated) || stale(&d.real) {
+        let stale_opt = |t: &Option<ID3D12Resource>| t.as_ref().is_none_or(stale_res);
+        let stale_gen =
+            d.generated.len() != want_gen || d.generated.iter().any(stale_res);
+        let stale_extra =
+            d.extra_composed.len() != want_extra || d.extra_composed.iter().any(stale_res);
+        if stale_opt(&d.scene) || stale_gen || stale_extra || stale_opt(&d.real) {
             let read = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
             let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             d.scene = display_texture(host, display, format, target, read, "scene");
-            d.generated = display_texture(
-                host,
-                display,
-                format,
-                target | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                read,
-                "generated",
-            );
+            d.generated = (0..want_gen)
+                .map(|_| {
+                    display_texture(
+                        host,
+                        display,
+                        format,
+                        target | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        read,
+                        "generated",
+                    )
+                })
+                .collect::<Option<Vec<_>>>()?;
+            d.extra_composed = (0..want_extra)
+                .map(|_| display_texture(host, display, format, target, REAL_STATE, "extra composed"))
+                .collect::<Option<Vec<_>>>()?;
             d.real = display_texture(host, display, format, target, REAL_STATE, "real");
             d.cleared = None;
         }
         let textures = DirectTextures {
             scene: d.scene.clone()?,
-            generated: d.generated.clone()?,
+            generated: d.generated.clone(),
+            extra_composed: d.extra_composed.clone(),
             real: d.real.clone()?,
         };
-        let generated = &textures.generated;
         list.keep(&textures.scene);
-        list.keep(generated);
+        for g in &textures.generated {
+            list.keep(g);
+        }
+        for e in &textures.extra_composed {
+            list.keep(e);
+        }
         list.keep(&textures.real);
         if d.cleared != Some(rect) {
             let read = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
             let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
-            // SAFETY: an open list; G lives through it.
-            unsafe {
-                list.list
-                    .ResourceBarrier(&[crate::host::transition(generated, read, target)]);
-                list.list.ClearRenderTargetView(
-                    host.rtv(Some(generated), None),
-                    &[0.0, 0.0, 0.0, 1.0],
-                    None,
-                );
-                list.list
-                    .ResourceBarrier(&[crate::host::transition(generated, target, read)]);
+            for generated in &textures.generated {
+                // SAFETY: an open list; G lives through it.
+                unsafe {
+                    list.list
+                        .ResourceBarrier(&[crate::host::transition(generated, read, target)]);
+                    list.list.ClearRenderTargetView(
+                        host.rtv(Some(generated), None),
+                        &[0.0, 0.0, 0.0, 1.0],
+                        None,
+                    );
+                    list.list
+                        .ResourceBarrier(&[crate::host::transition(generated, target, read)]);
+                }
             }
             d.cleared = Some(rect);
         }
         Some(textures)
     }
 
-    pub(crate) fn generate_into(
+    /// Generates `1..=5` interpolated frames into `outputs`, returning the
+    /// number of frames actually generated (`0` on failure).
+    pub(crate) fn generate_into_many(
         &mut self,
         chain: &IDXGISwapChain3,
         list: &HostList,
         scene: &ID3D12Resource,
-        output: &ID3D12Resource,
+        outputs: &[ID3D12Resource],
         display: [u32; 2],
         rect: [u32; 4],
-    ) -> bool {
+    ) -> usize {
+        if outputs.is_empty() {
+            return 0;
+        }
         let Some((id, reset)) = self.direct.as_mut().and_then(|d| d.pending.take()) else {
-            return false;
+            return 0;
         };
+        if let Some(apex) = &mut self.apex {
+            let Some(input) = self.held.as_ref() else {
+                return 0;
+            };
+            let cam = camera_basis_for(input);
+            match apex.evaluate(
+                list,
+                scene,
+                outputs,
+                display,
+                input,
+                cam,
+                id,
+                reset,
+                is_hdr(self.format),
+            ) {
+                Ok(made) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::GeneratedFrames, made as u64);
+                    if reset {
+                        DIRECT_STATS[RESETS].fetch_add(1, Ordering::Relaxed);
+                    }
+                    return made;
+                }
+                Err(why) => {
+                    tracing::warn!(error = %why, "Apex NR: frame generation dispatch failed");
+                    self.failed(chain);
+                    return 0;
+                }
+            }
+        }
         let Some(g) = &self.generator else {
-            return false;
+            return 0;
         };
+        let output = &outputs[0];
         let ffx_format = ffx_surface_format(self.format).unwrap_or(RGBA8_UNORM);
         let (transfer, luminance) = transfer_and_luminance(self.format);
         let texture = |r: &ID3D12Resource, usage| Resource {
@@ -1737,7 +2115,7 @@ impl Presentation {
             direct_failure(code, "dispatch");
             g.fail(code);
             self.failed(chain);
-            return false;
+            return 0;
         }
         g.generated.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -1745,7 +2123,7 @@ impl Presentation {
         if reset {
             DIRECT_STATS[RESETS].fetch_add(1, Ordering::Relaxed);
         }
-        true
+        1
     }
 
     /// Direct: adds the timestamps of `slot`'s last list, which has run.
@@ -1930,6 +2308,7 @@ impl PresentTiming {
 pub(crate) struct UiPlane {
     texture: ID3D12Resource,
     resource: Resource,
+    display: [u32; 2],
 }
 
 impl UiPlane {
@@ -1940,7 +2319,11 @@ impl UiPlane {
             description: [TEXTURE_2D, ffx_format, display[0], display[1], 1, 1, 0, 0],
             state: FFX_COMPUTE_READ | FFX_PIXEL_READ,
         };
-        Self { texture, resource }
+        Self {
+            texture,
+            resource,
+            display,
+        }
     }
 
     pub(crate) fn texture(&self) -> &ID3D12Resource {
@@ -1998,7 +2381,7 @@ impl Presentation {
             ONCE.call_once(|| {
                 tracing::warn!(plane = ?[desc.Width as u32, desc.Height], plane_format = desc.Format.0,
                     ?screen, scene = scene.0,
-                    "FidelityFX frame generation: the interface plane is interpolated with the scene");
+                    "frame generation: the interface plane is interpolated with the scene");
             });
             return None;
         }
@@ -2006,7 +2389,7 @@ impl Presentation {
         if fresh && !same_size {
             let screen = display;
             tracing::info!(plane = ?[desc.Width as u32, desc.Height], ?screen, ?rect,
-                "FidelityFX frame generation: the interface plane is scaled to the frame");
+                "frame generation: the interface plane is scaled to the frame");
         }
         list.keep(&own);
         if let Some((composer, view)) = scaler {
@@ -2051,7 +2434,7 @@ impl Presentation {
                         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
                     )])
                 };
-                tracing::warn!(error = %e, "FidelityFX frame generation: the interface plane was not scaled");
+                tracing::warn!(error = %e, "frame generation: the interface plane was not scaled");
                 return None;
             }
         } else {
@@ -2391,14 +2774,17 @@ mod tests {
             swapchain: 0,
         };
         let mut p = Presentation {
-            api: &SDK,
+            api: Some(&SDK),
             format: DXGI_FORMAT_R8G8B8A8_UNORM,
             proxy: None,
+            xefg: None,
+            apex: None,
             direct: Some(Direct {
                 latency: "6".into(),
                 pending: Some((7, false)),
                 scene: None,
-                generated: None,
+                generated: Vec::new(),
+                extra_composed: Vec::new(),
                 real: None,
                 cleared: Some([0, 0, 2560, 1440]),
                 marks: Vec::new(),

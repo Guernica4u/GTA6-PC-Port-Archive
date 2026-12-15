@@ -91,8 +91,24 @@ VICTORY_XESS_HOST=
 # label: Built-in render scale
 VICTORY_RENDER_SCALE=
 
-# AMD frame generation on top of FSR 4. Set it together with
-# VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1 and VICTORY_UI_PLANE=3840x2160:
+# Frame generation provider (on top of FSR 4 or Intel XeSS upscaling):
+# fsr: AMD FidelityFX (needs ./setup.sh fsr4; pair with Direct + 4K HUD);
+# xefg: Intel XeSS Frame Generation D3D12 proxy (needs ./setup.sh xefg; 2x on AMD/NVIDIA, up to 4x on Intel Arc);
+# apex: Apex Neural Rendering native D3D12 direct path (needs ./setup.sh apex-nr; 2x to 6x).
+# Unset follows VICTORY_FIDELITYFX_FRAMEGEN=1 (fsr) or stays off.
+# choices: off|fsr|xefg|apex
+# label: Frame generation provider
+VICTORY_FRAMEGEN_PROVIDER=
+
+# Target frame-generation multiplier (2 to 6; clamped to what the active provider
+# supports: 2x on AMD FSR FG, 2x on non-Intel XeFG / up to 4x on Intel Arc XeFG,
+# and 2x to 6x on Apex NR).
+# choices: 2|3|4|5|6
+# label: Frame generation multiplier
+VICTORY_FRAMEGEN_MULTIPLIER=2
+
+# AMD frame generation on top of FSR 4 (legacy shorthand for VICTORY_FRAMEGEN_PROVIDER=fsr).
+# Set it together with VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1 and VICTORY_UI_PLANE=3840x2160:
 # without them the interface glitches and fewer frames are rendered.
 # label: Frame generation
 VICTORY_FIDELITYFX_FRAMEGEN=

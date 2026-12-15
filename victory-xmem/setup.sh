@@ -24,6 +24,12 @@ FSR4=(https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/
 FSR4_FG=(https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6)
 FSR4_DRIVER=(https://loathingKernel.github.io/proton-upscalers/amdxcffx64_v4.1.1_398EA93C15D554EFB7ECE1F4CD057554.xz 4e7dc37aebea3a90e3d3cc43e24cb2b54176b2535315f20dbe63b3b7cfc56b1e)
 XESS=(https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess.dll 251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7)
+XEFG_DLL=(https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess_fg.dll ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27)
+XELL_DLL=(https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxell.dll d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7)
+XESS_LICENSE=(https://raw.githubusercontent.com/intel/xess/v3.0.2/LICENSE.txt 784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df)
+XESS_NOTICES=(https://raw.githubusercontent.com/intel/xess/v3.0.2/third-party-programs.txt e8d8899dbfc4de0e8ca25560be9358e03c1405d7c956d20a1838c3c709b9b51c)
+APEX_NR=(https://github.com/apex-compute/ANR/releases/download/FG-V.B20/anr-fg-V.B20-addon.zip 750885d982b0e58e815004da698999f3b85f20c84a28c33cc15ae54e555f70ae)
+APEX_NR_DLL_SHA=138abe36a55003847dcf2b18c5e208138fb8e542b263cfeeb36613f362cee6f6
 
 logged() {
   local log=$deps/$1.log
@@ -167,38 +173,81 @@ step_tools() {
   if [ -d "$cargo_bin" ] && [[ ":$PATH:" != *":$cargo_bin:"* ]]; then
     export PATH="$cargo_bin:$PATH"
   fi
-  local missing=() pc=() need_mesa_deps=0 step rustup_init=0
-  if ! command -v rustup >/dev/null; then
-    if command -v rustup-init >/dev/null; then
-      # Fedora's rustup RPM installs only rustup-init; initialize the shims
-      # non-interactively without downloading an extra default toolchain
-      # (rust-toolchain.toml pins the repo's exact toolchain, #1174).
-      echo "initializing rustup (rustup-init -y --default-toolchain none)"
-      if rustup-init -y --default-toolchain none; then
-        if [ -d "$cargo_bin" ] && [[ ":$PATH:" != *":$cargo_bin:"* ]]; then
-          export PATH="$cargo_bin:$PATH"
+  local missing=() pc=() need_build_tools=0 need_mesa_deps=0 need_venv=0 need_wine=0
+  local need_dlls=0 need_fsr4=0 need_xess=0 need_xefg=0 need_apex_nr=0 step rustup_init=0
+  if (( $# == 0 )); then
+    need_build_tools=1
+    need_mesa_deps=1
+    need_venv=1
+    need_wine=1
+  else
+    for step in "$@"; do
+      case "$step" in
+        sdk|victory) need_build_tools=1;;
+        mesa) need_build_tools=1; need_mesa_deps=1; need_venv=1;;
+        vkd3d) need_build_tools=1; need_venv=1;;
+        wine) need_build_tools=1; need_wine=1;;
+        prefix) need_wine=1;;
+        dlls) need_dlls=1;;
+        fsr4) need_fsr4=1;;
+        xess) need_xess=1;;
+        xefg) need_xefg=1;;
+        apex-nr) need_apex_nr=1;;
+      esac
+    done
+  fi
+  if (( need_build_tools )); then
+    if ! command -v rustup >/dev/null; then
+      if command -v rustup-init >/dev/null; then
+        # Fedora's rustup RPM installs only rustup-init; initialize the shims
+        # non-interactively without downloading an extra default toolchain
+        # (rust-toolchain.toml pins the repo's exact toolchain, #1174).
+        echo "initializing rustup (rustup-init -y --default-toolchain none)"
+        if rustup-init -y --default-toolchain none; then
+          if [ -d "$cargo_bin" ] && [[ ":$PATH:" != *":$cargo_bin:"* ]]; then
+            export PATH="$cargo_bin:$PATH"
+          fi
+          hash -r
         fi
-        hash -r
+        command -v rustup >/dev/null || rustup_init=1
+      else
+        missing+=(rustup)
       fi
-      command -v rustup >/dev/null || rustup_init=1
-    else
-      missing+=(rustup)
+    fi
+    for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip cargo make flex bison systemd-run unshare; do
+      if [ "$t" = cargo ] && (( rustup_init )); then continue; fi
+      if [ "$t" = clang-cl ]; then
+        find_clang_cl >/dev/null || missing+=("$t")
+        continue
+      fi
+      command -v "$t" >/dev/null || missing+=("$t")
+    done
+    # match the pinned vkd3d-proton Meson tool names
+    if ! command -v widl >/dev/null && ! command -v widl-stable >/dev/null &&
+       ! command -v x86_64-w64-mingw32-widl >/dev/null; then
+      missing+=(widl)
+    fi
+  else
+    if (( need_dlls )); then
+      for t in curl unzip tar; do
+        command -v "$t" >/dev/null || missing+=("$t")
+      done
+    fi
+    if (( need_fsr4 )); then
+      for t in curl xz; do
+        command -v "$t" >/dev/null || missing+=("$t")
+      done
+    fi
+    if (( need_xess || need_xefg )); then
+      command -v curl >/dev/null || missing+=(curl)
+    fi
+    if (( need_apex_nr )); then
+      for t in curl unzip; do
+        command -v "$t" >/dev/null || missing+=("$t")
+      done
     fi
   fi
-  for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip cargo make flex bison systemd-run unshare; do
-    if [ "$t" = cargo ] && (( rustup_init )); then continue; fi
-    if [ "$t" = clang-cl ]; then
-      find_clang_cl >/dev/null || missing+=("$t")
-      continue
-    fi
-    command -v "$t" >/dev/null || missing+=("$t")
-  done
-  # match the pinned vkd3d-proton Meson tool names
-  if ! command -v widl >/dev/null && ! command -v widl-stable >/dev/null &&
-     ! command -v x86_64-w64-mingw32-widl >/dev/null; then
-    missing+=(widl)
-  fi
-  if [ -z "${PROTON_DIR:-}" ]; then
+  if (( need_wine )) && [ -z "${PROTON_DIR:-}" ]; then
     command -v wine >/dev/null || missing+=(wine)
   fi
   if (( ${#missing[@]} )); then
@@ -210,9 +259,6 @@ step_tools() {
     echo "rustup is installed but not set up: run rustup-init once (Fedora's rustup package installs rustup-init), then open a new shell or put ~/.cargo/bin on PATH"
   fi
   if (( ${#missing[@]} || rustup_init )); then exit 1; fi
-  for step in "$@"; do
-    if [ "$step" = mesa ]; then need_mesa_deps=1; fi
-  done
   if (( need_mesa_deps )); then
     for p in "libdrm >= 2.4.133" "libdrm_amdgpu >= 2.4.133" xcb xcb-randr x11-xcb \
              "xcb-dri3 >= 1.13" "xcb-present >= 1.13" xcb-shm xcb-sync "xshmfence >= 1.1" xcb-xfixes \
@@ -237,7 +283,7 @@ step_tools() {
       exit 1
     fi
   fi
-  if ! "$deps/venv/bin/meson" --version >/dev/null 2>&1; then
+  if (( need_venv )) && ! "$deps/venv/bin/meson" --version >/dev/null 2>&1; then
     python3 -m venv --clear "$deps/venv"
     "$deps/venv/bin/pip" install -q --disable-pip-version-check meson mako pyyaml packaging
   fi
@@ -406,6 +452,36 @@ step_xess() {
   fetch "${XESS[@]}" "$deps/xess/libxess.dll"
 }
 
+step_xefg() {
+  fetch "${XEFG_DLL[@]}" "$deps/xefg/libxess_fg.dll"
+  fetch "${XELL_DLL[@]}" "$deps/xefg/libxell.dll"
+  fetch "${XESS_LICENSE[@]}" "$deps/xefg/LICENSE.txt"
+  fetch "${XESS_NOTICES[@]}" "$deps/xefg/third-party-programs.txt"
+}
+
+step_apex_nr() {
+  local dst="$deps/apex-nr"
+  local dll="$dst/Apex Neural Rendering FG/dlssg/nvngx_dlssg.dll"
+  if [ -f "$dll" ] && echo "$APEX_NR_DLL_SHA  $dll" | sha256sum -c --status 2>/dev/null; then
+    return
+  fi
+  local zip="$deps/anr-fg-V.B20-addon.zip"
+  fetch "${APEX_NR[@]}" "$zip"
+  local stage="$deps/apex-nr.part"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  echo "extracting Apex NR FG-V.B20"
+  unzip -qo "$zip" -d "$stage"
+  local staged_dll="$stage/Apex Neural Rendering FG/dlssg/nvngx_dlssg.dll"
+  if [ ! -f "$staged_dll" ] || ! echo "$APEX_NR_DLL_SHA  $staged_dll" | sha256sum -c --status; then
+    rm -rf "$stage"
+    echo "Apex NR archive did not contain the expected nvngx_dlssg.dll" >&2
+    exit 1
+  fi
+  rm -rf "$dst"
+  mv "$stage" "$dst"
+}
+
 mkdir -p "$deps"
 if [ -d "${CARGO_HOME:-$HOME/.cargo}/bin" ] && [[ ":$PATH:" != *":${CARGO_HOME:-$HOME/.cargo}/bin:"* ]]; then
   export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
@@ -415,7 +491,8 @@ if (( $# == 0 )); then set -- sdk dlls mesa vkd3d wine prefix victory; fi
 step_tools "$@"
 for step in "$@"; do
   case "$step" in
-    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|xess) "step_$step";;
-    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|xess]..."; exit 1;;
+    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|xess|xefg) "step_$step";;
+    apex-nr) step_apex_nr;;
+    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|xess|xefg|apex-nr]..."; exit 1;;
   esac
 done

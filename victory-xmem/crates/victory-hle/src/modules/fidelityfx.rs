@@ -272,6 +272,15 @@ pub fn use_frame_generation(dir: &Path) -> Result<String, String> {
     victory_gpu::external::use_frame_generation(dir)
 }
 
+/// Intel XeSS Frame Generation (`libxess_fg.dll` + `libxell.dll`), from `dir`.
+pub fn use_xefg_frame_generation(dir: &Path) -> Result<String, String> {
+    victory_gpu::external::use_xefg_frame_generation(dir)
+}
+
+/// Apex Neural Rendering (`nvngx_dlssg.dll` + model packs), from `dir`.
+pub fn use_apex_frame_generation(dir: &Path, cache_dir: &Path) -> Result<String, String> {
+    victory_gpu::external::use_apex_frame_generation(dir, cache_dir)
+}
 pub use victory_gpu::external::Camera;
 
 /// Installs the title viewport camera reader used by host frame generation.

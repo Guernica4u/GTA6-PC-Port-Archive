@@ -144,6 +144,20 @@ pub fn use_frame_generation(dir: &std::path::Path) -> Result<String, String> {
     crate::framegen::load(dir)
 }
 
+/// Turns on Intel XeSS Frame Generation (`libxess_fg.dll` + `libxell.dll`)
+/// from `dir`. Before the first present.
+pub fn use_xefg_frame_generation(dir: &std::path::Path) -> Result<String, String> {
+    crate::framegen::load_xefg(dir)
+}
+
+/// Turns on Apex Neural Rendering (`nvngx_dlssg.dll` + model packs) from `dir`,
+/// storing NGX cache/logs under `cache_dir/apex-nr`. Before the first present.
+pub fn use_apex_frame_generation(
+    dir: &std::path::Path,
+    cache_dir: &std::path::Path,
+) -> Result<String, String> {
+    crate::framegen::load_apex(dir, cache_dir)
+}
 /// Records the active host upscaler version string (e.g. `"4.1.2"`, `"3.1.6"`, or `"XeSS 3.0.2"`).
 pub fn set_upscaler_version(version: String) {
     let _ = UPSCALER_VERSION.set(version);

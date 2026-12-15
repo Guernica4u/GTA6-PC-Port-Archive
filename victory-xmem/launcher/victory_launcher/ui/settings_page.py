@@ -12,6 +12,7 @@ gi.require_version("Pango", "1.0")
 
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
+from victory_launcher.core.readiness import resolve_framegen_provider
 from victory_launcher.core.recommendations import (
     needs_ui_plane_for_scaling,
     render_scale_exceeds_4k_budget,
@@ -301,8 +302,9 @@ class SettingsPage(Gtk.Box):
         self._refresh_unsaved_bar()
 
     def _on_apply_framegen_trio(self, _banner: Adw.Banner) -> None:
-        self._record_edit("VICTORY_FIDELITYFX_FRAMEGEN", "1")
-        self._record_edit("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT", "1")
+        provider = resolve_framegen_provider(self._doc, pending=self._pending) if self._doc is not None else "fsr"
+        if provider == "fsr":
+            self._record_edit("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT", "1")
         self._record_edit("VICTORY_UI_PLANE", "3840x2160")
         self._rebuild_ui()
         self._refresh_banners()
@@ -356,7 +358,7 @@ class SettingsPage(Gtk.Box):
         else:
             self._attention_banner.set_revealed(False)
 
-        fg_val, _ = self._doc.effective_value("VICTORY_FIDELITYFX_FRAMEGEN", pending=self._pending)
+        fg_provider = resolve_framegen_provider(self._doc, pending=self._pending)
         fg_dir, _ = self._doc.effective_value("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT", pending=self._pending)
         ui_plane, _ = self._doc.effective_value("VICTORY_UI_PLANE", pending=self._pending)
         output_val, _ = self._doc.effective_value("VICTORY_OUTPUT", pending=self._pending)
@@ -380,7 +382,20 @@ class SettingsPage(Gtk.Box):
             )
         self._series_s_output_banner.set_revealed(need_series_s_clamp)
 
-        need_fg_hint = fg_val == "1" and (fg_dir != "1" or ui_plane != "3840x2160")
+        need_fg_hint = False
+        if fg_provider == "fsr" and (fg_dir != "1" or ui_plane != "3840x2160"):
+            self._fg_banner.set_title(
+                "AMD Frame Generation works best with Direct Frame Generation = On and Separate 4K HUD = 3840×2160."
+            )
+            self._fg_banner.set_button_label("Enable Companion Settings")
+            need_fg_hint = True
+        elif fg_provider in ("xefg", "apex") and ui_plane != "3840x2160":
+            label = "Intel XeFG" if fg_provider == "xefg" else "Apex NR"
+            self._fg_banner.set_title(
+                f"{label} works best with Separate 4K HUD = 3840×2160 so menus and HUD are not interpolated."
+            )
+            self._fg_banner.set_button_label("Enable 4K HUD")
+            need_fg_hint = True
         self._fg_banner.set_revealed(need_fg_hint)
         need_ui_hint = not need_fg_hint and needs_ui_plane_for_scaling(
             output=output_val,

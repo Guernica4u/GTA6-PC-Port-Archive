@@ -15,7 +15,12 @@ from gi.repository import Adw, Gdk, Gtk
 
 from victory_launcher.core.commands import profile_dir_path
 from victory_launcher.core.crash_recovery import CrashDiagnosis
-from victory_launcher.core.readiness import ReadinessReport, StepStatus
+from victory_launcher.core.readiness import (
+    ReadinessReport,
+    StepStatus,
+    resolve_framegen_multiplier,
+    resolve_framegen_provider,
+)
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.sessions import SessionHistorySummary, format_playtime
 from victory_launcher.core.updates import UpdateState, UpdateStatus
@@ -690,12 +695,20 @@ class DashboardPage(Gtk.Box):
             diverged = doc.preset_diverged_from()
             xess_active = bool(xess and xess.strip().lower() not in ("0", "off"))
             upscaler_bit = f"XeSS: {xess}" if xess_active else f"FSR 4: {fsr or 'off'}"
+            fg_provider = resolve_framegen_provider(doc)
+            fg_mult = resolve_framegen_multiplier(doc)
             bits = [
                 f"Console: {console or 'series-x'}",
                 f"Output: {output or 'default'}",
                 upscaler_bit,
                 f"Ray Tracing: {'on' if rt != '0' else 'off'}",
             ]
+            if fg_provider == "apex":
+                bits.append(f"FG: Apex NR {fg_mult}×")
+            elif fg_provider == "xefg":
+                bits.append(f"FG: XeFG {min(fg_mult, 4)}×")
+            elif fg_provider == "fsr":
+                bits.append("FG: FSR")
             if preset:
                 preset_label = f"custom ({diverged})" if diverged else preset
                 bits.insert(0, f"Preset: {preset_label}")
@@ -810,7 +823,15 @@ class DashboardPage(Gtk.Box):
                 )
             elif r.framegen_requested and (not r.fsr4_framegen_exists or r.fsr4_stale):
                 self._hero_subtitle.set_label(
-                    "Frame Generation DLLs are missing or out of date — run Update FSR 4 below."
+                    "AMD Frame Generation DLLs are missing or out of date — run Install/Update FSR 4 below."
+                )
+            elif r.xefg_requested and (not r.xefg_exists or r.xefg_stale):
+                self._hero_subtitle.set_label(
+                    "Intel XeFG DLLs are missing or out of date — run Install/Update XeFG below."
+                )
+            elif r.apex_requested and (not r.apex_exists or r.apex_stale):
+                self._hero_subtitle.set_label(
+                    "Apex NR files are missing or out of date — run Install/Update Apex NR below."
                 )
             else:
                 self._hero_subtitle.set_label("Check the Setup & Readiness Check below.")

@@ -1,4 +1,7 @@
-//! Where the deferred real present goes among the next frame's submissions: after `ceil(f * W)` lists, aiming at half a frame.
+//! Where deferred direct-framegen presents go among the next frame's submissions:
+//! at 2× (`steps = 1`), the real frame goes after `ceil(f * W)` lists aiming at
+//! half a frame (`1/2`); at 3×–6× (`steps = 2..=5`), each extra generated frame
+//! and then the real frame go at evenly spaced targets `step / (steps + 1)`.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -16,6 +19,8 @@ const ALPHA: f64 = 0.2;
 const GAIN: f64 = 0.25;
 const F_LEAST: f64 = 0.2;
 const F_MOST: f64 = 0.8;
+const F_MULTI_LEAST: f64 = 0.05;
+const F_MULTI_MOST: f64 = 0.95;
 const DELTA_MOST: f64 = 0.2;
 /// A longer interval between landings is a pause, not a frame.
 const LONGEST_MS: f64 = 250.0;
@@ -42,13 +47,25 @@ pub(crate) struct Slot {
 struct Pending {
     fg: u64,
     since: Instant,
+    base_units: u64,
+    width: Option<u64>,
+    /// Next deferred step to present (`1..=steps`; `steps` is the real frame).
+    step: usize,
+    steps: usize,
 }
 
 struct Feedback {
     fg: u64,
     /// The last submission before the real present: it lands right before it.
     after: u64,
+    /// Target fraction of the frame period for the real present (`steps / (steps + 1)`).
+    target: f64,
     real: Option<Instant>,
+}
+
+fn target(step: usize, steps: usize) -> f64 {
+    let steps = steps.max(1);
+    step.clamp(1, steps) as f64 / (steps + 1) as f64
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -92,40 +109,85 @@ impl Slot {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn fraction(&self) -> f64 {
+        self.fraction_for(1, 1)
+    }
+
+    pub(crate) fn fraction_for(&self, step: usize, steps: usize) -> f64 {
+        let aim_target = target(step, steps);
+        let (least, most) = if steps <= 1 {
+            (F_LEAST, F_MOST)
+        } else {
+            (F_MULTI_LEAST, F_MULTI_MOST)
+        };
         let aim = match self.period_ms {
-            None => 0.5,
+            None => aim_target,
             Some(t) => {
                 let rest = t - self.cost_ms.unwrap_or(0.0);
-                if rest <= t / 2.0 {
-                    F_MOST
+                if rest <= aim_target * t {
+                    most
                 } else {
-                    (t / 2.0) / rest
+                    (aim_target * t) / rest
                 }
             }
         };
-        (aim + self.delta).clamp(F_LEAST, F_MOST)
+        (aim + self.delta).clamp(least, most)
     }
 
-    /// The unit count the real frame is due at; `u64::MAX` leaves it to the title's present or the idle look.
-    pub(crate) fn sent(&mut self, fg: u64, units: u64, now: Instant) -> u64 {
+    fn due_for(&self, base_units: u64, width: Option<u64>, step: usize, steps: usize) -> u64 {
+        let f = self.fraction_for(step, steps);
+        match width {
+            Some(w) if w > 0 => base_units + (f * w as f64).ceil() as u64,
+            _ => u64::MAX,
+        }
+    }
+
+    /// The unit count the first deferred frame is due at (`steps == 1` for 2×;
+    /// `steps == count` for 3×–6×); `u64::MAX` leaves it to the title's present
+    /// or the idle look.
+    pub(crate) fn sent_many(&mut self, fg: u64, units: u64, now: Instant, steps: usize) -> u64 {
+        let steps = steps.max(1);
         let width = self.base.map(|b| units.saturating_sub(b));
         self.base = Some(units);
         self.flying.push_back(fg);
         while self.flying.len() > KEPT {
             self.flying.pop_front();
         }
-        let f = self.fraction();
-        self.pending = Some(Pending { fg, since: now });
+        let f_real = self.fraction_for(steps, steps);
+        self.pending = Some(Pending {
+            fg,
+            since: now,
+            base_units: units,
+            width,
+            step: 1,
+            steps,
+        });
         self.stats.frames += 1;
-        self.stats.f_sum += f;
-        match width {
-            Some(w) if w > 0 => {
-                self.stats.w_sum += w;
-                units + (f * w as f64).ceil() as u64
-            }
-            _ => u64::MAX,
+        self.stats.f_sum += f_real;
+        if let Some(w) = width.filter(|&w| w > 0) {
+            self.stats.w_sum += w;
         }
+        self.due_for(units, width, 1, steps)
+    }
+
+    /// Convenience for 2× (`steps = 1`).
+    #[cfg(test)]
+    pub(crate) fn sent(&mut self, fg: u64, units: u64, now: Instant) -> u64 {
+        self.sent_many(fg, units, now, 1)
+    }
+
+    /// Advances past an intermediate deferred generated frame (`step < steps`)
+    /// and returns the unit count at which the next deferred frame is due.
+    pub(crate) fn step_presented(&mut self) -> u64 {
+        let Some(p) = &mut self.pending else {
+            return u64::MAX;
+        };
+        if p.step < p.steps {
+            p.step += 1;
+        }
+        let (base_units, width, step, steps) = (p.base_units, p.width, p.step, p.steps);
+        self.due_for(base_units, width, step, steps)
     }
 
     /// After a frame without generating, the next width and landing interval would span two frames.
@@ -191,13 +253,14 @@ impl Slot {
         }
         // (Its landing can be missed when it landed before it was watched for.)
         let landed = self.landing(p.fg).unwrap_or(p.since);
-        let half = Duration::from_secs_f64(self.period_ms.unwrap_or(0.0) / 2e3);
-        now.saturating_duration_since(landed) >= half
+        let delay =
+            Duration::from_secs_f64(self.period_ms.unwrap_or(0.0) * target(p.step, p.steps) / 1e3);
+        now.saturating_duration_since(landed) >= delay
     }
 
     /// Maximum wait until [`Self::idle_due`] could become true (`None` when
     /// nothing is deferred). Lets `victory-submit` sleep cleanly instead of
-    /// polling every 1 ms while a direct-framegen real present is deferred.
+    /// polling every 1 ms while a direct-framegen present is deferred.
     pub(crate) fn idle_wait(&self, now: Instant, caught_up: bool) -> Option<Duration> {
         let p = self.pending?;
         let until_stale = STALE.saturating_sub(now.saturating_duration_since(p.since));
@@ -210,9 +273,10 @@ impl Slot {
             return Some(until_stale.min(Duration::from_millis(16)));
         }
         let landed = self.landing(p.fg).unwrap_or(p.since);
-        let half = Duration::from_secs_f64(self.period_ms.unwrap_or(0.0) / 2e3);
-        let until_half = half.saturating_sub(now.saturating_duration_since(landed));
-        Some(until_half.min(until_stale))
+        let delay =
+            Duration::from_secs_f64(self.period_ms.unwrap_or(0.0) * target(p.step, p.steps) / 1e3);
+        let until_delay = delay.saturating_sub(now.saturating_duration_since(landed));
+        Some(until_delay.min(until_stale))
     }
 
     pub(crate) fn presented(&mut self, trigger: Trigger, now: Instant, after: u64, finished: u64) {
@@ -231,6 +295,7 @@ impl Slot {
         self.feedback.push_back(Feedback {
             fg: p.fg,
             after,
+            target: target(p.steps, p.steps),
             real: (finished >= after).then_some(now),
         });
         while self.feedback.len() > 4 {
@@ -243,16 +308,16 @@ impl Slot {
         while let Some(fb) = self.feedback.front()
             && let Some(real) = fb.real
         {
-            let fg = fb.fg;
+            let (fg, fb_target) = (fb.fg, fb.target);
             self.feedback.pop_front();
             let (Some(landed), Some(t)) = (self.landing(fg), self.period_ms) else {
                 continue;
             };
             let gap = real.saturating_duration_since(landed).as_secs_f64() * 1e3;
             self.stats.gap_ms_sum += gap;
-            self.stats.half_ms_sum += t / 2.0;
+            self.stats.half_ms_sum += t * fb_target;
             self.stats.gaps += 1;
-            let error = gap / t - 0.5;
+            let error = gap / t - fb_target;
             self.delta = (self.delta - GAIN * error).clamp(-DELTA_MOST, DELTA_MOST);
         }
     }
@@ -410,5 +475,77 @@ mod tests {
         assert_eq!(slot.idle_wait(at + ms(65.0), true), Some(Duration::ZERO));
         // Past STALE even when not caught up: immediate.
         assert_eq!(slot.idle_wait(at + ms(260.0), false), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn multi_frame_schedules_evenly_spaced_sub_slots_for_4x_and_6x() {
+        let mut slot = Slot::new();
+        let t0 = Instant::now();
+        // Establish 200 units/frame and 20 ms period with 0 ms cost first.
+        let mut at = t0;
+        for n in 0..20u64 {
+            slot.sent_many(n * 10, n * 200, at, 3);
+            at += ms(20.0);
+            slot.landed(n * 10, at);
+            slot.presented(Trigger::Flush, at, n * 10, n * 10);
+        }
+        // 4x (steps = 3): targets at 1/4, 2/4, 3/4 -> +50, +100, +150 units.
+        let base = 20 * 200;
+        assert_eq!(slot.sent_many(200, base, at, 3), base + 50);
+        assert_eq!(slot.step_presented(), base + 100);
+        assert_eq!(slot.step_presented(), base + 150);
+        // Idle deadlines for each sub-slot at 20 ms period: 5 ms, 10 ms, 15 ms.
+        slot.presented(Trigger::Flush, at, 200, 200);
+        let landed = at + ms(20.0);
+        slot.sent_many(210, base + 200, at, 3);
+        slot.landed(210, landed);
+        assert!(!slot.idle_due(landed + ms(4.5), true));
+        assert!(slot.idle_due(landed + ms(5.1), true));
+        slot.step_presented();
+        assert!(!slot.idle_due(landed + ms(9.5), true));
+        assert!(slot.idle_due(landed + ms(10.1), true));
+        slot.step_presented();
+        assert!(!slot.idle_due(landed + ms(14.5), true));
+        assert!(slot.idle_due(landed + ms(15.1), true));
+        slot.presented(Trigger::Idle, landed + ms(15.0), 210, 210);
+        assert!(slot.pending.is_none());
+
+        // 6x (steps = 5): targets at 1/6..5/6 with 240 units/frame -> +40, +80, +120, +160, +200.
+        let mut s6 = Slot::new();
+        s6.sent_many(1, 0, t0, 5);
+        s6.presented(Trigger::Flush, t0, 1, 1);
+        assert_eq!(s6.sent_many(2, 240, t0, 5), 240 + 40);
+        assert_eq!(s6.step_presented(), 240 + 80);
+        assert_eq!(s6.step_presented(), 240 + 120);
+        assert_eq!(s6.step_presented(), 240 + 160);
+        assert_eq!(s6.step_presented(), 240 + 200);
+    }
+
+    #[test]
+    fn multi_frame_learns_against_real_frame_target_fraction() {
+        let mut slot = Slot::new();
+        let t0 = Instant::now();
+        let mut at = t0;
+        for n in 0..20u64 {
+            slot.sent_many(n * 10, n * 200, at, 3);
+            at += ms(20.0);
+            slot.landed(n * 10, at);
+            slot.presented(Trigger::Flush, at, n * 10, n * 10);
+        }
+        let start = slot.fraction_for(3, 3);
+        // Real frame lands at 10 ms instead of 15 ms (0.50 vs 0.75 target): too early -> shifts later.
+        for n in 100..110u64 {
+            slot.sent_many(n * 10, n * 200, at, 3);
+            at += ms(20.0);
+            slot.landed(n * 10, at);
+            slot.step_presented();
+            slot.step_presented();
+            slot.presented(Trigger::Units, at, n * 10 + 5, n * 10);
+            slot.landed(n * 10 + 5, at + ms(10.0));
+        }
+        assert!(slot.fraction_for(3, 3) > start);
+        let stats = slot.take_stats();
+        assert_eq!(stats.gaps, 10);
+        assert!((stats.half_ms_sum / 10.0 - 15.0).abs() < 0.1);
     }
 }

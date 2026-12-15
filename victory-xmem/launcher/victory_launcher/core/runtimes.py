@@ -53,6 +53,8 @@ class RuntimeInventory:
     selected_proton: ProtonInstall | None
     fsr4_installed: bool
     xess_installed: bool
+    xefg_installed: bool = False
+    apex_nr_installed: bool = False
 
     @property
     def has_compatible_proton(self) -> bool:
@@ -178,18 +180,28 @@ def inspect_runtimes(
 
     fsr4_ok = False
     xess_ok = False
+    xefg_ok = False
+    apex_ok = False
     if repo is not None:
         fsr4_ok = (
             (repo / "deps" / "fsr4" / "amd_fidelityfx_upscaler_dx12.dll").is_file()
             and (repo / "deps" / "fsr4" / "system32" / "amdxcffx64.dll").is_file()
         )
         xess_ok = (repo / "deps" / "xess" / "libxess.dll").is_file()
+        xefg_ok = (
+            (repo / "deps" / "xefg" / "libxess_fg.dll").is_file()
+            and (repo / "deps" / "xefg" / "libxell.dll").is_file()
+        )
+        apex_dir = repo / "deps" / "apex-nr" / "Apex Neural Rendering FG" / "dlssg"
+        apex_ok = (apex_dir / "nvngx_dlssg.dll").is_file() and (apex_dir / "nr_fg.ini").is_file()
 
     return RuntimeInventory(
         protons=tuple(found),
         selected_proton=found[0] if found else None,
         fsr4_installed=fsr4_ok,
         xess_installed=xess_ok,
+        xefg_installed=xefg_ok,
+        apex_nr_installed=apex_ok,
     )
 
 

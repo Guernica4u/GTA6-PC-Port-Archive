@@ -348,6 +348,8 @@ STEP_ORDER: tuple[str, ...] = (
     "prefix",
     "fsr4",
     "xess",
+    "xefg",
+    "apex-nr",
     "build",
     "shaders",
     "warm",
@@ -362,6 +364,8 @@ STEP_HUMAN_LABELS: dict[str, str] = {
     "prefix": "Refresh Wine Prefix (./setup.sh prefix)",
     "fsr4": "Update AMD FSR 4 (./setup.sh fsr4)",
     "xess": "Update Intel XeSS (./setup.sh xess)",
+    "xefg": "Update Intel XeFG (./setup.sh xefg)",
+    "apex-nr": "Update Apex NR FG (./setup.sh apex-nr)",
     "build": "Rebuild VIctory (./build.sh build)",
     "shaders": "Translate Shaders (./run.sh shaders)",
     "warm": "Warm GPU Pipelines (./run.sh warm)",
@@ -431,6 +435,10 @@ def detect_changed_setup_steps(
             needed.add("fsr4")
         if "XESS" in changed_vars:
             needed.add("xess")
+        if changed_vars & {"XEFG_DLL", "XELL_DLL"}:
+            needed.add("xefg")
+        if changed_vars & {"APEX_NR", "APEX_NR_DLL_SHA"}:
+            needed.add("apex-nr")
 
     if revision_diff:
         if _SHADER_REV_CHANGE_RE.search(revision_diff):

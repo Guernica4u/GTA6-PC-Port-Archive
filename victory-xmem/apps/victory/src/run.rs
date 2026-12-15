@@ -43,6 +43,49 @@ fn ignore_ffx_scale(console: Console, asked: Option<&str>) -> bool {
     matches!(console, Console::SeriesS) && asked.is_some_and(|s| !s.trim().is_empty())
 }
 
+#[cfg(windows)]
+fn enable_frame_generation(
+    cfg: &victory_core::Config,
+    provider: victory_core::framegen::FrameGenProvider,
+) {
+    use victory_core::framegen::FrameGenProvider;
+    match provider {
+        FrameGenProvider::Off => {}
+        FrameGenProvider::Fsr => match cfg.fidelityfx_dir.as_deref() {
+            Some(dir) => match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
+                Ok(dll) => println!("frame gen      {dll}"),
+                Err(why) => eprintln!("VIctory: no frame generation: {why}"),
+            },
+            None => eprintln!(
+                "VIctory: no frame generation: amd_fidelityfx_framegeneration_dx12.dll not found (run ./setup.sh fsr4)"
+            ),
+        },
+        FrameGenProvider::Xefg => match cfg.xefg_dir.as_deref() {
+            Some(dir) => match victory_hle::modules::fidelityfx::use_xefg_frame_generation(dir) {
+                Ok(info) => println!("frame gen      {info}"),
+                Err(why) => eprintln!("VIctory: no Intel XeFG frame generation: {why}"),
+            },
+            None => eprintln!(
+                "VIctory: no Intel XeFG frame generation: libxess_fg.dll / libxell.dll not found (run ./setup.sh xefg)"
+            ),
+        },
+        FrameGenProvider::Apex => match cfg.apex_nr_dir.as_deref() {
+            Some(dir) => match victory_hle::modules::fidelityfx::use_apex_frame_generation(
+                dir,
+                &cfg.cache_dir,
+            ) {
+                Ok(info) => println!(
+                    "frame gen      {info} (Apex NR {}x)",
+                    victory_core::framegen::multiplier_from_env()
+                ),
+                Err(why) => eprintln!("VIctory: no Apex NR frame generation: {why}"),
+            },
+            None => eprintln!(
+                "VIctory: no Apex NR frame generation: nvngx_dlssg.dll not found (run ./setup.sh apex-nr)"
+            ),
+        },
+    }
+}
 /// Computes the internal render dimensions the title will create targets at,
 /// used to expand Series X Pool 2 and transient page budgets automatically
 /// whenever internal resolution exceeds `2560x1440` (`#1017`).
@@ -254,6 +297,7 @@ pub fn run(
     if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
+    let fg_provider = victory_core::framegen::FrameGenProvider::from_env();
     let mut host_upscaler_serving = false;
     let image = if let Some(preset) = xess {
         let output = preset_output.map_or([3840, 2160], |(w, h)| [w, h]);
@@ -265,18 +309,7 @@ pub fn run(
         victory_hle::modules::fidelityfx::use_xess_dir(dir)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("loading Intel XeSS from {}", dir.display()))?;
-        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
-            match cfg.fidelityfx_dir.as_deref() {
-                Some(ffx_dir) => match victory_hle::modules::fidelityfx::use_frame_generation(ffx_dir)
-                {
-                    Ok(dll) => println!("frame gen      {dll}"),
-                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
-                },
-                None => eprintln!(
-                    "VIctory: no frame generation: amd_fidelityfx_framegeneration_dx12.dll not found (run ./setup.sh fsr4)"
-                ),
-            }
-        }
+        enable_frame_generation(&cfg, fg_provider);
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
         unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
@@ -292,12 +325,7 @@ pub fn run(
         victory_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
-        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
-            match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
-                Ok(dll) => println!("frame gen      {dll}"),
-                Err(why) => eprintln!("VIctory: no frame generation: {why}"),
-            }
-        }
+        enable_frame_generation(&cfg, fg_provider);
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
         unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
@@ -330,15 +358,7 @@ pub fn run(
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("loading Intel XeSS from {}", dir.display()))?;
             host_upscaler_serving = true;
-            if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN")
-                .is_some_and(|v| v == "1" || v == "4")
-                && let Some(ffx_dir) = cfg.fidelityfx_dir.as_deref()
-            {
-                match victory_hle::modules::fidelityfx::use_frame_generation(ffx_dir) {
-                    Ok(dll) => println!("frame gen      {dll}"),
-                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
-                }
-            }
+            enable_frame_generation(&cfg, fg_provider);
         }
         if !host_upscaler_serving && host_fsr && cfg.fidelityfx_dir.is_none() {
             victory_core::menu::needs_attention(
@@ -355,14 +375,13 @@ pub fn run(
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
             host_upscaler_serving = true;
-            if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN")
-                .is_some_and(|v| v == "1" || v == "4")
-            {
-                match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
-                    Ok(dll) => println!("frame gen      {dll}"),
-                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
-                }
-            }
+            enable_frame_generation(&cfg, fg_provider);
+        }
+        if !host_upscaler_serving && fg_provider != victory_core::framegen::FrameGenProvider::Off {
+            eprintln!(
+                "VIctory: frame generation ({}) needs a host upscaler (VICTORY_FSR, VICTORY_XESS, VICTORY_FSR_HOST, or VICTORY_XESS_HOST)",
+                fg_provider.name()
+            );
         }
         victory_loader::load(&prepared, &images)?
     };

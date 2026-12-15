@@ -204,7 +204,7 @@ class HardwareAndRecommendationTests(unittest.TestCase):
             repo = Path(tmp)
             (repo / "run.conf.default").write_text("", encoding="utf-8")
             (repo / "run.conf").write_text(
-                "CONSOLE=series-x\nVICTORY_FIDELITYFX_FRAMEGEN=1\nVICTORY_POOL_MOVE=0\nVICTORY_RENDER_SCALE=0.75\n",
+                "CONSOLE=series-x\nVICTORY_FIDELITYFX_FRAMEGEN=1\nVICTORY_FRAMEGEN_PROVIDER=apex\nVICTORY_POOL_MOVE=0\nVICTORY_RENDER_SCALE=0.75\n",
                 encoding="utf-8",
             )
             doc = RunConfDocument.load(repo)
@@ -212,6 +212,7 @@ class HardwareAndRecommendationTests(unittest.TestCase):
             rec_map = {r.key: r.recommended for r in plan.recommendations}
             self.assertEqual(rec_map["CONSOLE"], "series-s")
             self.assertEqual(rec_map["VICTORY_FIDELITYFX_FRAMEGEN"], "0")
+            self.assertEqual(rec_map["VICTORY_FRAMEGEN_PROVIDER"], "off")
             self.assertEqual(rec_map["VICTORY_POOL_MOVE"], "1")
             self.assertEqual(rec_map["VICTORY_RENDER_SCALE"], "")
             self.assertEqual(rec_map["VICTORY_TITLE_VRAM_MB"], "1024")

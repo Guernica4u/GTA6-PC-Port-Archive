@@ -158,6 +158,25 @@ class BenchmarkCoreTests(unittest.TestCase):
             self.assertIn("HDR10", summary.display_tags)
             self.assertIn("33 ms", summary.fps_cap_note)
 
+            # Apex NR 4x & Intel XeFG 2x provider labels
+            (repo / "run.conf").write_text(
+                "CONSOLE=series-x\nVICTORY_OUTPUT=2560x1440\nVICTORY_FSR=quality\n"
+                "VICTORY_FRAMEGEN_PROVIDER=apex\nVICTORY_FRAMEGEN_MULTIPLIER=4\n",
+                encoding="utf-8",
+            )
+            apex_summary = summarize_my_config(RunConfDocument.load(repo))
+            self.assertTrue(apex_summary.frame_gen_on)
+            self.assertEqual(apex_summary.frame_gen_label, "Apex NR 4×")
+
+            (repo / "run.conf").write_text(
+                "CONSOLE=series-x\nVICTORY_OUTPUT=2560x1440\nVICTORY_FSR=quality\n"
+                "VICTORY_FRAMEGEN_PROVIDER=xefg\nVICTORY_FRAMEGEN_MULTIPLIER=2\n",
+                encoding="utf-8",
+            )
+            xefg_summary = summarize_my_config(RunConfDocument.load(repo))
+            self.assertTrue(xefg_summary.frame_gen_on)
+            self.assertEqual(xefg_summary.frame_gen_label, "Intel XeFG 2×")
+
     def test_log_line_parsers_and_ols_regression(self) -> None:
         banner = (
             "Benchmark (ray tracing on, route downtown, BuildWatch 1440p): "

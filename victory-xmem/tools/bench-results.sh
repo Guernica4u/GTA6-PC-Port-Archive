@@ -125,10 +125,22 @@ fi
 
 fg_active=0
 fg_sources=()
-if [[ "${VICTORY_FIDELITYFX_FRAMEGEN:-}" =~ ^(1|4)$ ]]; then
-  fg_active=1
-  fg_sources+=("VICTORY_FIDELITYFX_FRAMEGEN=${VICTORY_FIDELITYFX_FRAMEGEN}")
-fi
+fg_provider_lc="${VICTORY_FRAMEGEN_PROVIDER:-}"
+fg_provider_lc="${fg_provider_lc,,}"
+case "$fg_provider_lc" in
+  fsr|amd|fidelityfx|xefg|intel|xess|apex|anr|apex-nr)
+    fg_active=1
+    fg_sources+=("VICTORY_FRAMEGEN_PROVIDER=${VICTORY_FRAMEGEN_PROVIDER}")
+    ;;
+  off|0|false|none)
+    ;;
+  *)
+    if [[ "${VICTORY_FIDELITYFX_FRAMEGEN:-}" =~ ^(1|4)$ ]]; then
+      fg_active=1
+      fg_sources+=("VICTORY_FIDELITYFX_FRAMEGEN=${VICTORY_FIDELITYFX_FRAMEGEN}")
+    fi
+    ;;
+esac
 if [ -n "${LSFGVK_PROFILE:-}" ]; then
   fg_active=1
   fg_sources+=("LSFGVK_PROFILE=${LSFGVK_PROFILE}")
