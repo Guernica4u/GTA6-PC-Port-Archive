@@ -16,12 +16,16 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from victory_launcher import config, host
 from victory_launcher.core.benchmark import (
+    DEFAULT_ROUTE_CHOICES,
+    ROUTE_CHOICES,
+    ROUTE_DEFAULT_SKIP_S,
     BenchmarkConfig,
     BenchmarkProfile,
     BenchmarkRun,
     FrameSample,
     GpuSample,
     build_benchmark_command,
+    discover_benchmark_routes,
     discover_benchmark_runs,
     find_primary_drm_device,
     parse_bench_dir_line,
@@ -226,6 +230,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         # Live benchmark & GPU telemetry state
         self._benchmark_active: bool = False
+        self._bench_routes: tuple[tuple[str, str, str], ...] = DEFAULT_ROUTE_CHOICES
         self._bench_drm_device: Path | None = None
         self._bench_drm_probed: bool = False
         self._bench_gpu_poll_busy: bool = False
@@ -370,6 +375,13 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         # Auto-resolve repo path without ever altering run.conf.
         self._resolve_initial_repo()
+        if self._repo is not None:
+            self._bench_routes = discover_benchmark_routes(self._repo)
+            valid_routes = {val for val, _, _ in self._bench_routes} | {val for val, _, _ in ROUTE_CHOICES}
+            self._benchmark.load_config(
+                BenchmarkConfig.from_mapping(self._cfg.benchmark, valid_routes=valid_routes)
+            )
+            self._benchmark.set_available_routes(self._bench_routes)
 
     def start_background_services(self) -> None:
         """Called once after window maps: probes host access, loads state, starts timers."""
@@ -568,6 +580,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self._prepare.update_readiness(None)
             self._cache.update_status(None, None)
             self._benchmark.set_runs([])
+            self._bench_routes = DEFAULT_ROUTE_CHOICES
             self._mods_catalog = load_mods_catalog(None)
             self._installed_mods = {}
             self._mods.update_state(None, self._mods_catalog, {})
@@ -618,6 +631,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             scopes = host.query_active_scopes()
             mods_catalog = load_mods_catalog(repo)
             installed_mods = scan_installed_mods(repo, game_dir=game_dir)
+            bench_routes = discover_benchmark_routes(repo)
             GLib.idle_add(
                 self._apply_refresh_results,
                 repo,
@@ -630,6 +644,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 mods_catalog,
                 installed_mods,
                 game_dir_ok,
+                bench_routes,
             )
 
         threading.Thread(target=_worker, name="refresh-status", daemon=True).start()
@@ -646,6 +661,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         mods_catalog: ModsCatalog,
         installed_mods: dict[str, InstalledModRecord],
         game_dir_ok: bool,
+        bench_routes: tuple[tuple[str, str, str], ...],
     ) -> bool:
         if self._repo != repo:
             return GLib.SOURCE_REMOVE
@@ -657,6 +673,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._external_scopes = scopes
         self._mods_catalog = mods_catalog
         self._installed_mods = installed_mods
+        self._bench_routes = bench_routes
 
         # If the user returned to a named branch (here or from a terminal), clear saved rollback origin.
         if history.current_branch and str(repo) in self._cfg.revert_origin_branches:
@@ -1051,6 +1068,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             can_play=can_play,
             gamescope_enabled=gs_enabled,
             gamescope_wrapper=gs_wrapper,
+            available_routes=self._bench_routes,
         )
 
     def _on_benchmark_config_changed(self, cfg: BenchmarkConfig) -> None:
@@ -1139,6 +1157,15 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if cfg.profile is BenchmarkProfile.MY_CONFIG and self._guard_series_s_output():
             return
 
+        self._bench_routes = discover_benchmark_routes(self._repo)
+        supported_routes = {val for val, _, _ in self._bench_routes}
+        if cfg.route not in supported_routes:
+            self._benchmark.set_available_routes(self._bench_routes)
+            self.toast(
+                f"Route '{cfg.route}' is not supported by this branch — switched to Downtown Loop."
+            )
+            return
+
         wrapper: list[str] = []
         if cfg.use_gamescope:
             if not self._gamescope.options.enabled:
@@ -1160,7 +1187,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._benchmark_active = True
         self._bench_start_mono = time.monotonic()
         self._bench_route_origin_epoch = None
-        self._bench_skip_s = 30.0 if cfg.route == "downtown" else 0.0
+        self._bench_skip_s = ROUTE_DEFAULT_SKIP_S.get(cfg.route, 0.0)
         self._bench_run_dir = None
         self._bench_live_frames = []
         self._bench_live_gpus = []

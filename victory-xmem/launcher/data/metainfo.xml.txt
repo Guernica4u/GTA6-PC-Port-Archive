@@ -52,6 +52,11 @@
   <releases>
     <release version="@VERSION@" date="2026-12-15">
       <description>
+        <p>Discover benchmark routes dynamically from the active repository checkout (run.sh and config/routes) so main-built Flatpak releases automatically expose scripted camera and tour routes on unstable without hiding them on update, remember the preferred route across branch switches, and guard against running unsupported routes after external branch changes.</p>
+      </description>
+    </release>
+    <release version="0.3.5" date="2026-12-15">
+      <description>
         <p>Add three-tier mod verification status badges (Verified, Tested, Untested) with full-card click-to-open details, an interactive Request a Mod dialog with live catalog duplicate checks and a GitHub issue template, and a dynamic Hotkeys page (Ctrl+K) that scans VIctory-xmem, Native PC keybindings, and mod configs on disk to detect overlaps, enforce per-mod allowed keys, rebind keys interactively, and manage ignored conflicts.</p>
       </description>
     </release>

@@ -8,6 +8,10 @@ import unittest
 from pathlib import Path
 
 from victory_launcher.core.benchmark import (
+    DEFAULT_ROUTE_CHOICES,
+    ROUTE_CHOICES,
+    ROUTE_DEFAULT_SKIP_S,
+    ROUTE_RECOMMENDED_MINUTES,
     BenchmarkConfig,
     BenchmarkProfile,
     FrameSample,
@@ -16,6 +20,7 @@ from victory_launcher.core.benchmark import (
     compute_ols_at_6500_draws,
     compute_run_delta,
     describe_benchmark_command,
+    discover_benchmark_routes,
     discover_benchmark_runs,
     find_primary_drm_device,
     format_markdown_summary,
@@ -85,6 +90,20 @@ class BenchmarkCoreTests(unittest.TestCase):
         self.assertNotIn("BENCH_USE_CONF=1", cmd_pw.argv)
         self.assertNotIn("BENCH_PROFILE=buildwatch", cmd_pw.argv)
         self.assertFalse(any(a.startswith("VICTORY_BENCH_ROUTE=") for a in cmd_pw.argv))
+
+        # Scripted camera and tour routes pass through cleanly.
+        for route_name in ("citysweep", "streets", "tour", "spin"):
+            cfg_extra = BenchmarkConfig(
+                profile=BenchmarkProfile.BUILDWATCH,
+                ray_tracing=True,
+                route=route_name,
+                minutes=6,
+            )
+            cmd_extra = build_benchmark_command(repo, cfg_extra)
+            self.assertIn(f"VICTORY_BENCH_ROUTE={route_name}", cmd_extra.argv)
+            self.assertEqual(BenchmarkConfig.from_mapping(cfg_extra.to_mapping()).route, route_name)
+            self.assertIn(route_name, ROUTE_DEFAULT_SKIP_S)
+            self.assertIn(route_name, ROUTE_RECOMMENDED_MINUTES)
 
     def test_config_roundtrip_and_clamping(self) -> None:
         orig = BenchmarkConfig(
@@ -348,6 +367,14 @@ class BenchmarkCoreTests(unittest.TestCase):
             "Streaming route ground…",
         )
         self.assertEqual(
+            parse_bench_phase("2026-12-14T15:00:00Z INFO bench route: teleporting to stop 1"),
+            "Streaming route ground…",
+        )
+        self.assertEqual(
+            parse_bench_phase("2026-12-14T15:00:01Z INFO bench route: settling collision"),
+            "Streaming route ground…",
+        )
+        self.assertEqual(
             parse_bench_phase("Wrote buildwatch_benchmark.json"),
             "Writing benchmark report…",
         )
@@ -374,6 +401,92 @@ class BenchmarkCoreTests(unittest.TestCase):
             self.assertEqual(restored.minutes, 6)
             self.assertEqual(restored.ground_wait_s, 120)
             self.assertTrue(restored.use_gamescope)
+
+    def test_discover_benchmark_routes_tracks_active_checkout(self) -> None:
+        # No repo configured -> universal baseline routes only.
+        self.assertEqual(discover_benchmark_routes(None), DEFAULT_ROUTE_CHOICES)
+        self.assertEqual([r[0] for r in DEFAULT_ROUTE_CHOICES], ["downtown", "", "drive"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            run_sh = repo / "run.sh"
+            routes_dir = repo / "config" / "routes"
+
+            # Main-style checkout: run.sh only accepts downtown|drive.
+            run_sh.write_text(
+                'if [ "$mode" = play ]; then\n'
+                '  case "$route" in\n'
+                '    downtown|drive) ;;\n'
+                '    *) exit 1;;\n'
+                '  esac\n'
+                'fi\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                [r[0] for r in discover_benchmark_routes(repo)],
+                ["downtown", "", "drive"],
+            )
+
+            # Leftover route file on a main-style checkout must NOT be offered if run.sh rejects it.
+            routes_dir.mkdir(parents=True)
+            (routes_dir / "citysweep.txt").write_text("# route\n", encoding="utf-8")
+            self.assertEqual(
+                [r[0] for r in discover_benchmark_routes(repo)],
+                ["downtown", "", "drive"],
+            )
+
+            # Unstable-style checkout: run.sh accepts scripted routes + aliases + custom.
+            for stem in ("citysweep", "streets", "tour", "spin"):
+                (routes_dir / f"{stem}.txt").write_text("# route\n", encoding="utf-8")
+            run_sh.write_text(
+                'if [ "$mode" = play ]; then\n'
+                '  case "$route" in\n'
+                '    downtown|citysweep|stress|flight-stress|streets|tour|spin|drive) ;;\n'
+                '    custom)\n'
+                '      echo custom\n'
+                '      ;;\n'
+                '    *) exit 1;;\n'
+                '  esac\n'
+                'fi\n',
+                encoding="utf-8",
+            )
+            unstable_routes = discover_benchmark_routes(repo)
+            self.assertEqual(unstable_routes, ROUTE_CHOICES)
+            self.assertEqual(
+                [r[0] for r in unstable_routes],
+                ["downtown", "citysweep", "streets", "tour", "spin", "", "drive"],
+            )
+
+            # Future branch adds a brand-new named route file and wires it into run.sh.
+            (routes_dir / "highway_loop.txt").write_text("# future route\n", encoding="utf-8")
+            run_sh.write_text(
+                'case "$route" in\n'
+                '  downtown|citysweep|streets|tour|spin|highway_loop|drive) ;;\n'
+                '  *) exit 1;;\n'
+                'esac\n',
+                encoding="utf-8",
+            )
+            future_routes = discover_benchmark_routes(repo)
+            self.assertEqual(
+                [r[0] for r in future_routes],
+                ["downtown", "citysweep", "streets", "tour", "spin", "highway_loop", "", "drive"],
+            )
+            hw_entry = next(r for r in future_routes if r[0] == "highway_loop")
+            self.assertEqual(hw_entry[1], "Highway Loop Route")
+            valid_keys = {r[0] for r in future_routes}
+            restored_future = BenchmarkConfig.from_mapping(
+                {"route": "highway_loop", "minutes": 3},
+                valid_routes=valid_keys,
+            )
+            self.assertEqual(restored_future.route, "highway_loop")
+            cmd_future = build_benchmark_command(repo, restored_future)
+            self.assertIn("VICTORY_BENCH_ROUTE=highway_loop", cmd_future.argv)
+
+            # Minimal checkout without run.sh falls back to config/routes/*.txt.
+            run_sh.unlink()
+            minimal_routes = discover_benchmark_routes(repo)
+            self.assertIn("citysweep", [r[0] for r in minimal_routes])
+            self.assertIn("highway_loop", [r[0] for r in minimal_routes])
 
 
 if __name__ == "__main__":

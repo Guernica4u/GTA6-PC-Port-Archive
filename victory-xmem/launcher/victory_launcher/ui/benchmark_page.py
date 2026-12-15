@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import gi
@@ -14,8 +14,9 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from victory_launcher.core.benchmark import (
+    DEFAULT_ROUTE_CHOICES,
     DURATION_CHOICES,
-    ROUTE_CHOICES,
+    ROUTE_RECOMMENDED_MINUTES,
     BenchmarkConfig,
     BenchmarkProfile,
     BenchmarkRun,
@@ -25,6 +26,7 @@ from victory_launcher.core.benchmark import (
     build_benchmark_command,
     compute_run_delta,
     describe_benchmark_command,
+    discover_benchmark_routes,
     format_markdown_summary,
     summarize_my_config,
 )
@@ -174,6 +176,8 @@ class BenchmarkPage(Gtk.Box):
         self._doc: RunConfDocument | None = None
         self._hw: HardwareProfile | None = None
         self._cfg = BenchmarkConfig()
+        self._route_choices: tuple[tuple[str, str, str], ...] = DEFAULT_ROUTE_CHOICES
+        self._preferred_route: str = self._cfg.route
         self._my_summary: MyConfigSummary = summarize_my_config(None)
         self._can_play = False
         self._running_any = False
@@ -306,7 +310,7 @@ class BenchmarkPage(Gtk.Box):
         route_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
         route_lbl = Gtk.Label(label="ROUTE", xalign=0)
         route_lbl.add_css_class("bench-eyebrow")
-        self._route_dropdown = Gtk.DropDown.new_from_strings([label for _, label, _ in ROUTE_CHOICES])
+        self._route_dropdown = Gtk.DropDown.new_from_strings([label for _, label, _ in self._route_choices])
         self._route_dropdown.set_hexpand(True)
         self._route_dropdown.connect("notify::selected", self._on_route_changed)
         route_col.append(route_lbl)
@@ -930,7 +934,42 @@ class BenchmarkPage(Gtk.Box):
     # ------------------------------------------------------------------
 
     def load_config(self, cfg: BenchmarkConfig) -> None:
+        self._preferred_route = cfg.route
         self._cfg = cfg
+        self._apply_config_to_widgets()
+        self._update_command_preview()
+
+    def set_available_routes(self, routes: Sequence[tuple[str, str, str]]) -> None:
+        """Update the Route dropdown to match the routes supported by the active repo checkout."""
+        new_choices = tuple(routes) if routes else DEFAULT_ROUTE_CHOICES
+        if new_choices != self._route_choices:
+            self._route_choices = new_choices
+            self._syncing_controls = True
+            try:
+                self._route_dropdown.set_model(
+                    Gtk.StringList.new([label for _, label, _ in self._route_choices])
+                )
+            finally:
+                self._syncing_controls = False
+
+        valid_keys = {val for val, _, _ in self._route_choices}
+        if self._preferred_route in valid_keys:
+            desired_route = self._preferred_route
+        elif self._cfg.route in valid_keys:
+            desired_route = self._cfg.route
+        else:
+            desired_route = self._route_choices[0][0]
+
+        if desired_route != self._cfg.route:
+            self._cfg = BenchmarkConfig(
+                profile=self._cfg.profile,
+                ray_tracing=self._cfg.ray_tracing,
+                route=desired_route,
+                minutes=self._cfg.minutes,
+                ground_wait_s=self._cfg.ground_wait_s,
+                use_gamescope=self._cfg.use_gamescope,
+            )
+
         self._apply_config_to_widgets()
         self._update_command_preview()
 
@@ -942,6 +981,7 @@ class BenchmarkPage(Gtk.Box):
         can_play: bool,
         gamescope_enabled: bool,
         gamescope_wrapper: tuple[str, ...],
+        available_routes: Sequence[tuple[str, str, str]] | None = None,
     ) -> None:
         self._repo = repo
         self._doc = doc
@@ -955,8 +995,9 @@ class BenchmarkPage(Gtk.Box):
             self._gamescope_row.set_subtitle("Enable Gamescope on the Gamescope page first to use it here.")
         else:
             self._gamescope_row.set_subtitle("Off by default for clean timing; enable to test your Gamescope setup.")
+        routes = available_routes if available_routes is not None else discover_benchmark_routes(repo)
+        self.set_available_routes(routes)
         self._sync_run_button()
-        self._update_command_preview()
 
     def update_hardware(self, hw: HardwareProfile | None) -> None:
         self._hw = hw
@@ -1126,7 +1167,7 @@ class BenchmarkPage(Gtk.Box):
                 self._rt_off_btn.set_active(True)
 
             route_idx = next(
-                (i for i, (val, _, _) in enumerate(ROUTE_CHOICES) if val == self._cfg.route),
+                (i for i, (val, _, _) in enumerate(self._route_choices) if val == self._cfg.route),
                 0,
             )
             self._route_dropdown.set_selected(route_idx)
@@ -1181,14 +1222,16 @@ class BenchmarkPage(Gtk.Box):
         if self._syncing_controls:
             return
         idx = dropdown.get_selected()
-        if 0 <= idx < len(ROUTE_CHOICES):
-            route = ROUTE_CHOICES[idx][0]
+        if 0 <= idx < len(self._route_choices):
+            route = self._route_choices[idx][0]
+            self._preferred_route = route
+            minutes = ROUTE_RECOMMENDED_MINUTES.get(route, self._cfg.minutes)
             self._emit_config(
                 BenchmarkConfig(
                     profile=self._cfg.profile,
                     ray_tracing=self._cfg.ray_tracing,
                     route=route,
-                    minutes=self._cfg.minutes,
+                    minutes=minutes,
                     ground_wait_s=self._cfg.ground_wait_s,
                     use_gamescope=self._cfg.use_gamescope,
                 )
@@ -1294,6 +1337,7 @@ class BenchmarkPage(Gtk.Box):
             ground_wait_s=self._cfg.ground_wait_s,
             use_gamescope=False,
         )
+        self._preferred_route = cfg.route
         self._emit_config(cfg)
         self._on_start(cfg)
 
@@ -1306,6 +1350,7 @@ class BenchmarkPage(Gtk.Box):
             ground_wait_s=self._cfg.ground_wait_s,
             use_gamescope=False,
         )
+        self._preferred_route = cfg.route
         self._emit_config(cfg)
         self._on_start(cfg)
 

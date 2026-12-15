@@ -13,7 +13,7 @@ import csv
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -31,6 +31,9 @@ _STATS_FRAME_RE = re.compile(
 _KV_FLOAT_RE = re.compile(r"([a-z0-9_]+)=(-?\d+(?:\.\d+)?)")
 _ISO_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)")
 _SAMPLE_CSV_TS_RE = re.compile(r"^samples-(\d{8})-(\d{6})\.csv$")
+_RUN_SH_ROUTE_CASE_RE = re.compile(r'case\s+"\$route"\s+in\s+(.*?)\besac\b', re.DOTALL)
+_RUN_SH_CASE_PAT_RE = re.compile(r"^\s*([a-z0-9_-]+(?:\|[a-z0-9_-]+)*)\)")
+_ROUTE_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
 class BenchmarkProfile(Enum):
@@ -73,17 +76,138 @@ class BenchmarkProfile(Enum):
 
 ROUTE_CHOICES: tuple[tuple[str, str, str], ...] = (
     ("downtown", "Downtown Loop (Comparable)", "Fixed 2400 m city loop with 30 s warm-up skip (best for comparing runs)."),
+    ("citysweep", "City Sweep Camera (3.2 min)", "Continuous dense-city scripted camera benchmark (~3m 12s; auto-completes with warmup/cooldown exclusion)."),
+    ("streets", "Streets Camera Flight (4.8 min)", "7-area street-level scripted camera flight across city, beach, golf, construction, and fast highway (~4m 49s)."),
+    ("tour", "World Streaming Tour (7 Stops)", "7-stop teleport tour across the map with a smooth 360° camera pan at each stop (~2 min)."),
+    ("spin", "Downtown 360° Spin (1 min)", "Single-stop 60 s continuous camera pan at busy downtown."),
     ("", "Free-Roam (No Route)", "Loads into the world and records from spawn with a 60 s warm-up skip."),
     ("drive", "AI Drive (Experimental)", "AI drives in traffic; paths vary, so scores are not comparable."),
 )
 
+_KNOWN_ROUTE_BY_KEY: dict[str, tuple[str, str, str]] = {
+    entry[0]: entry for entry in ROUTE_CHOICES
+}
+
+DEFAULT_ROUTE_CHOICES: tuple[tuple[str, str, str], ...] = (
+    _KNOWN_ROUTE_BY_KEY["downtown"],
+    _KNOWN_ROUTE_BY_KEY[""],
+    _KNOWN_ROUTE_BY_KEY["drive"],
+)
+
+_OPTIONAL_KNOWN_ROUTES: tuple[str, ...] = ("citysweep", "streets", "tour", "spin")
+_VALID_ROUTES: frozenset[str] = frozenset(_KNOWN_ROUTE_BY_KEY)
+
+ROUTE_DEFAULT_SKIP_S: dict[str, float] = {
+    "downtown": 30.0,
+    "citysweep": 8.0,
+    "streets": 10.0,
+    "tour": 0.0,
+    "spin": 0.0,
+    "drive": 30.0,
+    "": 60.0,
+}
+
+ROUTE_RECOMMENDED_MINUTES: dict[str, int] = {
+    "downtown": 6,
+    "citysweep": 4,
+    "streets": 6,
+    "tour": 4,
+    "spin": 2,
+    "drive": 5,
+    "": 5,
+}
+
 DURATION_CHOICES: tuple[tuple[int, str], ...] = (
-    (6, "6 min (Full Downtown Lap)"),
-    (2, "2 min (Quick Check)"),
+    (6, "6 min (Full Downtown / Streets)"),
+    (4, "4 min (City Sweep / Tour)"),
+    (2, "2 min (Quick Check / Spin)"),
     (5, "5 min (Standard)"),
     (10, "10 min (Extended Soak)"),
     (1, "1 min (Smoke Test)"),
 )
+
+
+def _parse_run_sh_routes(run_sh: Path) -> frozenset[str] | None:
+    """Extract route names accepted by `<repo>/run.sh`'s `case \"$route\" in` block."""
+    if not run_sh.is_file():
+        return None
+    try:
+        text = run_sh.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = _RUN_SH_ROUTE_CASE_RE.search(text)
+    if not match:
+        return None
+    tokens: set[str] = set()
+    for line in match.group(1).splitlines():
+        pat_match = _RUN_SH_CASE_PAT_RE.match(line)
+        if not pat_match:
+            continue
+        for raw_tok in pat_match.group(1).split("|"):
+            tok = raw_tok.strip().lower()
+            if tok and tok != "custom" and _ROUTE_TOKEN_RE.match(tok):
+                tokens.add(tok)
+    return frozenset(tokens) if tokens else None
+
+
+def _scan_route_files(routes_dir: Path) -> set[str]:
+    """Return lowercase stems of `<repo>/config/routes/*.txt` files."""
+    if not routes_dir.is_dir():
+        return set()
+    stems: set[str] = set()
+    try:
+        for entry in routes_dir.iterdir():
+            if not entry.is_file() or entry.suffix.lower() != ".txt":
+                continue
+            stem = entry.stem.strip().lower()
+            if stem and stem != "custom" and _ROUTE_TOKEN_RE.match(stem):
+                stems.add(stem)
+    except OSError:
+        return set()
+    return stems
+
+
+def _format_dynamic_route_label(route: str) -> str:
+    pretty = route.replace("-", " ").replace("_", " ").strip().title()
+    return f"{pretty} Route"
+
+
+def discover_benchmark_routes(repo: Path | None) -> tuple[tuple[str, str, str], ...]:
+    """Discover benchmark routes supported by the active repository checkout.
+
+    Inspects `<repo>/run.sh` (when present) and `<repo>/config/routes/*.txt` so a
+    `main`-built Flatpak automatically exposes extra routes (such as `citysweep`,
+    `streets`, `tour`, `spin`, or future named routes) whenever the checked-out
+    branch supports them, while hiding unsupported routes on branches that do not.
+    """
+    if repo is None:
+        return DEFAULT_ROUTE_CHOICES
+
+    run_sh_routes = _parse_run_sh_routes(repo / "run.sh")
+    route_files = _scan_route_files(repo / "config" / "routes")
+
+    choices: list[tuple[str, str, str]] = [_KNOWN_ROUTE_BY_KEY["downtown"]]
+
+    for name in _OPTIONAL_KNOWN_ROUTES:
+        supported = (name in run_sh_routes) if run_sh_routes is not None else (name in route_files)
+        if supported:
+            choices.append(_KNOWN_ROUTE_BY_KEY[name])
+
+    for stem in sorted(route_files):
+        if stem in _KNOWN_ROUTE_BY_KEY:
+            continue
+        if run_sh_routes is None or stem in run_sh_routes:
+            choices.append(
+                (
+                    stem,
+                    _format_dynamic_route_label(stem),
+                    f"Scripted benchmark route from config/routes/{stem}.txt.",
+                )
+            )
+
+    choices.append(_KNOWN_ROUTE_BY_KEY[""])
+    choices.append(_KNOWN_ROUTE_BY_KEY["drive"])
+    return tuple(choices)
 
 
 @dataclass(frozen=True)
@@ -108,7 +232,12 @@ class BenchmarkConfig:
         }
 
     @classmethod
-    def from_mapping(cls, raw: Mapping[str, object] | None) -> BenchmarkConfig:
+    def from_mapping(
+        cls,
+        raw: Mapping[str, object] | None,
+        *,
+        valid_routes: Collection[str] | None = None,
+    ) -> BenchmarkConfig:
         if not raw:
             return cls()
         prof_raw = str(raw.get("profile", BenchmarkProfile.MY_CONFIG.value) or "")
@@ -116,8 +245,9 @@ class BenchmarkConfig:
             profile = BenchmarkProfile(prof_raw)
         except ValueError:
             profile = BenchmarkProfile.MY_CONFIG
+        allowed_routes = _VALID_ROUTES if valid_routes is None else frozenset(valid_routes)
         route = str(raw.get("route", "downtown") or "").strip().lower()
-        if route not in {"", "downtown", "drive"}:
+        if route not in allowed_routes:
             route = "downtown"
         try:
             minutes = int(raw.get("minutes", 6))  # type: ignore[arg-type]
@@ -281,7 +411,10 @@ def build_benchmark_command(
         "VICTORY_BENCH_MINUTES": str(max(1, min(240, cfg.minutes))),
         "BENCH_NO_RESTART": "1",
     }
-    if cfg.route in {"downtown", "drive"}:
+    if cfg.route and (
+        cfg.route in _VALID_ROUTES
+        or cfg.route in {val for val, _, _ in discover_benchmark_routes(repo)}
+    ):
         extra["VICTORY_BENCH_ROUTE"] = cfg.route
     if cfg.profile is BenchmarkProfile.MY_CONFIG:
         extra["BENCH_USE_CONF"] = "1"
@@ -566,7 +699,12 @@ def parse_bench_phase(line: str) -> str | None:
         return "Initializing renderer…"
     if "the player is in the world; setup starts" in clean:
         return "World loaded · preparing route…"
-    if "bench route:" in clean and ("waiting for the ground" in clean or "waiting for ground" in clean):
+    if "bench route:" in clean and (
+        "waiting for the ground" in clean
+        or "waiting for ground" in clean
+        or "teleporting" in clean
+        or "settling collision" in clean
+    ):
         return "Streaming route ground…"
     if "bench route:" in clean and (": start" in clean or "route started" in clean):
         return "Running benchmark route…"
@@ -981,7 +1119,7 @@ def parse_benchmark_run(
 
     route = str(meta.get("route", stats.get("route", "")) or "")
     route_status = str(meta.get("routeStatus", stats.get("route_status", "")) or "")
-    route_skip = _fstat("route_skip", 30.0 if route else 60.0)
+    route_skip = _fstat("route_skip", ROUTE_DEFAULT_SKIP_S.get(route, 30.0 if route else 60.0))
 
     w_width = stats.get("width", "")
     w_height = stats.get("height", "")
