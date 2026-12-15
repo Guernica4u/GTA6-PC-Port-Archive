@@ -63,6 +63,11 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
                 title: "Gamescope";
                 icon-name: "video-display-symbolic";
               }
+
+              Adw.SidebarItem mods_item {
+                title: "Mods";
+                icon-name: "application-x-addon-symbolic";
+              }
             }
 
             Adw.SidebarSection {
@@ -147,6 +152,7 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
 
           content: Stack content_stack {
             transition-type: crossfade;
+            hhomogeneous: false;
 
             StackPage {
               name: "dashboard";
@@ -172,6 +178,13 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
             StackPage {
               name: "gamescope";
               child: Box gamescope_slot {
+                orientation: vertical;
+              };
+            }
+
+            StackPage {
+              name: "mods";
+              child: Box mods_slot {
                 orientation: vertical;
               };
             }

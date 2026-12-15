@@ -194,6 +194,7 @@ class ReadinessAndCommandsTests(unittest.TestCase):
 
             d3dcomp_bytes = b"d3dcompiler-v1"
             dxgi_bytes = b"dxgi-v1"
+            d3d11_bytes = b"d3d11-v1"
             fsr4_up_bytes = b"fsr4-upscaler-v1"
             fsr4_fg_bytes = b"fsr4-fg-v1"
             fsr4_drv_bytes = b"fsr4-driver-v1"
@@ -255,6 +256,7 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             (repo / "deps" / "dxc").mkdir(parents=True)
             (repo / "deps" / "dxc" / "dxil.dll").write_bytes(b"dxil")
             (repo / "deps" / "dxgi.dll").write_bytes(dxgi_bytes)
+            (repo / "deps" / "d3d11.dll").write_bytes(d3d11_bytes)
             (repo / "deps" / "d3dcompiler_47.dll").write_bytes(d3dcomp_bytes)
 
             (repo / "deps" / "mesa" / ".git").mkdir(parents=True)
@@ -285,6 +287,7 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             (sys32 / "d3d12.dll").write_bytes(b"d3d12")
             (sys32 / "d3d12core.dll").write_bytes(b"d3d12core")
             (sys32 / "dxgi.dll").write_bytes(dxgi_bytes)
+            (sys32 / "d3d11.dll").write_bytes(d3d11_bytes)
             (sys32 / "d3dcompiler_47.dll").write_bytes(d3dcomp_bytes)
             (sys32 / "amdxcffx64.dll").write_bytes(fsr4_drv_bytes)
 
@@ -339,13 +342,26 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             self.assertEqual(vkd3d_rep.missing_prepare_steps, ["vkd3d"])
             (repo / "patches" / "vkd3d.patch").write_text("vkd3d-patch-v1\n", encoding="utf-8")
 
-            # D. Out-of-sync prefix dxgi.dll flags prefix refresh
+            # D. Out-of-sync prefix dxgi.dll or d3d11.dll flags prefix refresh
             (sys32 / "dxgi.dll").write_bytes(b"old-dxgi")
             pref_rep = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
             self.assertTrue(pref_rep.prefix_stale)
             self.assertFalse(pref_rep.can_play)
             self.assertEqual(pref_rep.missing_prepare_steps, ["prefix"])
             (sys32 / "dxgi.dll").write_bytes(dxgi_bytes)
+
+            (sys32 / "d3d11.dll").write_bytes(b"wine-builtin-d3d11")
+            pref_d3d11_rep = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertTrue(pref_d3d11_rep.prefix_stale)
+            self.assertEqual(pref_d3d11_rep.missing_prepare_steps, ["prefix"])
+            (sys32 / "d3d11.dll").write_bytes(d3d11_bytes)
+
+            # D2. Missing deps/d3d11.dll flags dlls refresh
+            (repo / "deps" / "d3d11.dll").unlink()
+            d3d11_missing_rep = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertTrue(d3d11_missing_rep.dlls_stale)
+            self.assertIn("dlls", d3d11_missing_rep.missing_prepare_steps)
+            (repo / "deps" / "d3d11.dll").write_bytes(d3d11_bytes)
 
             # E. Mismatched d3dcompiler_47.dll hash flags dlls + prefix
             (repo / "deps" / "d3dcompiler_47.dll").write_bytes(b"tampered")
@@ -860,6 +876,7 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             (repo / "deps" / "dxc").mkdir(parents=True)
             (repo / "deps" / "dxc" / "dxil.dll").write_bytes(b"dxc")
             (repo / "deps" / "dxgi.dll").write_bytes(b"dxgi")
+            (repo / "deps" / "d3d11.dll").write_bytes(b"d3d11")
             (repo / "deps" / "d3dcompiler_47.dll").write_bytes(b"d3dcomp")
             (repo / "deps" / "mesa-inst" / "share" / "vulkan" / "icd.d").mkdir(parents=True)
             (repo / "deps" / "mesa-inst" / "share" / "vulkan" / "icd.d" / "radeon_icd.x86_64.json").write_text("{}", encoding="utf-8")
@@ -867,6 +884,7 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             sys32.mkdir(parents=True)
             (sys32 / "d3d12.dll").write_bytes(b"vkd3d")
             (sys32 / "dxgi.dll").write_bytes(b"dxgi")
+            (sys32 / "d3d11.dll").write_bytes(b"d3d11")
             (sys32 / "d3dcompiler_47.dll").write_bytes(b"d3dcomp")
             rel_dir = repo / "target" / "x86_64-pc-windows-msvc" / "release"
             rel_dir.mkdir(parents=True)

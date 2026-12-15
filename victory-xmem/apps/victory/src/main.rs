@@ -4,8 +4,10 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+mod host_name;
 mod inspect;
 mod memcmp;
+mod mods;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;

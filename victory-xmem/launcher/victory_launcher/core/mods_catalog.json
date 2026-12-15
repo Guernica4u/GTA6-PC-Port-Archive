@@ -1,0 +1,1212 @@
+{
+  "schema_version": 1,
+  "categories": [
+    {
+      "id": "frameworks",
+      "title": "Frameworks & Trainers",
+      "short_title": "Frameworks",
+      "subtitle": "Core script hooks and plugin loaders required by other mods. Keep only one script hook active at a time.",
+      "icon": "applications-engineering-symbolic",
+      "accent": "purple",
+      "order": 0
+    },
+    {
+      "id": "player",
+      "title": "Player & Character",
+      "short_title": "Player",
+      "subtitle": "Protagonist swaps, character editors, outfits, and body physics extensions.",
+      "icon": "avatar-default-symbolic",
+      "accent": "blue",
+      "order": 1
+    },
+    {
+      "id": "gameplay",
+      "title": "Gameplay & Features",
+      "short_title": "Gameplay",
+      "subtitle": "Custom radio stations, on-road GPS navigation, sirens, native keyboard/mouse, and driving physics.",
+      "icon": "input-gaming-symbolic",
+      "accent": "teal",
+      "order": 2
+    },
+    {
+      "id": "world",
+      "title": "World & Activities",
+      "short_title": "World",
+      "subtitle": "Unlocked interiors, FPV drones, safehouses, vehicle markets, ride-hailing, AI NPCs, and side careers.",
+      "icon": "find-location-symbolic",
+      "accent": "orange",
+      "order": 3
+    }
+  ],
+  "mods": [
+    {
+      "id": "vise",
+      "name": "VISE (VI Script Extender)",
+      "category": "frameworks",
+      "author": "letilav0",
+      "license": "MIT",
+      "language": "C++ / Luau",
+      "icon": "applications-engineering-symbolic",
+      "summary": "Open-source plugin host, hot-reload Luau scripting engine, VFS override loader, and built-in trainer menu.",
+      "description": "VI Script Extender (VISE) is a C/C++ (.asi) and sandboxed Luau scripting framework with a built-in trainer menu (vise-menu.asi), runtime loose-file VFS loader (vise-vfs.asi), and ViceHook/ScriptHook-VI compatibility. Required by Luau scripts and VISE plugins such as Modmee Character Editor, GPS HUD, Lightbar, Palmshift, Ober Driver, Vice Hustling, ViceNet, and The Contractor.",
+      "controls": "Press F4 or Insert in-game to open VISE Menu. Installed into local/mods/vise and bootstrapped directly by victory.exe.",
+      "compatibility_notes": "Keep only one script hook framework active at a time; conflicts with standalone ViceHook and Kerosene. User settings in vise.ini are preserved across updates.",
+      "repo_url": "https://github.com/letilav0/VISE",
+      "source_type": "github_release",
+      "repo_slug": "letilav0/VISE",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^VISE-Runner-Bundle-[^/]+-windows-x64\\.zip$"
+      ],
+      "checksum_patterns": [
+        "^SHA256SUMS\\.txt$"
+      ],
+      "dependencies": [],
+      "provides": [],
+      "conflicts": [
+        "kerosene",
+        "vicehook"
+      ],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": true,
+      "install_rules": [
+        {
+          "include": [
+            "vise_core.dll",
+            "vise.ini",
+            "vise-bundle.json",
+            "profiles/**",
+            "plugins/**",
+            "scripts/**",
+            "mods/**",
+            "licenses/**"
+          ],
+          "exclude": [
+            "xinput1_4.dll",
+            "Install-VISE.cmd",
+            "docs/**",
+            "*.cmd",
+            "*.bat",
+            "*.ps1"
+          ],
+          "dest": "vise"
+        }
+      ],
+      "preserve_files": [
+        "vise/vise.ini",
+        "vise/plugins/vise-menu-settings.json",
+        "vise/plugins/vise-mnk.ini"
+      ],
+      "tags": [
+        "framework",
+        "luau",
+        "asi",
+        "trainer",
+        "vfs",
+        "dependency"
+      ]
+    },
+    {
+      "id": "kerosene",
+      "name": "Kerosene",
+      "category": "frameworks",
+      "author": "ACDevkit",
+      "license": "MIT",
+      "language": "C++",
+      "icon": "starred-symbolic",
+      "summary": "Feature-rich story-mode mod menu and trainer with spooner, wardrobe, sandbox toys, and bundled ViceHook.",
+      "description": "Kerosene is a story-mode mod menu and trainer built on the ViceHook SDK, featuring player training levels, free-camera object/vehicle spooner, 10,000+ NPC wardrobe items, 24 sandbox toys, and an addon system required by Heavy Weight. Installs the VIctory-compatible release bundle including its ViceHook.dll runtime.",
+      "controls": "Press F7 on keyboard (or RB + D-pad Left on controller) in-game to open the Kerosene menu.",
+      "compatibility_notes": "Bundles its own compatible ViceHook.dll and satisfies ViceHook addon requirements. Conflicts with standalone ViceHook and VISE.",
+      "repo_url": "https://github.com/ACDevkit/Kerosene",
+      "source_type": "github_release",
+      "repo_slug": "ACDevkit/Kerosene",
+      "allow_prerelease": true,
+      "asset_patterns": [
+        "^Kerosene-[^/]+-victory-darner\\.zip$"
+      ],
+      "checksum_patterns": [
+        "SHA256SUMS\\.txt$"
+      ],
+      "dependencies": [],
+      "provides": [
+        "vicehook"
+      ],
+      "conflicts": [
+        "vicehook",
+        "vise"
+      ],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "strip_prefix": "mods/",
+          "include": [
+            "mods/**"
+          ],
+          "exclude": [
+            "*.bat",
+            "*.cmd",
+            "mods/Kerosene/update.bat",
+            "mods/Kerosene/updater/**"
+          ],
+          "dest": "mods"
+        }
+      ],
+      "preserve_files": [
+        "Kerosene/config.ini",
+        "Kerosene/settings.ini"
+      ],
+      "tags": [
+        "framework",
+        "trainer",
+        "menu",
+        "vicehook",
+        "dependency"
+      ]
+    },
+    {
+      "id": "vicehook",
+      "name": "ViceHook",
+      "category": "frameworks",
+      "author": "0x000NULL",
+      "license": "MIT",
+      "language": "C++",
+      "icon": "system-run-symbolic",
+      "summary": "Core script hook, .asi plugin loader, Lua runner, native console, and ViceMenu trainer.",
+      "description": "ViceHook provides a clean script hook, .asi plugin host, Lua script support, native call tracer, and the ViceMenu cheat trainer for offline story mode. victory.exe loads ViceHook.dll first and hands off sibling .asi plugins in local/mods automatically.",
+      "controls": "Press F4 on keyboard (or RB + D-pad Right on controller) to open ViceMenu; press Insert to hot-reload .asi plugins.",
+      "compatibility_notes": "Conflicts with Kerosene (which bundles its own ViceHook.dll) and VISE. Existing ViceMenu.ini settings are preserved on updates.",
+      "repo_url": "https://github.com/0x000NULL/vicehook",
+      "source_type": "github_release",
+      "repo_slug": "0x000NULL/vicehook",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^ViceHook-[^/]+-windows-x64\\.zip$"
+      ],
+      "checksum_patterns": [
+        "^ViceHook-[^/]+-windows-x64\\.zip\\.sha256$"
+      ],
+      "dependencies": [],
+      "provides": [],
+      "conflicts": [
+        "kerosene",
+        "vise"
+      ],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "strip_prefix": "bin/",
+          "include": [
+            "bin/ViceHook.dll",
+            "bin/ViceMenu.asi"
+          ],
+          "exclude": [],
+          "dest": "mods"
+        }
+      ],
+      "preserve_files": [
+        "ViceMenu.ini"
+      ],
+      "tags": [
+        "framework",
+        "scripthook",
+        "asi",
+        "trainer",
+        "lua",
+        "dependency"
+      ]
+    },
+    {
+      "id": "protagonist-swap",
+      "name": "Protagonist Swap Mod",
+      "category": "player",
+      "author": "Sweet-Victory",
+      "license": "GPL-3.0",
+      "language": "Rust",
+      "icon": "system-users-symbolic",
+      "summary": "Play as any of the 312 story characters in place of Lucia or Jason with their own face, hair, body, and outfits.",
+      "description": "Replaces Lucia or Jason with any story character across open-world gameplay, missions, and cutscenes while preserving protagonist moves, phone, voice, and progression. Includes an in-game F5 menu with character groups, outfit picker, and native skeleton body mode.",
+      "controls": "Press F5 in-game to choose characters, outfits, and body mode for Lucia and Jason.",
+      "compatibility_notes": "Standalone native DLL loaded from local/mods. Do not combine with The Vicki Mod or Mandy Love.",
+      "repo_url": "https://github.com/Sweet-Victory/protagonist-swap-mod",
+      "source_type": "github_release",
+      "repo_slug": "Sweet-Victory/protagonist-swap-mod",
+      "allow_prerelease": true,
+      "asset_patterns": [
+        "^ProtagonistSwapMod-[^/]+\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [],
+      "provides": [],
+      "conflicts": [
+        "vicki-mod",
+        "mandy-love"
+      ],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "strip_prefix": "for-VODKA/",
+          "include": [
+            "for-VODKA/protagonist-swap.dll"
+          ],
+          "exclude": [],
+          "dest": "mods"
+        }
+      ],
+      "preserve_files": [
+        "protagonist-swap.ini"
+      ],
+      "tags": [
+        "player",
+        "character",
+        "swap",
+        "outfits",
+        "standalone"
+      ]
+    },
+    {
+      "id": "modmee-character-editor",
+      "name": "Modmee Character Editor",
+      "category": "player",
+      "author": "Modmee",
+      "license": "GPL-3.0",
+      "language": "C++",
+      "icon": "preferences-desktop-appearance-symbolic",
+      "summary": "In-game character editor with body sliders, clothes fit, skin tone, hair, makeup, tattoos, and NPC looks.",
+      "description": "Reshape your playable character or NPCs live in-game using body sliders with the game's own names, clothes fit tuning, skin tone, hair, makeup, tattoos, jewellery, and full character look presets. Back up saves before experimenting.",
+      "controls": "Press F5 on keyboard (or hold RB + D-pad Right on controller) to open the editor panel.",
+      "compatibility_notes": "Requires VISE installed. Settings are written to local/mods/vise/plugins/modmee.ini on first run.",
+      "repo_url": "https://github.com/Modmee/modmee-character-editor",
+      "source_type": "github_release",
+      "repo_slug": "Modmee/modmee-character-editor",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^ModmeeCharacterEditor-[^/]+\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [
+        "vise"
+      ],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "strip_prefix": "plugins/",
+          "include": [
+            "plugins/**"
+          ],
+          "exclude": [],
+          "dest": "vise_plugins"
+        }
+      ],
+      "preserve_files": [
+        "vise/plugins/modmee.ini"
+      ],
+      "tags": [
+        "player",
+        "character",
+        "editor",
+        "wardrobe",
+        "vise"
+      ]
+    },
+    {
+      "id": "mandy-love",
+      "name": "Mandy Love",
+      "category": "player",
+      "author": "Cosatal",
+      "license": "GPL-3.0",
+      "language": "Rust",
+      "icon": "emote-love-symbolic",
+      "summary": "Play the entire game as Mandy in place of Lucia with automatic wardrobe support and zero menu setup.",
+      "description": "A dedicated Mandy-only build of Protagonist Swap Mod that replaces Lucia with Mandy across freeroam, missions, and cutscenes while swapping Mandy's own scenes to Lucia so she never appears twice. Supports the in-game wardrobe and shops after one save/reload.",
+      "controls": "Automatic on load (save and reload once for full wardrobe support). Optional settings live in local/mods/protagonist-swap.ini.",
+      "compatibility_notes": "Cloned dynamically from the GitHub repository and installed as a standalone native DLL (mandy-love.dll). Conflicts with Protagonist Swap Mod and The Vicki Mod.",
+      "repo_url": "https://github.com/Cosatal/Mandy-love",
+      "source_type": "github_git",
+      "repo_slug": "Cosatal/Mandy-love",
+      "allow_prerelease": false,
+      "asset_patterns": [],
+      "checksum_patterns": [],
+      "dependencies": [],
+      "provides": [],
+      "conflicts": [
+        "protagonist-swap",
+        "vicki-mod"
+      ],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "strip_prefix": "mod/",
+          "include": [
+            "mod/mandy-love.asi"
+          ],
+          "exclude": [],
+          "dest": "mods",
+          "rename": "mandy-love.dll"
+        }
+      ],
+      "preserve_files": [
+        "protagonist-swap.ini"
+      ],
+      "tags": [
+        "player",
+        "character",
+        "swap",
+        "mandy",
+        "git",
+        "standalone"
+      ]
+    },
+    {
+      "id": "vicki-mod",
+      "name": "The Vicki Mod",
+      "category": "player",
+      "author": "Sweet-Victory",
+      "license": "GPL-3.0",
+      "language": "Rust",
+      "icon": "avatar-default-symbolic",
+      "summary": "Play the whole story as Vicki in place of Lucia with her face, tattoos, hair, outfits, and wardrobe support.",
+      "description": "Replaces Lucia with Vicki across story scenes, prison opening, gameplay, and cutscenes while keeping Jason unchanged and swapping Vicki's NPC scenes to Lucia. Supports both the game's wardrobe/shops and Vicki's own outfit list via a dedicated F5 menu.",
+      "controls": "Active automatically on load; press F5 to switch between Wardrobe mode and Vicki's custom outfits.",
+      "compatibility_notes": "Standalone native DLL loaded from local/mods. Do not combine with Protagonist Swap Mod or Mandy Love.",
+      "repo_url": "https://github.com/Sweet-Victory/vicki-mod",
+      "source_type": "github_release",
+      "repo_slug": "Sweet-Victory/vicki-mod",
+      "allow_prerelease": true,
+      "asset_patterns": [
+        "^VickiMod-[^/]+\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [],
+      "provides": [],
+      "conflicts": [
+        "protagonist-swap",
+        "mandy-love"
+      ],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "strip_prefix": "for-VODKA/",
+          "include": [
+            "for-VODKA/vicki-mod.dll"
+          ],
+          "exclude": [],
+          "dest": "mods"
+        }
+      ],
+      "preserve_files": [
+        "vicki-mod.ini"
+      ],
+      "tags": [
+        "player",
+        "character",
+        "swap",
+        "vicki",
+        "standalone"
+      ]
+    },
+    {
+      "id": "heavy-weight",
+      "name": "Heavy Weight",
+      "category": "player",
+      "author": "sweetbellly",
+      "license": "GPL-3.0",
+      "language": "C++",
+      "icon": "preferences-desktop-accessibility-symbolic",
+      "summary": "Kerosene addon adding ten progressive body fat stages, garment fitting, physics, and a body shape editor.",
+      "description": "Extends the game's four body fat levels with ten additional progressive stages for Lucia and Jason, complete with per-save tracking, Fitness app and pause menu integration, garment fit presets, and ready-made body shapes inside Kerosene's Addons menu.",
+      "controls": "Open Kerosene (F7) -> Addons -> Heavy Weight to configure stages, physics, and body presets.",
+      "compatibility_notes": "Requires Kerosene (0.10.0 or newer). Avoid using Kerosene's built-in Wardrobe -> Body Shape at the same time.",
+      "repo_url": "https://github.com/sweetbellly/heavy-weight-kerosene",
+      "source_type": "github_release",
+      "repo_slug": "sweetbellly/heavy-weight-kerosene",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^HeavyWeight-[^/]+\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [
+        "kerosene"
+      ],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "strip_prefix": "mods/",
+          "include": [
+            "mods/**"
+          ],
+          "exclude": [],
+          "dest": "mods"
+        }
+      ],
+      "preserve_files": [],
+      "tags": [
+        "player",
+        "body",
+        "kerosene",
+        "addon"
+      ]
+    },
+    {
+      "id": "gta6-custom-radio",
+      "name": "GTA6 Custom Radio",
+      "category": "gameplay",
+      "author": "kunaiss",
+      "license": "Open Source",
+      "language": "C++",
+      "icon": "audio-x-generic-symbolic",
+      "summary": "Add your own radio station to the radio wheel playing local music, YouTube playlists, Plex, or Spotify.",
+      "description": "Adds a fully integrated Custom station to the in-game radio wheel with spatial car audio, custom station name and logo, playback controls, and in-game pause menu configuration. Drop local audio files into the plugin's music folder or link online playlists.",
+      "controls": "Select Custom on the radio wheel; open Pause -> Custom Radio Settings to manage music folders, controls, and sources.",
+      "compatibility_notes": "Requires VISE (0.4.0+). Existing radio.ini, youtube.txt, and music/ files are preserved when updating.",
+      "repo_url": "https://github.com/kunaiss/GTA-6-Custom-Radio-Station",
+      "source_type": "github_release",
+      "repo_slug": "kunaiss/GTA-6-Custom-Radio-Station",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^GTA6-Custom-Radio.*\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [
+        "vise"
+      ],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": true,
+      "install_rules": [
+        {
+          "strip_prefix": "plugins/",
+          "include": [
+            "plugins/**"
+          ],
+          "exclude": [
+            "*.cmd",
+            "*.bat"
+          ],
+          "dest": "vise_plugins"
+        }
+      ],
+      "preserve_files": [
+        "vise/plugins/gta6-custom-radio/radio.ini",
+        "vise/plugins/gta6-custom-radio/youtube.txt"
+      ],
+      "tags": [
+        "gameplay",
+        "audio",
+        "radio",
+        "music",
+        "vise"
+      ]
+    },
+    {
+      "id": "gps-hud",
+      "name": "GPS HUD",
+      "category": "gameplay",
+      "author": "garuspl",
+      "license": "Open Source",
+      "language": "C++",
+      "icon": "mark-location-symbolic",
+      "summary": "Projects glowing GPS route chevrons and turn indicators directly onto the roads ahead while driving.",
+      "description": "Paints your active minimap waypoint or mission GPS route directly onto Vice City roads with speed-adaptive glowing chevrons and floating junction turn signs, automatically hidden in aircraft, boats, and trains.",
+      "controls": "Press F7 to toggle GPS arrows on/off. Customize style, colors, or flat LED arrows in local/mods/vise/plugins/GpsArrows.ini.",
+      "compatibility_notes": "Requires VISE (0.5.0+).",
+      "repo_url": "https://github.com/garuspl/gta6-gps-hud",
+      "source_type": "github_release",
+      "repo_slug": "garuspl/gta6-gps-hud",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^GpsArrows-[^/]+\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [
+        "vise"
+      ],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "strip_prefix": "plugins/",
+          "include": [
+            "plugins/GpsArrows.asi"
+          ],
+          "exclude": [],
+          "dest": "vise_plugins"
+        }
+      ],
+      "preserve_files": [
+        "vise/plugins/GpsArrows.ini"
+      ],
+      "tags": [
+        "gameplay",
+        "hud",
+        "gps",
+        "driving",
+        "vise"
+      ]
+    },
+    {
+      "id": "lightbar",
+      "name": "Lightbar",
+      "category": "gameplay",
+      "author": "keiranross",
+      "license": "GPL-3.0",
+      "language": "Luau",
+      "icon": "dialog-warning-symbolic",
+      "summary": "Three-stage emergency lights and siren control: lights only, lights + siren, or off with one button.",
+      "description": "Splits emergency vehicle lights and sirens into three crisp stages using the game's native siren button on both keyboard and controller, and suppresses accidental left-stick siren blips.",
+      "controls": "In an emergency vehicle, tap the siren button: 1st tap = lights only, 2nd tap = lights + siren, 3rd tap = off.",
+      "compatibility_notes": "Single Luau script for VISE; requires VISE installed.",
+      "repo_url": "https://github.com/keiranross/lightbar",
+      "source_type": "github_release",
+      "repo_slug": "keiranross/lightbar",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^lightbar\\.luau$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [
+        "vise"
+      ],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "include": [
+            "lightbar.luau"
+          ],
+          "exclude": [],
+          "dest": "vise_scripts"
+        }
+      ],
+      "preserve_files": [],
+      "tags": [
+        "gameplay",
+        "police",
+        "vehicles",
+        "luau",
+        "vise"
+      ]
+    },
+    {
+      "id": "spotify-radio",
+      "name": "GTA VI Spotify Radio",
+      "category": "gameplay",
+      "author": "c4k3ss",
+      "license": "MIT",
+      "language": "Rust",
+      "icon": "multimedia-player-symbolic",
+      "summary": "Integrates Spotify as a live station on the radio wheel with loudness matching, song metadata, and beat sync.",
+      "description": "Adds a dedicated Spotify station to the radio wheel that routes playback through the car's spatial audio, normalizes song loudness to match in-game stations, displays live track titles and artists, and syncs character dancing to the beat.",
+      "controls": "Tune to Spotify on the radio wheel while Spotify is open. Optional settings go in local/mods/vi_radio.toml.",
+      "compatibility_notes": "Standalone native DLL loaded from local/mods. Note: Spotify per-app audio loopback uses Windows 11 WASAPI APIs and may be limited under Wine/Proton.",
+      "repo_url": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio",
+      "source_type": "github_release",
+      "repo_slug": "c4k3ss/GTA-VI-Spotify-Radio",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^vi_radio\\.dll$",
+        "^vi_radio\\.zip$"
+      ],
+      "checksum_patterns": [
+        "^SHA256SUMS\\.txt$"
+      ],
+      "dependencies": [],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "include": [
+            "vi_radio.dll",
+            "vi_radio.asi"
+          ],
+          "exclude": [],
+          "dest": "mods",
+          "rename": "vi_radio.dll"
+        }
+      ],
+      "preserve_files": [
+        "vi_radio.toml"
+      ],
+      "tags": [
+        "gameplay",
+        "audio",
+        "radio",
+        "spotify",
+        "standalone"
+      ]
+    },
+    {
+      "id": "truekeys",
+      "name": "True Keys",
+      "category": "gameplay",
+      "author": "FiveNine",
+      "license": "GPL-3.0",
+      "language": "Rust",
+      "icon": "input-keyboard-symbolic",
+      "summary": "Native keyboard & mouse input bindings with context-aware controls and real keycap button prompts.",
+      "description": "Replaces controller emulation with native keyboard and mouse action bindings tailored for on-foot, aiming, vehicles, weapon/radio wheels, aircraft, and menus, complete with crisp PC keycap prompts. Installed cleanly via the official Linux truekeys-installer with automatic backup of the original FidelityFX loader DLL.",
+      "controls": "Active immediately on launch. Customize bindings in <GAME>/truekeys.ini.",
+      "compatibility_notes": "Installs into your configured Game Dump Folder (GAME in run.conf) and backs up amd_fidelityfx_loader_xbox.dll so uninstall restores it cleanly. Disable built-in VICTORY_NATIVE_INPUT / VICTORY_KBM_PC if both conflict.",
+      "repo_url": "https://github.com/FiveNine/truekeys",
+      "source_type": "github_release",
+      "repo_slug": "FiveNine/truekeys",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^truekeys-installer$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": true,
+      "install_mode": "truekeys_installer",
+      "strip_top_dir": false,
+      "install_rules": [],
+      "preserve_files": [],
+      "tags": [
+        "gameplay",
+        "controls",
+        "keyboard",
+        "mouse",
+        "prompts"
+      ]
+    },
+    {
+      "id": "drivelab",
+      "name": "DriveLab",
+      "category": "gameplay",
+      "author": "eswrg1243124srg",
+      "license": "Open Source",
+      "language": "C++ / Python",
+      "icon": "power-profile-performance-symbolic",
+      "summary": "Calibrated real-world vehicle tunes, 5-level traction control, tire-slip trigger feedback, driving HUD, and drag timer.",
+      "description": "Brings calibrated real-world acceleration and handling tunes to 168+ vehicles alongside five-stage traction control, driven-wheel slip trigger feedback, a minimalist driving HUD, 0-60 MPH drag timing, and an in-game DX12 configuration menu.",
+      "controls": "Press Delete in-game to open the DriveLab menu (Arrow keys + Enter to adjust, Escape/Backspace to close).",
+      "compatibility_notes": "Dynamically fetches the latest versioned DriveLab ZIP from Codefloe and installs DriveLab.dll natively into local/mods.",
+      "repo_url": "https://codefloe.com/eswrg1243124srg/DriveLab",
+      "source_type": "codefloe_repo",
+      "repo_slug": "eswrg1243124srg/DriveLab",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^DriveLab-v([0-9]+(?:\\.[0-9]+)*)\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "include": [
+            "DriveLab.dll"
+          ],
+          "exclude": [
+            "DriveLab.exe"
+          ],
+          "dest": "mods"
+        }
+      ],
+      "preserve_files": [],
+      "tags": [
+        "gameplay",
+        "driving",
+        "vehicles",
+        "physics",
+        "hud",
+        "codefloe",
+        "standalone"
+      ]
+    },
+    {
+      "id": "open-all-interiors",
+      "name": "Open All Interiors",
+      "category": "world",
+      "author": "AvixWinner",
+      "license": "GPL-3.0",
+      "language": "Luau",
+      "icon": "go-home-symbolic",
+      "summary": "Unlocks 733 restricted buildings and doors across Leonida, enables indoor weapons, and adds interior teleports.",
+      "description": "Automatically unlocks doors as you walk up, clears story unavailability flags on 733 interiors (safely skipping four story-sensitive jail/safehouse interiors), lets you use weapons indoors, and provides a named interior teleport list inside VISE Menu.",
+      "controls": "Open VISE Menu (F4) -> Extensions -> Open Access to toggle story unlocks or teleport to interiors.",
+      "compatibility_notes": "Requires VISE installed. Use a separate save while experimenting with unlocked story locations.",
+      "repo_url": "https://github.com/AvixWinner/open-all-interiors",
+      "source_type": "github_release",
+      "repo_slug": "AvixWinner/open-all-interiors",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^open-all-interiors-[^/]+\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [
+        "vise"
+      ],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": true,
+      "install_rules": [
+        {
+          "strip_prefix": "scripts/",
+          "include": [
+            "scripts/**"
+          ],
+          "exclude": [],
+          "dest": "vise_scripts"
+        }
+      ],
+      "preserve_files": [],
+      "tags": [
+        "world",
+        "interiors",
+        "exploration",
+        "luau",
+        "vise"
+      ]
+    },
+    {
+      "id": "larpfpv",
+      "name": "LarpFPV",
+      "category": "world",
+      "author": "Printathan",
+      "license": "GPL-3.0",
+      "language": "Rust / C",
+      "icon": "airplane-mode-symbolic",
+      "summary": "Fly a real Betaflight-simulated FPV quadcopter drone through Vice City with OSD, sound, and NPC reactions.",
+      "description": "Full FPV drone simulator running inside Vice City powered by libfpv and a Betaflight flight controller, featuring 5-inch freestyle quads and micro whoops with spinning props, Betaflight OSD, analog/digital video modes, pilot goggles gear, and dynamic NPC & vehicle reactions.",
+      "controls": "Press F4 for the LarpFPV menu; tap F1 to cycle outside/FPV cameras or hold F1 for pilot viewpoint.",
+      "compatibility_notes": "Standalone native DLL + support libraries installed into local/mods. Preserves local/mods/LarpFPV/mods/larp_fpv.toml across updates.",
+      "repo_url": "https://github.com/Printathan/LarpFPV",
+      "source_type": "github_release",
+      "repo_slug": "Printathan/LarpFPV",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^LarpFPV-[^/]+\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "strip_prefix": "Larp/mods/",
+          "include": [
+            "Larp/mods/**"
+          ],
+          "exclude": [],
+          "dest": "mods"
+        }
+      ],
+      "preserve_files": [
+        "LarpFPV/mods/larp_fpv.toml"
+      ],
+      "tags": [
+        "world",
+        "drone",
+        "fpv",
+        "flying",
+        "standalone"
+      ]
+    },
+    {
+      "id": "home-sweet-home",
+      "name": "Home Sweet Home",
+      "category": "world",
+      "author": "sjackp",
+      "license": "GPL-3.0",
+      "language": "C++",
+      "icon": "user-home-symbolic",
+      "summary": "Automatically restores the Key Lento safehouse interior and exterior after it burns down in the story.",
+      "description": "Brings back the Key Lento safehouse inside and out whenever you load your save so you can visit and use it again after the story event, with optional hotkeys and customizable house presets.",
+      "controls": "Automatic on save load. Ctrl+Shift+F8 toggles restoration nearby; Ctrl+Shift+F11 disables for the current session.",
+      "compatibility_notes": "Requires ViceHook (or Kerosene, which includes ViceHook). Bundled older ViceHook.dll in the release archive is skipped so your active framework stays intact.",
+      "repo_url": "https://github.com/sjackp/Home-Sweet-Home",
+      "source_type": "github_release",
+      "repo_slug": "sjackp/Home-Sweet-Home",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^HomeSweetHome-[^/]+\\.zip$"
+      ],
+      "checksum_patterns": [
+        "^SHA256SUMS\\.txt$"
+      ],
+      "dependencies": [
+        "vicehook"
+      ],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "include": [
+            "HomeSweetHome.asi",
+            "HomeSweetHome.early.ini"
+          ],
+          "exclude": [
+            "ViceHook.dll"
+          ],
+          "dest": "mods"
+        }
+      ],
+      "preserve_files": [
+        "HomeSweetHome.early.ini"
+      ],
+      "tags": [
+        "world",
+        "safehouse",
+        "interior",
+        "vicehook"
+      ]
+    },
+    {
+      "id": "palmshift",
+      "name": "Palmshift",
+      "category": "world",
+      "author": "Piixell",
+      "license": "GPL-3.0",
+      "language": "Luau",
+      "icon": "phone-symbolic",
+      "summary": "In-game iFruit vehicle marketplace app to browse 155 cars, compare stats, manage a garage, and order deliveries.",
+      "description": "Renders a native vehicle marketplace directly onto the iFruit phone screen with photos for 155 vehicles, sorting and filtering by performance or bank balance, favorites, a persistent two-car garage, and street vehicle delivery.",
+      "controls": "Open the iFruit phone and select Palmshift RT (D-pad/Arrow keys to browse, A/Enter to confirm, X for garage/favorites).",
+      "compatibility_notes": "Requires VISE (0.5.0+). Confirmed purchases spend BuckMe bank funds — back up your save before testing.",
+      "repo_url": "https://github.com/Piixell/Palmshift",
+      "source_type": "github_release",
+      "repo_slug": "Piixell/Palmshift",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^Palmshift-[^/]+-win64\\.zip$"
+      ],
+      "checksum_patterns": [
+        "^Palmshift-[^/]+-win64\\.zip\\.sha256$"
+      ],
+      "dependencies": [
+        "vise"
+      ],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "strip_prefix": "bin/scripts/",
+          "include": [
+            "bin/scripts/**"
+          ],
+          "exclude": [],
+          "dest": "vise_scripts"
+        }
+      ],
+      "preserve_files": [],
+      "tags": [
+        "world",
+        "phone",
+        "vehicles",
+        "shop",
+        "luau",
+        "vise"
+      ]
+    },
+    {
+      "id": "pandamart",
+      "name": "Panda Mart",
+      "category": "world",
+      "author": "Leering",
+      "license": "MIT",
+      "language": "C++",
+      "icon": "package-x-generic-symbolic",
+      "summary": "Phone marketplace app for buying vehicles, garages, homes, businesses, yachts, guards, and bribes.",
+      "description": "Adds the Panda Mart app to the in-game phone for story mode, allowing you to purchase vehicles with garage checks, properties, businesses, a drug empire, yachts, a cruise ship, bodyguards, and police bribes.",
+      "controls": "Open your in-game phone and press Y on the home screen to open Panda Mart.",
+      "compatibility_notes": "Cloned dynamically from the GitHub repository and installed as a standalone native DLL (phonemod-v2.dll + catalog). Preserves custom pandamart.ini on update.",
+      "repo_url": "https://github.com/Leering/PandaMart",
+      "source_type": "github_git",
+      "repo_slug": "Leering/PandaMart",
+      "allow_prerelease": false,
+      "asset_patterns": [],
+      "checksum_patterns": [],
+      "dependencies": [],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": false,
+      "install_rules": [
+        {
+          "strip_prefix": "PandaMartDLL/mods/",
+          "include": [
+            "PandaMartDLL/mods/**"
+          ],
+          "exclude": [],
+          "dest": "mods"
+        }
+      ],
+      "preserve_files": [
+        "pandamart.ini"
+      ],
+      "tags": [
+        "world",
+        "phone",
+        "shop",
+        "properties",
+        "git",
+        "standalone"
+      ]
+    },
+    {
+      "id": "ober-driver",
+      "name": "Ober Driver",
+      "category": "world",
+      "author": "armaku-mods",
+      "license": "MIT",
+      "language": "Luau",
+      "icon": "find-location-symbolic",
+      "summary": "Ride-hailing phone app job with 1,889 pickup/drop-off points, dynamic fares, tips, voice lines, and stats.",
+      "description": "Adds the Ober app to your in-game phone so you can start a ride-hailing shift in almost any passenger vehicle. Features 1,889 mapped houses and businesses, route-planned pickups, voiced passengers, tip bonuses for quick clean driving, and per-save statistics.",
+      "controls": "While driving a passenger vehicle, open the phone -> Ober -> Start, then follow the GPS route markers.",
+      "compatibility_notes": "Requires VISE installed. Saves stay loadable even if the mod is uninstalled.",
+      "repo_url": "https://github.com/armaku-mods/OberDriver",
+      "source_type": "github_release",
+      "repo_slug": "armaku-mods/OberDriver",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^OberDriver-[^/]+\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [
+        "vise"
+      ],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": true,
+      "install_rules": [
+        {
+          "strip_prefix": "scripts/",
+          "include": [
+            "scripts/**"
+          ],
+          "exclude": [],
+          "dest": "vise_scripts"
+        }
+      ],
+      "preserve_files": [],
+      "tags": [
+        "world",
+        "job",
+        "taxi",
+        "phone",
+        "luau",
+        "vise"
+      ]
+    },
+    {
+      "id": "vice-hustling",
+      "name": "Vice Hustling",
+      "category": "world",
+      "author": "Sylvester404",
+      "license": "GPL-3.0",
+      "language": "Luau / C++",
+      "icon": "network-workgroup-symbolic",
+      "summary": "Free-roam drug-dealing career with the TRAP phone app, labs, grow rooms, hired workers, and gang turf wars.",
+      "description": "Build a street empire in free roam: buy wholesale from the Plug, set up labs and grow rooms, fulfill customer texts and calls through the TRAP phone app, hire cooks and growers, and claim street corners from rival gangs.",
+      "controls": "Open the TRAP app on your in-game phone to buy supplies, manage spots, and accept customer orders.",
+      "compatibility_notes": "Requires VISE (0.5.0+) with enable_overlay = true in vise.ini (enabled by default). Skips the standalone ViseLoader.dll since victory.exe bootstraps VISE directly.",
+      "repo_url": "https://github.com/Sylvester404/VICEHUSTLING",
+      "source_type": "github_release",
+      "repo_slug": "Sylvester404/VICEHUSTLING",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^VICEHUSTLING-[^/]+\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [
+        "vise"
+      ],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": true,
+      "install_rules": [
+        {
+          "strip_prefix": "COPY INTO YOUR VODKA FOLDER/plugins/",
+          "include": [
+            "COPY INTO YOUR VODKA FOLDER/plugins/**"
+          ],
+          "exclude": [],
+          "dest": "vise_plugins"
+        },
+        {
+          "strip_prefix": "COPY INTO YOUR VODKA FOLDER/scripts/",
+          "include": [
+            "COPY INTO YOUR VODKA FOLDER/scripts/**"
+          ],
+          "exclude": [],
+          "dest": "vise_scripts"
+        }
+      ],
+      "preserve_files": [],
+      "tags": [
+        "world",
+        "career",
+        "phone",
+        "gangs",
+        "luau",
+        "vise"
+      ]
+    },
+    {
+      "id": "vicenet",
+      "name": "ViceNet",
+      "category": "world",
+      "author": "trevaun23",
+      "license": "MIT",
+      "language": "C++",
+      "icon": "chat-message-new-symbolic",
+      "summary": "AI-powered NPCs that talk, remember you, text your phone, follow schedules, and react dynamically.",
+      "description": "Brings LLM-driven autonomous minds to NPCs across Vice City through VISE: speak by typing or microphone, get voiced responses, build persistent character memories and relationships, receive phone texts, and customize prompts and providers from a local dashboard.",
+      "controls": "Runs through VISE with a companion local dashboard for choosing LLM/TTS providers and controls.",
+      "compatibility_notes": "Requires VISE installed. Companion ViceNet.exe and runtime gamedata are installed alongside ViceNet.asi in local/mods/vise/plugins/.",
+      "repo_url": "https://github.com/trevaun23/ViceNET",
+      "source_type": "github_release",
+      "repo_slug": "trevaun23/ViceNET",
+      "allow_prerelease": false,
+      "asset_patterns": [
+        "^ViceNet-[^/]+-vise\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [
+        "vise"
+      ],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": true,
+      "install_rules": [
+        {
+          "strip_prefix": "bin/plugins/",
+          "include": [
+            "bin/plugins/**"
+          ],
+          "exclude": [
+            "*.bat",
+            "*.ps1"
+          ],
+          "dest": "vise_plugins"
+        }
+      ],
+      "preserve_files": [],
+      "tags": [
+        "world",
+        "ai",
+        "npc",
+        "llm",
+        "voice",
+        "vise"
+      ]
+    },
+    {
+      "id": "the-contractor",
+      "name": "The Contractor",
+      "category": "world",
+      "author": "ZazaTsar",
+      "license": "GPL-3.0",
+      "language": "Luau / C++",
+      "icon": "security-high-symbolic",
+      "summary": "Hitman career phone app with six contract types, stolen disguises, stealth kills, and superyacht targets.",
+      "description": "Adds the Contractor cicada app to your in-game phone for taking contracts across Leonida: hits, stealth infiltrations, kidnappings, long-range sniper shots, drive-bys, and superyacht assaults, complete with body-stolen disguises and BuckMe payouts.",
+      "controls": "Open your phone (Up arrow / D-pad Up) and tap the cicada tile or press RB / Q.",
+      "compatibility_notes": "Early beta (installed from latest prerelease). Requires VISE installed; bundled duplicate VISE files in the release archive are automatically skipped.",
+      "repo_url": "https://github.com/ZazaTsar/the-contractor",
+      "source_type": "github_release",
+      "repo_slug": "ZazaTsar/the-contractor",
+      "allow_prerelease": true,
+      "asset_patterns": [
+        "^The-Contractor-[^/]+\\.zip$",
+        "\\.zip$"
+      ],
+      "checksum_patterns": [],
+      "dependencies": [
+        "vise"
+      ],
+      "provides": [],
+      "conflicts": [],
+      "requires_game_dir": false,
+      "install_mode": "files",
+      "strip_top_dir": true,
+      "install_rules": [
+        {
+          "strip_prefix": "files/plugins/",
+          "include": [
+            "files/plugins/contractor-*.asi",
+            "files/plugins/drug-inv.asi"
+          ],
+          "exclude": [
+            "files/plugins/vise-*.asi"
+          ],
+          "dest": "vise_plugins"
+        },
+        {
+          "strip_prefix": "files/scripts/",
+          "include": [
+            "files/scripts/contractor*",
+            "files/scripts/lib/contractor_*"
+          ],
+          "exclude": [],
+          "dest": "vise_scripts"
+        }
+      ],
+      "preserve_files": [],
+      "tags": [
+        "world",
+        "missions",
+        "stealth",
+        "phone",
+        "beta",
+        "luau",
+        "vise"
+      ]
+    }
+  ]
+}

@@ -113,7 +113,7 @@ case "$preset" in
   *) echo "warning: unknown preset '$preset' (potato, low, medium, high, ultra, custom)" >&2;;
 esac
 mkdir -p "$state/cache" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
-export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
+export WINEDLLOVERRIDES='mmdevapi=b;d3d11,d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 # Word of a pad plugged in during play comes from udev by a socket, which does
 # not reach the network namespace below: SDL is to watch /dev/input instead.
 export SDL_JOYSTICK_DISABLE_UDEV=1
@@ -154,6 +154,27 @@ elif [[ $VICTORY_DATA_DIR == /* || $VICTORY_DATA_DIR == ~* ]]; then
   resolved_data_dir=$(realpath -m -- "$data_dir")
   mkdir -p "$resolved_data_dir"
   export VICTORY_DATA_DIR=$(win "$resolved_data_dir")
+fi
+# Mod directory resolution: defaults to local/mods (converted to Z:\... for Wine)
+# and auto-wires local/mods/vise when VISE (vise_core.dll) is installed there.
+if [ -z "${VICTORY_MODS_DIR:-}" ]; then
+  mods_dir=$state/mods
+  if [ "$mode" = play ]; then mkdir -p "$mods_dir"; fi
+  export VICTORY_MODS_DIR=$(win "$mods_dir")
+elif [[ $VICTORY_MODS_DIR == /* || $VICTORY_MODS_DIR == ~* ]]; then
+  mods_dir=${VICTORY_MODS_DIR/#\~/$HOME}
+  resolved_mods_dir=$(realpath -m -- "$mods_dir")
+  if [ "$mode" = play ]; then mkdir -p "$resolved_mods_dir"; fi
+  mods_dir=$resolved_mods_dir
+  export VICTORY_MODS_DIR=$(win "$resolved_mods_dir")
+else
+  mods_dir=
+fi
+if [ -z "${VICTORY_VISE_DIR:-}" ] && [ -n "${mods_dir:-}" ] && [ -f "$mods_dir/vise/vise_core.dll" ]; then
+  export VICTORY_VISE_DIR=$(win "$mods_dir/vise")
+elif [[ ${VICTORY_VISE_DIR:-} == /* || ${VICTORY_VISE_DIR:-} == ~* ]]; then
+  vise_dir=${VICTORY_VISE_DIR/#\~/$HOME}
+  export VICTORY_VISE_DIR=$(win "$(realpath -m -- "$vise_dir")")
 fi
 # Hardware ray tracing (DXR 1.1) is the default RT path; VICTORY_HW_RT=0 falls
 # back to software RT, and GPUs lacking DXR 1.1 fall back automatically inside victory.exe.
@@ -257,6 +278,7 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
       VICTORY_ULTRAWIDE VICTORY_HUD_SCALE \
       VICTORY_LOD_SCALE VICTORY_SMALL_CULL VICTORY_VEHICLE_LOD_BIAS VICTORY_QUAD_GUARD VICTORY_BVH_HARDWARE \
       VICTORY_PLACED_COPIED VICTORY_KEEP_GPU_WRITTEN VICTORY_WARM LSFGVK_PROFILE LSFG_PROCESS
+    export VICTORY_NO_MODS=1
     if [ "$bench_profile" = buildwatch ]; then
       export CONSOLE=series-x VICTORY_FSR=quality VICTORY_OUTPUT=2560x1440 VICTORY_SKIP_BINK=1 VICTORY_PANEL=full
     else

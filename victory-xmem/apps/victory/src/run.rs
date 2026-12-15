@@ -156,6 +156,10 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    if execute {
+        let host = crate::host_name::apply();
+        crate::mods::load_early(host);
+    }
     let cfg = victory_core::Config::load()?;
     victory_core::menu::clear_attention();
     let mut fsr = fsr::FsrPreset::requested()?;
@@ -249,11 +253,6 @@ pub fn run(
     // VICTORY_WARM=0 starts at once and builds pipelines at first use instead.
     if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
-    }
-    // Stream early `.pso` blobs into RAM on a background thread while the image
-    // maps and the title boots, hiding wineserver open/read latency.
-    if execute {
-        victory_hle::known_pipelines::start_preload();
     }
     let mut host_upscaler_serving = false;
     let image = if let Some(preset) = xess {
@@ -766,6 +765,16 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Bootstrap VISE after the title image is mapped and all VIctory patches
+    // are in place, waiting until VISE finishes its SuspendThread hook passes
+    // and plugin loading before spawning title-main or background heap workers.
+    {
+        let host = crate::host_name::apply();
+        crate::mods::bootstrap_vise(host);
+    }
+    // Stream early `.pso` blobs into RAM on a background thread while the title
+    // boots, hiding wineserver open/read latency without racing VISE hooks.
+    victory_hle::known_pipelines::start_preload();
     victory_loader::report_crashes();
     #[cfg(windows)]
     victory_hle::modules::kernel::report_host_aborts();

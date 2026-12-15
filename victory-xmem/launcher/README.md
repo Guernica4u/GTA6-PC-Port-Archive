@@ -84,7 +84,11 @@ Optional companion flags with `--play`:
 
 7. **Gamescope (`Gamescope`)**
    - Wraps `./run.sh play` as `gamescope <options> -- bash run.sh play` when switched on. Every gamescope option is a dropdown or switch (window mode, output and game resolution, refresh rate, upscaling filter and sharpness, scaling mode, HDR, adaptive sync, tearing, MangoHud, cursor grab, backend), with presets, an extra-arguments field and a live command preview. Stored in `launcher.json` under `gamescope`; shader translation and warming never use it.
-8. **Crash & Diagnostic Report (`Play & Status`, red card)**
+8. **Open-Source Mods (`Mods`)**
+   - Bazaar-inspired Libadwaita catalog of 23 curated open-source mods across Frameworks & Trainers (VISE, Kerosene, ViceHook), Player & Character, Gameplay & Features, and World & Activities, driven dynamically by `config/mods-catalog.json`.
+   - One-click **Install**, **Update**, and **Uninstall** delegate to `./tools/mod-install.sh` and `./tools/mod-uninstall.sh`, dynamically pulling the latest release archive, shallow git clone, or Codefloe package, verifying SHA-256 checksums when published, discarding temporary archives/sources, preserving user configs, and tracking every installed file in `local/mods/manifests/`.
+   - Automatic pre-flight checks inform you about missing framework dependencies (offering one-click dependency + mod installation) and mutually incompatible frameworks or mods before changing files.
+9. **Crash & Diagnostic Report (`Play & Status`, red card)**
    - Collects the last session's logs, `run.conf`, readiness, hardware, `vulkaninfo --summary`, kernel GPU messages, recent core dumps, git state and versions into `local/diagnostics/xmem-diagnostic-<UTC>.txt`, with the home folder and user name replaced. Lines that look like errors are listed at the top.
    - **Report on GitHub** opens a prefilled issue on `lobomfz/VIctory-xmem` and shows the file to attach; the dialog also points to a private message to the maintainers on Fluxer.
 9. **Install Everything From the Launcher**

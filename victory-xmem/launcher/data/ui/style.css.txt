@@ -301,3 +301,384 @@
 .bench-empty-card {
   padding: 28px 24px;
 }
+
+/* --- Mods tab (Bazaar / Libadwaita design guidelines) --- */
+
+.mods-hero-card {
+  padding: 18px 22px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #1b2845 0%, #27234d 55%, #3b223a 100%);
+  border: 1px solid var(--border-color);
+  color: #f6f5f4;
+}
+
+.mods-hero-card .dimmed {
+  color: rgba(246, 245, 244, 0.78);
+  opacity: 1;
+}
+
+.mods-hero-card .mods-hero-pill {
+  background-color: rgba(255, 255, 255, 0.13);
+  color: #ffffff;
+}
+
+.mods-hero-card .mods-hero-pill-ok {
+  background-color: rgba(46, 194, 126, 0.24);
+  color: #8ff0a4;
+}
+
+.mods-hero-card .mods-hero-pill-warn {
+  background-color: rgba(245, 194, 17, 0.24);
+  color: #f9f06b;
+}
+
+.mods-hero-card .mods-hero-btn {
+  background-color: rgba(255, 255, 255, 0.13);
+  color: #ffffff;
+}
+
+.mods-hero-card .mods-hero-btn:hover {
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+@media (prefers-color-scheme: light) {
+  .mods-hero-card {
+    background: linear-gradient(135deg, #dceeff 0%, #ebe3ff 55%, #ffe5d9 100%);
+    border: 1px solid var(--border-color);
+    color: #1e1e24;
+  }
+
+  .mods-hero-card .dimmed {
+    color: rgba(30, 30, 36, 0.76);
+  }
+
+  .mods-hero-card .mods-hero-pill {
+    background-color: rgba(30, 30, 36, 0.09);
+    color: #1e1e24;
+  }
+
+  .mods-hero-card .mods-hero-pill-ok {
+    background-color: rgba(38, 162, 105, 0.18);
+    color: #1b6e46;
+  }
+
+  .mods-hero-card .mods-hero-pill-warn {
+    background-color: rgba(198, 120, 0, 0.18);
+    color: #8a4b00;
+  }
+
+  .mods-hero-card .mods-hero-btn {
+    background-color: rgba(255, 255, 255, 0.65);
+    color: #1e1e24;
+  }
+
+  .mods-hero-card .mods-hero-btn:hover {
+    background-color: rgba(255, 255, 255, 0.90);
+  }
+}
+
+.mods-hero-emblem {
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: 13px;
+  background-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+@media (prefers-color-scheme: light) {
+  .mods-hero-emblem {
+    background-color: rgba(255, 255, 255, 0.72);
+    color: var(--accent-color);
+  }
+}
+
+/* Bazaar pill search bar */
+.mods-search-box {
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  background-color: var(--card-bg-color);
+  border: 1px solid var(--border-color);
+  outline: 0 solid transparent;
+  outline-offset: 4px;
+  transition: outline-color 180ms ease, outline-offset 180ms ease, border-color 180ms ease;
+}
+
+.mods-search-box:focus-within {
+  outline-color: color-mix(in srgb, var(--accent-color) 65%, transparent);
+  outline-offset: 0;
+  outline-width: 2px;
+  border-color: var(--accent-color);
+}
+
+@media (prefers-color-scheme: light) {
+  .mods-search-box {
+    background-color: var(--view-bg-color);
+  }
+}
+
+.mods-search-box > text placeholder {
+  opacity: 0.6;
+}
+
+toggle-group.mods-view-toggle {
+  ---group-padding: 0px;
+  padding: 0px;
+  min-height: 40px;
+  border-radius: 9999px;
+  background-color: color-mix(in srgb, currentColor 8%, transparent);
+  border: 1px solid var(--border-color);
+}
+
+toggle-group.mods-view-toggle > toggle {
+  min-height: 38px;
+  padding: 0 18px;
+  border-radius: 9999px;
+  font-weight: 600;
+}
+
+.mods-cat-chip {
+  padding: 5px 14px;
+  min-height: 30px;
+  border-radius: 9999px;
+  font-size: 0.9em;
+  font-weight: 600;
+  background-color: var(--card-bg-color);
+  border: 1px solid var(--border-color);
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.mods-cat-chip:hover {
+  background-color: color-mix(in srgb, currentColor 8%, var(--card-bg-color));
+}
+
+.mods-cat-chip:checked {
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+  border-color: transparent;
+}
+
+.mods-cat-chip:checked:hover {
+  background-color: color-mix(in srgb, white 10%, var(--accent-bg-color));
+}
+
+.mods-section-heading {
+  font-weight: 800;
+}
+
+.mods-count-pill {
+  padding: 2px 9px;
+  border-radius: 9999px;
+  font-size: 0.8em;
+  font-weight: 700;
+  background-color: color-mix(in srgb, currentColor 10%, transparent);
+  opacity: 0.82;
+}
+
+/* Strip default GTK FlowBoxChild chrome so Bazaar cards control their own spacing & borders */
+.mods-flow-grid {
+  background-color: transparent;
+}
+
+.mods-flow-grid > flowboxchild {
+  padding: 0;
+  margin: 0;
+  background-color: transparent;
+  border-radius: 12px;
+}
+
+.mods-flow-grid > flowboxchild:hover,
+.mods-flow-grid > flowboxchild:selected {
+  background-color: transparent;
+}
+
+/* Bazaar BzAppTile-aligned Mod Card */
+.mod-tile {
+  padding: 15px 16px;
+  border-radius: 12px;
+  background-color: var(--card-bg-color);
+  border: 1px solid var(--border-color);
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+.mod-tile:hover {
+  background-color: color-mix(in srgb, currentColor 4%, var(--card-bg-color));
+  border-color: color-mix(in srgb, var(--accent-color) 35%, var(--border-color));
+}
+
+.mod-tile-installed {
+  border-color: color-mix(in srgb, var(--success-bg-color) 42%, var(--border-color));
+}
+
+.mod-tile-title {
+  font-size: 1.03em;
+  font-weight: 700;
+}
+
+.mod-tile-author {
+  font-size: 0.84em;
+  opacity: 0.72;
+}
+
+.mod-tile-summary {
+  font-size: 0.92em;
+  opacity: 0.88;
+}
+
+/* Rounded category-tinted icon badge (Bazaar lozenge color palette) */
+.mod-icon-badge {
+  min-width: 46px;
+  min-height: 46px;
+  border-radius: 12px;
+}
+
+.mod-icon-badge-lg {
+  min-width: 68px;
+  min-height: 68px;
+  border-radius: 16px;
+}
+
+.mod-accent-purple {
+  background-color: rgba(145, 65, 172, 0.20);
+  color: #dc8add;
+}
+
+.mod-accent-blue {
+  background-color: rgba(53, 132, 228, 0.20);
+  color: #99c1f1;
+}
+
+.mod-accent-teal {
+  background-color: rgba(46, 194, 126, 0.18);
+  color: #8ff0a4;
+}
+
+.mod-accent-orange {
+  background-color: rgba(255, 120, 0, 0.20);
+  color: #ffbe6f;
+}
+
+@media (prefers-color-scheme: light) {
+  .mod-accent-purple {
+    background-color: rgba(145, 65, 172, 0.14);
+    color: #613583;
+  }
+
+  .mod-accent-blue {
+    background-color: rgba(28, 113, 216, 0.14);
+    color: #1a5fb4;
+  }
+
+  .mod-accent-teal {
+    background-color: rgba(38, 162, 105, 0.15);
+    color: #1f7a50;
+  }
+
+  .mod-accent-orange {
+    background-color: rgba(230, 97, 0, 0.14);
+    color: #a84800;
+  }
+}
+
+/* Bazaar small pills & lozenges */
+.mod-pill {
+  padding: 2px 9px;
+  border-radius: 9999px;
+  font-size: 0.8em;
+  font-weight: 600;
+  background-color: color-mix(in srgb, currentColor 9%, transparent);
+}
+
+.mod-pill-installed {
+  background-color: color-mix(in srgb, var(--success-bg-color) 18%, transparent);
+  color: var(--success-color);
+  font-weight: 700;
+}
+
+.mod-pill-warn {
+  background-color: color-mix(in srgb, var(--warning-bg-color) 22%, transparent);
+  color: var(--warning-color);
+  font-weight: 700;
+}
+
+.mod-pill-framework {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 16%, transparent);
+  color: var(--accent-color);
+  font-weight: 700;
+}
+
+.mod-action-btn {
+  padding: 5px 14px;
+  min-height: 30px;
+  font-weight: 700;
+  font-size: 0.88em;
+}
+
+.mod-remove-btn {
+  color: var(--error-color);
+}
+
+.mod-remove-btn:hover {
+  background-color: color-mix(in srgb, var(--error-bg-color) 18%, transparent);
+}
+
+.mod-details-btn {
+  padding: 3px 9px;
+  min-height: 26px;
+  font-size: 0.84em;
+  font-weight: 600;
+  opacity: 0.82;
+}
+
+.mod-details-btn:hover {
+  opacity: 1;
+}
+
+/* Bazaar BzFullView context tile bar */
+.mod-context-tile {
+  padding: 10px 8px;
+  border-radius: 12px;
+  background-color: color-mix(in srgb, currentColor 4%, transparent);
+  border: 1px solid var(--border-color);
+}
+
+.mod-context-lozenge {
+  padding: 4px 12px;
+  border-radius: 9999px;
+  font-weight: 700;
+  font-size: 0.88em;
+  background-color: color-mix(in srgb, currentColor 11%, transparent);
+}
+
+.mod-context-lozenge-ok {
+  background-color: color-mix(in srgb, var(--success-bg-color) 20%, transparent);
+  color: var(--success-color);
+}
+
+.mod-context-lozenge-warn {
+  background-color: color-mix(in srgb, var(--warning-bg-color) 24%, transparent);
+  color: var(--warning-color);
+}
+
+.mod-callout-warn {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background-color: color-mix(in srgb, var(--warning-bg-color) 16%, var(--card-bg-color));
+  border: 1px solid color-mix(in srgb, var(--warning-bg-color) 42%, transparent);
+}
+
+.mods-activity-card {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background-color: color-mix(in srgb, var(--accent-bg-color) 12%, var(--card-bg-color));
+  border: 1px solid color-mix(in srgb, var(--accent-bg-color) 40%, transparent);
+}
+
+@media (prefers-contrast: more) {
+  .mod-tile,
+  .mods-search-box,
+  .mods-cat-chip,
+  .mod-context-tile {
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 45%, transparent);
+  }
+}

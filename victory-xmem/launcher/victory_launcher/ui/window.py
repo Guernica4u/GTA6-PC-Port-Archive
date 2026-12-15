@@ -36,6 +36,8 @@ from victory_launcher.core.commands import (
     build_script_command,
     command_uses_wine_scope,
     git_command,
+    mod_install_command,
+    mod_uninstall_command,
     profile_dir_path,
     run_script_command,
     setup_script_command,
@@ -68,6 +70,13 @@ from victory_launcher.core.launcher_config import (
     LauncherConfig,
     detect_repo_candidates,
     validate_repo_dir,
+)
+from victory_launcher.core.mods import (
+    InstalledModRecord,
+    ModsCatalog,
+    load_mods_catalog,
+    mods_dir_path,
+    scan_installed_mods,
 )
 from victory_launcher.core.readiness import (
     ReadinessReport,
@@ -110,6 +119,7 @@ from victory_launcher.ui.cache_page import CachePage
 from victory_launcher.ui.dashboard_page import DashboardPage
 from victory_launcher.ui.gamescope_page import GamescopePage
 from victory_launcher.ui.hardware_page import HardwarePage
+from victory_launcher.ui.mods_page import ModsPage
 from victory_launcher.ui.prepare_page import PreparePage
 from victory_launcher.ui.settings_page import SettingsPage
 
@@ -131,6 +141,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     benchmark_item: Adw.SidebarItem = Gtk.Template.Child()
     settings_item: Adw.SidebarItem = Gtk.Template.Child()
     gamescope_item: Adw.SidebarItem = Gtk.Template.Child()
+    mods_item: Adw.SidebarItem = Gtk.Template.Child()
     prepare_item: Adw.SidebarItem = Gtk.Template.Child()
     cache_item: Adw.SidebarItem = Gtk.Template.Child()
     hardware_item: Adw.SidebarItem = Gtk.Template.Child()
@@ -146,6 +157,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     benchmark_slot: Gtk.Box = Gtk.Template.Child()
     settings_slot: Gtk.Box = Gtk.Template.Child()
     gamescope_slot: Gtk.Box = Gtk.Template.Child()
+    mods_slot: Gtk.Box = Gtk.Template.Child()
     prepare_slot: Gtk.Box = Gtk.Template.Child()
     cache_slot: Gtk.Box = Gtk.Template.Child()
     hardware_slot: Gtk.Box = Gtk.Template.Child()
@@ -185,6 +197,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._checkout_launcher_version = ""
 
         self._active_task: host.StreamingTask | None = None
+        self._mod_task: host.StreamingTask | None = None
+        self._mods_catalog: ModsCatalog = load_mods_catalog(None)
+        self._installed_mods: dict[str, InstalledModRecord] = {}
         self._active_step_id: str = ""
         self._launch_pending: bool = False
         self._launch_pending_label: str = ""
@@ -215,6 +230,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             "benchmark": self.benchmark_item,
             "settings": self.settings_item,
             "gamescope": self.gamescope_item,
+            "mods": self.mods_item,
             "prepare": self.prepare_item,
             "cache": self.cache_item,
             "hardware": self.hardware_item,
@@ -224,6 +240,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             "benchmark": "Benchmarks",
             "settings": "Game Settings",
             "gamescope": "Gamescope",
+            "mods": "Mods",
             "prepare": "Prepare & Build",
             "cache": "Shader & Pipeline Cache",
             "hardware": "Hardware & Tuning",
@@ -276,6 +293,17 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._prepare.set_nix_shell(self._cfg.nix_shell_file)
         self._gamescope = GamescopePage(on_changed=self._on_gamescope_changed)
         self._gamescope.load_options(GamescopeOptions.from_mapping(self._cfg.gamescope))
+        self._mods = ModsPage(
+            on_install_mod=self._install_mod,
+            on_uninstall_mod=self._uninstall_mod,
+            on_cancel_task=self._cancel_mod_task,
+            on_open_mods_dir=self.open_mods_dir,
+            on_open_game_settings=lambda: self.select_section("settings"),
+            on_choose_game_dir=self.prompt_choose_game_dir,
+            on_refresh=self.refresh_all,
+            on_toggle_bypass=self._set_mods_bypass,
+        )
+        self._mods.update_state(None, self._mods_catalog, {})
         self._cache = CachePage(
             on_prune_clicked=self._prompt_prune_caches,
             on_run_shaders=lambda: self._run_prepare_step("shaders"),
@@ -292,6 +320,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.benchmark_slot.append(self._benchmark)
         self.settings_slot.append(self._settings)
         self.gamescope_slot.append(self._gamescope)
+        self.mods_slot.append(self._mods)
         self.prepare_slot.append(self._prepare)
         self.cache_slot.append(self._cache)
         self.hardware_slot.append(self._hardware)
@@ -340,6 +369,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             ("reload-conf", self._reload_run_conf_from_disk),
             ("toggle-play", self._toggle_play_action),
             ("open-benchmarks", lambda: self.select_section("benchmark")),
+            ("open-mods", lambda: self.select_section("mods")),
             ("save-settings", self._save_settings_shortcut),
             ("search-settings", self._search_settings_shortcut),
             ("diagnostic-report", self.create_diagnostic_report),
@@ -361,6 +391,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self._settings.commit_changes()
 
     def _search_settings_shortcut(self) -> None:
+        if self.content_stack.get_visible_child_name() == "mods":
+            self._mods.focus_search()
+            return
         self.select_section("settings")
         self._settings.focus_search()
 
@@ -496,6 +529,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self._prepare.update_readiness(None)
             self._cache.update_status(None, None)
             self._benchmark.set_runs([])
+            self._mods_catalog = load_mods_catalog(None)
+            self._installed_mods = {}
+            self._mods.update_state(None, self._mods_catalog, {})
             self._sync_benchmark_context()
             return
 
@@ -538,7 +574,21 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 cached_remote_heads=cached_heads or None,
             )
             scopes = host.query_active_scopes()
-            GLib.idle_add(self._apply_refresh_results, repo, expected_id, cache, readiness, history, catalog, scopes)
+            mods_catalog = load_mods_catalog(repo)
+            installed_mods = scan_installed_mods(repo, game_dir=game_dir)
+            GLib.idle_add(
+                self._apply_refresh_results,
+                repo,
+                expected_id,
+                cache,
+                readiness,
+                history,
+                catalog,
+                scopes,
+                mods_catalog,
+                installed_mods,
+                game_dir_ok,
+            )
 
         threading.Thread(target=_worker, name="refresh-status", daemon=True).start()
 
@@ -551,6 +601,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         history: VersionHistoryState,
         catalog: BranchCatalogState,
         scopes: list[str],
+        mods_catalog: ModsCatalog,
+        installed_mods: dict[str, InstalledModRecord],
+        game_dir_ok: bool,
     ) -> bool:
         if self._repo != repo:
             return GLib.SOURCE_REMOVE
@@ -560,6 +613,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._version_history = history
         self._branch_catalog = catalog
         self._external_scopes = scopes
+        self._mods_catalog = mods_catalog
+        self._installed_mods = installed_mods
 
         # If the user returned to a named branch (here or from a terminal), clear saved rollback origin.
         if history.current_branch and str(repo) in self._cfg.revert_origin_branches:
@@ -575,6 +630,15 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self._gamescope.set_game_output(output or "")
         self._check_launcher_version(repo)
         self._cache.update_status(readiness.binary, cache)
+        no_mods_val, _ = self._doc.effective_value("VICTORY_NO_MODS") if self._doc else ("", "")
+        mods_bypassed = (no_mods_val or "").strip().lower() in ("1", "true", "yes", "on")
+        self._mods.update_state(
+            repo,
+            mods_catalog,
+            installed_mods,
+            mods_bypassed=mods_bypassed,
+            game_dir_valid=game_dir_ok,
+        )
         self._sync_benchmark_context()
         self._refresh_benchmark_runs_async()
         self._sync_running_ui()
@@ -670,14 +734,18 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         return (
             self._launch_pending
             or (self._active_task is not None and self._active_task.is_running)
+            or (self._mod_task is not None and self._mod_task.is_running)
             or bool(self._external_scopes)
         )
 
     def _sync_running_ui(self) -> None:
         task_running = self._active_task is not None and self._active_task.is_running
-        any_running = self._launch_pending or task_running or bool(self._external_scopes)
+        mod_running = self._mod_task is not None and self._mod_task.is_running
+        any_running = self._launch_pending or task_running or mod_running or bool(self._external_scopes)
         if task_running and self._active_task is not None:
             label = self._active_task.label
+        elif mod_running and self._mod_task is not None:
+            label = self._mod_task.label
         elif self._launch_pending:
             label = self._launch_pending_label or "Starting"
         elif self._external_scopes:
@@ -692,6 +760,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         )
         self._prepare.set_running(any_running, label)
         self._cache.set_game_running(any_running)
+        self._mods.set_game_running(self._launch_pending or task_running or bool(self._external_scopes))
         self._benchmark.set_running_state(
             any_running=any_running,
             benchmark_running=self._benchmark_active and (task_running or self._launch_pending),
@@ -2110,3 +2179,104 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         from victory_launcher.core.diagnostics import ISSUES_NEW_URL
 
         dialogs.open_uri(self, ISSUES_NEW_URL)
+
+    # --- Open-Source Mods ---
+
+    def open_mods_dir(self) -> None:
+        if self._repo is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        mdir = mods_dir_path(self._repo)
+        ok, detail = host.open_directory(mdir, create=True)
+        if ok:
+            self.toast("Opened local/mods folder.")
+        else:
+            self.toast(detail)
+
+    def _set_mods_bypass(self, bypass: bool) -> None:
+        if self._repo is None or self._doc is None:
+            return
+        self._save_run_conf_edits({"VICTORY_NO_MODS": "1" if bypass else None})
+
+    def _install_mod(self, mod_id: str, with_deps: bool, replace_conflicts: bool) -> None:
+        if self._repo is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        if self._is_anything_running():
+            self.toast("Wait for the current game or task to finish before installing mods.")
+            return
+        mod = self._mods_catalog.mod_by_id(mod_id)
+        mod_name = mod.name if mod is not None else mod_id
+        game_dir = self._doc.explicit.get("GAME", "") if self._doc else ""
+        try:
+            cmd = mod_install_command(
+                self._repo,
+                mod_id,
+                with_deps=with_deps,
+                replace_conflicts=replace_conflicts,
+                game_dir=game_dir,
+            )
+        except ValueError as exc:
+            self.toast(str(exc))
+            return
+        self._start_mod_task(mod_id, f"Installing {mod_name}", cmd)
+
+    def _uninstall_mod(self, mod_id: str, force: bool) -> None:
+        if self._repo is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        if self._is_anything_running():
+            self.toast("Wait for the current game or task to finish before uninstalling mods.")
+            return
+        mod = self._mods_catalog.mod_by_id(mod_id)
+        mod_name = mod.name if mod is not None else mod_id
+        game_dir = self._doc.explicit.get("GAME", "") if self._doc else ""
+        try:
+            cmd = mod_uninstall_command(
+                self._repo,
+                mod_id,
+                force=force,
+                game_dir=game_dir,
+            )
+        except ValueError as exc:
+            self.toast(str(exc))
+            return
+        self._start_mod_task(mod_id, f"Uninstalling {mod_name}", cmd)
+
+    def _start_mod_task(self, mod_id: str, label: str, cmd: HostCommand) -> None:
+        self._mods.set_mod_task_state(busy=True, mod_id=mod_id, label=label)
+        self._dashboard.append_log(f"\n=== {label} ===\n")
+
+        def _on_line(line: str) -> None:
+            GLib.idle_add(self._on_mod_task_line, line)
+
+        def _on_exit(code: int) -> None:
+            GLib.idle_add(self._on_mod_task_exit, label, code)
+
+        task = host.StreamingTask(label, cmd, on_line=_on_line, on_exit=_on_exit)
+        self._mod_task = task
+        task.start()
+        self._sync_running_ui()
+
+    def _on_mod_task_line(self, line: str) -> bool:
+        self._mods.append_task_log(line)
+        self._dashboard.append_log(line)
+        return GLib.SOURCE_REMOVE
+
+    def _on_mod_task_exit(self, label: str, code: int) -> bool:
+        self._mod_task = None
+        self._mods.set_mod_task_state(busy=False)
+        self._dashboard.append_log(f"=== {label} exited with code {code} ===\n")
+        self._sync_running_ui()
+        if code == 0:
+            self.toast(f"{label} completed.")
+        elif code in (143, -15):
+            self.toast(f"{label} cancelled.")
+        else:
+            self.toast(f"{label} failed (exit {code}) — check the log.")
+        self.refresh_all()
+        return GLib.SOURCE_REMOVE
+
+    def _cancel_mod_task(self) -> None:
+        if self._mod_task is not None and self._mod_task.is_running:
+            self._mod_task.terminate()

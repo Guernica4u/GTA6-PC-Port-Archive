@@ -45,6 +45,11 @@ Adw.ShortcutsDialog shortcuts_dialog {
     }
 
     Adw.ShortcutsItem {
+      title: "Open Mods";
+      accelerator: "<Control>m";
+    }
+
+    Adw.ShortcutsItem {
       title: "Search Settings";
       accelerator: "<Control>f";
     }

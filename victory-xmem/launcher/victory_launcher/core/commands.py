@@ -318,3 +318,51 @@ def which_command(program: str) -> HostCommand:
 def open_path_command(path: Path) -> HostCommand:
     """Build a host command to open a local folder or file in the desktop file manager."""
     return HostCommand(argv=("xdg-open", str(path)))
+
+
+def mod_install_command(
+    repo: Path,
+    mod_id: str,
+    *,
+    with_deps: bool = False,
+    replace_conflicts: bool = False,
+    game_dir: str = "",
+) -> HostCommand:
+    """Build command for `./tools/mod-install.sh <mod-id>` on the host."""
+    from victory_launcher.core.mods import is_valid_mod_id
+
+    if not is_valid_mod_id(mod_id):
+        raise ValueError(f"Invalid mod ID: {mod_id!r}")
+    argv: list[str] = ["bash", str(repo / "tools" / "mod-install.sh"), mod_id]
+    if with_deps:
+        argv.append("--with-deps")
+    if replace_conflicts:
+        argv.append("--replace-conflicts")
+    env: dict[str, str] = {}
+    if game_dir.strip():
+        env["GAME"] = game_dir.strip()
+    return HostCommand(argv=tuple(argv), cwd=repo, env=env)
+
+
+def mod_uninstall_command(
+    repo: Path,
+    mod_id: str,
+    *,
+    force: bool = False,
+    purge_config: bool = False,
+    game_dir: str = "",
+) -> HostCommand:
+    """Build command for `./tools/mod-uninstall.sh <mod-id>` on the host."""
+    from victory_launcher.core.mods import is_valid_mod_id
+
+    if not is_valid_mod_id(mod_id):
+        raise ValueError(f"Invalid mod ID: {mod_id!r}")
+    argv: list[str] = ["bash", str(repo / "tools" / "mod-uninstall.sh"), mod_id]
+    if force:
+        argv.append("--force")
+    if purge_config:
+        argv.append("--purge-config")
+    env: dict[str, str] = {}
+    if game_dir.strip():
+        env["GAME"] = game_dir.strip()
+    return HostCommand(argv=tuple(argv), cwd=repo, env=env)

@@ -1578,6 +1578,31 @@ _CURATED: dict[str, SettingMeta] = {
         default_label="Default (Off)",
         choice_labels={"0": "Off", "1": "On — Verbose present logs"},
     ),
+    "VICTORY_NO_MODS": SettingMeta(
+        key="VICTORY_NO_MODS",
+        title="Disable All Mods (Safe Bypass)",
+        group="Controls, Audio & UI",
+        summary=(
+            "Temporarily skips loading every mod in local/mods and VISE without uninstalling them. "
+            "Turn this on when troubleshooting crashes or verifying stock game behaviour."
+        ),
+        default_label="Default (Mods enabled)",
+        choice_labels={
+            "0": "Mods enabled — Load installed mods and VISE on launch",
+            "1": "Mods disabled — Launch stock game with all mods bypassed",
+        },
+    ),
+    "VICTORY_HOST_NAME": SettingMeta(
+        key="VICTORY_HOST_NAME",
+        title="Mod Host Name Alias",
+        group="Advanced & Experimental",
+        summary=(
+            "Optional plain executable filename (such as larp.exe) shown to mods while they initialize "
+            "at startup, then immediately restored. Leave blank unless a mod specifically checks its host name."
+        ),
+        default_label="Default (victory.exe)",
+        kind="text",
+    ),
 }
 
 _FALLBACK_GROUP_MAP: dict[str, str] = {

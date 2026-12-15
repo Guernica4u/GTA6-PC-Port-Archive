@@ -251,9 +251,9 @@ step_dlls() {
     unzip -q -o -j "$deps/dxc.zip" 'bin?x64?dxcompiler.dll' 'bin?x64?dxil.dll' -d "$deps/dxc" 2>/dev/null || [ -f "$deps/dxc/dxil.dll" ]
     rm "$deps/dxc.zip"
   fi
-  if [ ! -f "$deps/dxgi.dll" ]; then
+  if [ ! -f "$deps/dxgi.dll" ] || [ ! -f "$deps/d3d11.dll" ]; then
     fetch "${DXVK[@]}" "$deps/dxvk.tar.gz"
-    tar -xzf "$deps/dxvk.tar.gz" -C "$deps" --strip-components 2 --wildcards '*/x64/dxgi.dll'
+    tar -xzf "$deps/dxvk.tar.gz" -C "$deps" --strip-components 2 --wildcards '*/x64/dxgi.dll' '*/x64/d3d11.dll'
     rm "$deps/dxvk.tar.gz"
   fi
   fetch "${D3DCOMPILER[@]}" "$deps/d3dcompiler_47.dll"
@@ -365,7 +365,7 @@ step_prefix() {
   fi
   mkdir -p "$sys"
   install_vkd3d
-  install -m 644 "$deps/dxgi.dll" "$deps/d3dcompiler_47.dll" "$sys/"
+  install -m 644 "$deps/dxgi.dll" "$deps/d3d11.dll" "$deps/d3dcompiler_47.dll" "$sys/"
   if [ -d "$deps/fsr4/system32" ]; then install -m 644 "$deps/fsr4/system32"/*.dll "$sys/"; fi
 }
 

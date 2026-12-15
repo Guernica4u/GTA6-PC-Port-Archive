@@ -638,6 +638,16 @@ VICTORY_DLC_ULTIMATE=
 # label: Vice City Pack
 VICTORY_DLC_VICE_CITY=
 
+# Disable all installed mods (local/mods/*.dll, *.asi and VISE) without
+# uninstalling them. Useful for safe troubleshooting.
+# label: Disable mods
+VICTORY_NO_MODS=
+
+# Optional executable filename alias shown to mods while they load (for mods
+# that check GetModuleFileNameW(NULL); e.g. larp.exe). Leave empty for default.
+# label: Mod host name alias
+VICTORY_HOST_NAME=
+
 # How much the game logs (stderr and the run log). info: as now; warn: warnings
 # and errors only; error: errors only; off: nothing. Quieter means less work
 # formatting and writing text.

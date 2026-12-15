@@ -50,7 +50,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="@VERSION@" date="2026-12-12">
+    <release version="@VERSION@" date="2026-12-15">
+      <description>
+        <p>Add a native Mods tab with a 23-mod catalog, one-click install/update/uninstall, dependency and conflict checks, and VISE bootstrap support; guard Series S outputs above 1080p across Game Settings and My Config benchmarks; and track DXVK d3d11.dll prefix sync for mods importing D3D11.</p>
+      </description>
+    </release>
+    <release version="0.3.3" date="2026-12-12">
       <description>
         <p>Forward missing host display and session environment variables from systemd user sessions into Flatpak host commands, fix a task startup race that allowed overlapping Wine launches, and check active um-*.scope units before starting Play, Translate Shaders, Warm Pipelines, or Benchmarks.</p>
       </description>
