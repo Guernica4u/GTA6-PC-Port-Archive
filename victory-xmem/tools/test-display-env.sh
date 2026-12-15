@@ -112,5 +112,61 @@ for pair in "fifo:FIFO" "immediate:IMMEDIATE" "fifo_relaxed:FIFO_RELAXED" "fifo_
   assert_eq "present_mode=$in_val" "$got_val" "$want_val"
 done
 
+# 7. GE-Proton Steam Overlay Wayland layer + 64-bit gameoverlayrenderer.so resolution.
+mkdir -p \
+  "$tmp_proton/files/share/steam-overlay-wayland/implicit_layer.d" \
+  "$tmp_proton/files/share/X11/locale" \
+  "$tmp_proton/fake-steam/ubuntu12_32" \
+  "$tmp_proton/fake-steam/ubuntu12_64"
+touch "$tmp_proton/fake-steam/ubuntu12_32/gameoverlayrenderer.so"
+touch "$tmp_proton/fake-steam/ubuntu12_64/gameoverlayrenderer.so"
+(
+  unset WINE_GRAPHICS_DRIVER WINE_WAYLAND_STEAM_OVERLAY_LAYER VK_ADD_IMPLICIT_LAYER_PATH \
+    VK_IMPLICIT_LAYER_PATH WINE_DISABLE_VULKAN_FULLSCREEN_HACK XLOCALEDIR VICTORY_WINE_LD_PRELOAD \
+    DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER DISABLE_VK_LAYER_VALVE_steam_overlay_1 \
+    GAMESCOPE_WAYLAND_DISPLAY LD_PRELOAD STEAM_OVERLAY_PRELOAD
+  export WAYLAND_DISPLAY=wayland-0
+  export PROTON_DIR="$tmp_proton"
+  export VICTORY_WAYLAND=1
+  export SteamGameId=987654321
+  export STEAM_OVERLAY_ROOT="$tmp_proton/fake-steam"
+  display_env_apply play
+  [ "$VICTORY_WINE_LD_PRELOAD" = "$tmp_proton/fake-steam/ubuntu12_64/gameoverlayrenderer.so" ]
+  [ "$WINE_WAYLAND_STEAM_OVERLAY_LAYER" = "1" ]
+  [ "$VK_ADD_IMPLICIT_LAYER_PATH" = "$tmp_proton/files/share/steam-overlay-wayland/implicit_layer.d" ]
+  [ -z "${VK_IMPLICIT_LAYER_PATH:-}" ]
+  [ "$WINE_DISABLE_VULKAN_FULLSCREEN_HACK" = "0" ]
+  [ "$XLOCALEDIR" = "$tmp_proton/files/share/X11/locale" ]
+) && pass=$((pass + 1)) || { echo "FAIL [wayland-steam-overlay-layer]" >&2; fail=$((fail + 1)); }
+
+# 8. 32-bit gameoverlayrenderer.so in LD_PRELOAD is ignored in favour of 64-bit; opt-outs disable layer.
+(
+  unset WINE_WAYLAND_STEAM_OVERLAY_LAYER VK_ADD_IMPLICIT_LAYER_PATH VICTORY_WINE_LD_PRELOAD \
+    DISABLE_WINE_WAYLAND_STEAM_OVERLAY_LAYER DISABLE_VK_LAYER_VALVE_steam_overlay_1 \
+    GAMESCOPE_WAYLAND_DISPLAY STEAM_OVERLAY_ROOT
+  export WAYLAND_DISPLAY=wayland-0
+  export PROTON_DIR="$tmp_proton"
+  export VICTORY_WAYLAND=1
+  export LD_PRELOAD="$tmp_proton/fake-steam/ubuntu12_32/gameoverlayrenderer.so:$tmp_proton/fake-steam/ubuntu12_64/gameoverlayrenderer.so"
+  display_env_apply play
+  [ "$VICTORY_WINE_LD_PRELOAD" = "$tmp_proton/fake-steam/ubuntu12_64/gameoverlayrenderer.so" ]
+  [ "$WINE_WAYLAND_STEAM_OVERLAY_LAYER" = "1" ]
+) && pass=$((pass + 1)) || { echo "FAIL [ld-preload-64bit-filter]" >&2; fail=$((fail + 1)); }
+
+(
+  unset WINE_WAYLAND_STEAM_OVERLAY_LAYER VK_ADD_IMPLICIT_LAYER_PATH VICTORY_WINE_LD_PRELOAD \
+    GAMESCOPE_WAYLAND_DISPLAY
+  export WAYLAND_DISPLAY=wayland-0
+  export PROTON_DIR="$tmp_proton"
+  export VICTORY_WAYLAND=1
+  export SteamGameId=987654321
+  export STEAM_OVERLAY_ROOT="$tmp_proton/fake-steam"
+  export DISABLE_VK_LAYER_VALVE_steam_overlay_1=1
+  display_env_apply play
+  [ -z "${VICTORY_WINE_LD_PRELOAD:-}" ]
+  [ -z "${WINE_WAYLAND_STEAM_OVERLAY_LAYER:-}" ]
+  [ -z "${VK_ADD_IMPLICIT_LAYER_PATH:-}" ]
+) && pass=$((pass + 1)) || { echo "FAIL [steam-overlay-disable-optout]" >&2; fail=$((fail + 1)); }
+
 echo "test-display-env.sh: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

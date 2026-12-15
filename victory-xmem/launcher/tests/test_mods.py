@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import struct
 import tempfile
 import unittest
 import urllib.parse
 from pathlib import Path
 
+from victory_launcher.core.benchmark import BenchmarkConfig, build_benchmark_command
 from victory_launcher.core.commands import mod_install_command, mod_uninstall_command
-from victory_launcher.core.diagnostics import MAX_ISSUE_URL
+from victory_launcher.core.diagnostics import MAX_ISSUE_URL, collect_report
 from victory_launcher.core.mods import (
     MOD_REQUEST_CATEGORIES,
     MOD_REQUEST_FRAMEWORKS,
@@ -22,17 +24,97 @@ from victory_launcher.core.mods import (
     ModRequest,
     active_frameworks,
     build_mod_request_issue_url,
+    check_mod_updates,
+    delete_local_mod,
     filter_mods,
     find_duplicate_catalog_mod,
     format_mod_request_markdown,
+    format_mods_for_diagnostics,
+    import_local_mod,
+    inspect_pe_bytes,
     is_valid_mod_id,
     load_mods_catalog,
     normalize_mod_status,
+    plan_mod_enable,
     plan_mod_install,
     plan_mod_uninstall,
     scan_installed_mods,
+    scan_local_mods,
+    set_local_mod_enabled,
+    set_mod_enabled,
     validate_mod_request,
 )
+
+
+def _make_synthetic_pe(
+    *,
+    machine: int = 0x8664,
+    magic: int = 0x20B,
+    imports: tuple[str, ...] = (),
+    exports: tuple[str, ...] = (),
+) -> bytes:
+    """Build a minimal valid PE32+ image with optional import DLLs and export symbol names."""
+    e_lfanew = 0x80
+    opt_size = 240 if magic == 0x20B else 224
+    sec_rva = 0x1000
+    sec_raw = 0x400
+
+    # Assemble .rdata section payload starting at file offset `sec_raw` (RVA `sec_rva`)
+    rdata = bytearray()
+    exp_rva = exp_size = 0
+    if exports:
+        exp_rva = sec_rva + len(rdata)
+        # 40-byte IMAGE_EXPORT_DIRECTORY + name RVA table + NUL strings
+        names_table_rva = exp_rva + 40
+        str_cursor = names_table_rva + 4 * len(exports)
+        name_rvas: list[int] = []
+        str_blob = bytearray()
+        for sym in exports:
+            name_rvas.append(str_cursor + len(str_blob))
+            str_blob.extend(sym.encode("ascii") + b"\x00")
+        hdr = bytearray(40)
+        struct.pack_into("<I", hdr, 24, len(exports))
+        struct.pack_into("<I", hdr, 32, names_table_rva)
+        rdata.extend(hdr)
+        for nr in name_rvas:
+            rdata.extend(struct.pack("<I", nr))
+        rdata.extend(str_blob)
+        exp_size = len(rdata) - (exp_rva - sec_rva)
+        while len(rdata) % 4:
+            rdata.append(0)
+
+    imp_rva = imp_size = 0
+    if imports:
+        imp_rva = sec_rva + len(rdata)
+        table_len = 20 * (len(imports) + 1)
+        str_cursor = imp_rva + table_len
+        str_blob = bytearray()
+        descs = bytearray()
+        for dll in imports:
+            dll_rva = str_cursor + len(str_blob)
+            str_blob.extend(dll.encode("ascii") + b"\x00")
+            descs.extend(struct.pack("<IIIII", 0, 0, 0, dll_rva, 1))
+        descs.extend(b"\x00" * 20)
+        rdata.extend(descs)
+        rdata.extend(str_blob)
+        imp_size = len(rdata) - (imp_rva - sec_rva)
+
+    buf = bytearray(sec_raw + max(len(rdata), 64))
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, e_lfanew)
+    buf[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
+    struct.pack_into("<HHIIIHH", buf, e_lfanew + 4, machine, 1, 0, 0, 0, opt_size, 0x2022)
+    opt_off = e_lfanew + 24
+    struct.pack_into("<H", buf, opt_off, magic)
+    if magic == 0x20B:
+        struct.pack_into("<I", buf, opt_off + 108, 16)
+        struct.pack_into("<II", buf, opt_off + 112, exp_rva, exp_size)
+        struct.pack_into("<II", buf, opt_off + 120, imp_rva, imp_size)
+    sec_off = opt_off + opt_size
+    buf[sec_off : sec_off + 8] = b".rdata\x00\x00"
+    struct.pack_into("<IIII", buf, sec_off + 8, max(len(rdata), 64), sec_rva, max(len(rdata), 64), sec_raw)
+    buf[sec_raw : sec_raw + len(rdata)] = rdata
+    return bytes(buf)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -301,6 +383,169 @@ class ModsCoreTests(unittest.TestCase):
             mod_install_command(repo, "../evil")
         with self.assertRaises(ValueError):
             mod_uninstall_command(repo, "bad;rm -rf /")
+
+    def test_pe64_preflight_inspector_detects_imports_exports_and_rejects_bad_binaries(self) -> None:
+        vh_mod = _make_synthetic_pe(imports=("KERNEL32.dll", "ViceHook.dll"))
+        insp = inspect_pe_bytes(vh_mod, filename="cool.asi")
+        self.assertTrue(insp.valid)
+        self.assertEqual(insp.arch, "PE64")
+        self.assertEqual(insp.inferred_framework, "vicehook")
+        self.assertFalse(insp.is_vise_plugin)
+
+        vise_mod = _make_synthetic_pe(
+            imports=("KERNEL32.dll",),
+            exports=("vise_plugin_init", "vise_plugin_shutdown"),
+        )
+        vinsp = inspect_pe_bytes(vise_mod, filename="plugin.asi")
+        self.assertTrue(vinsp.valid)
+        self.assertTrue(vinsp.is_vise_plugin)
+        self.assertTrue(vinsp.supports_hot_reload)
+        self.assertEqual(vinsp.inferred_framework, "vise")
+
+        bad32 = _make_synthetic_pe(machine=0x014C, magic=0x10B)
+        i32 = inspect_pe_bytes(bad32, filename="old32.asi")
+        self.assertFalse(i32.valid)
+        self.assertIn("32-bit", i32.error)
+
+        junk = inspect_pe_bytes(b"<html>404 Not Found</html>", filename="broken.asi")
+        self.assertFalse(junk.valid)
+
+    def test_catalog_mod_enable_disable_preserves_configs_and_resolves_framework_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            mods_dir = repo / "local" / "mods"
+            mdir = mods_dir / "manifests"
+            mdir.mkdir(parents=True)
+            (mods_dir / "ViceHook.dll").write_bytes(_make_synthetic_pe())
+            (mods_dir / "ViceHook.ini").write_text("key=1\n", encoding="utf-8")
+            (mdir / "vicehook.json").write_text(
+                json.dumps(
+                    {
+                        "id": "vicehook",
+                        "version": "v1.0.0",
+                        "files": ["ViceHook.dll", "ViceHook.ini"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (mods_dir / "Kerosene.asi.disabled").write_bytes(_make_synthetic_pe())
+            (mdir / "kerosene.json").write_text(
+                json.dumps(
+                    {
+                        "id": "kerosene",
+                        "version": "v0.4.0",
+                        "enabled": False,
+                        "files": ["Kerosene.asi"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            found = scan_installed_mods(repo)
+            self.assertTrue(found["vicehook"].enabled)
+            self.assertFalse(found["kerosene"].enabled)
+            self.assertEqual([f.id for f in active_frameworks(self.catalog, found)], ["vicehook"])
+
+            # Enabling Kerosene reports ViceHook as an active conflict.
+            eplan = plan_mod_enable("kerosene", self.catalog, found)
+            self.assertEqual([c.id for c in eplan.conflicts], ["vicehook"])
+
+            # Disabling ViceHook renames only .dll, leaving ViceHook.ini intact.
+            ok, _ = set_mod_enabled(repo, "vicehook", False, installed=found)
+            self.assertTrue(ok)
+            self.assertFalse((mods_dir / "ViceHook.dll").exists())
+            self.assertTrue((mods_dir / "ViceHook.dll.disabled").is_file())
+            self.assertTrue((mods_dir / "ViceHook.ini").is_file())
+
+            # Re-enable Kerosene cleanly now that ViceHook is disabled.
+            found2 = scan_installed_mods(repo)
+            self.assertFalse(found2["vicehook"].enabled)
+            ok2, _ = set_mod_enabled(repo, "kerosene", True, installed=found2)
+            self.assertTrue(ok2)
+            self.assertTrue((mods_dir / "Kerosene.asi").is_file())
+            found3 = scan_installed_mods(repo)
+            self.assertEqual([f.id for f in active_frameworks(self.catalog, found3)], ["kerosene"])
+
+    def test_local_mod_import_validation_scan_toggle_and_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            src_dir = root / "downloads"
+            src_dir.mkdir(parents=True)
+
+            # Corrupt binary is rejected fail-closed.
+            bad_file = src_dir / "fake.asi"
+            bad_file.write_text("not a PE", encoding="utf-8")
+            ok_bad, msg_bad, dest_bad, _ = import_local_mod(repo, bad_file)
+            self.assertFalse(ok_bad)
+            self.assertIsNone(dest_bad)
+            self.assertIn("Rejected", msg_bad)
+
+            # Valid VISE plugin routes automatically to local/mods/vise/plugins/ and copies .ini sibling.
+            vise_asi = src_dir / "myvise.asi"
+            vise_asi.write_bytes(_make_synthetic_pe(exports=("vise_plugin_init",)))
+            (src_dir / "myvise.ini").write_text("enabled=true\n", encoding="utf-8")
+            ok_v, _, dest_v, insp_v = import_local_mod(repo, vise_asi)
+            self.assertTrue(ok_v)
+            assert dest_v is not None and insp_v is not None
+            self.assertTrue(insp_v.is_vise_plugin)
+            self.assertEqual(dest_v, repo / "local" / "mods" / "vise" / "plugins" / "myvise.asi")
+            self.assertTrue((dest_v.parent / "myvise.ini").is_file())
+
+            # Luau script routes to local/mods/vise/scripts/.
+            lua = src_dir / "hello.luau"
+            lua.write_text("print('hi')\n", encoding="utf-8")
+            ok_l, _, dest_l, _ = import_local_mod(repo, lua)
+            self.assertTrue(ok_l)
+            self.assertEqual(dest_l, repo / "local" / "mods" / "vise" / "scripts" / "hello.luau")
+
+            local = scan_local_mods(repo, {}, self.catalog)
+            self.assertEqual(len(local), 2)
+            by_name = {m.display_name: m for m in local}
+            self.assertEqual(by_name["myvise.asi"].missing_framework, "vise")
+            self.assertEqual(by_name["hello.luau"].missing_framework, "vise")
+
+            # Toggle disable and delete local mod.
+            ok_t, _, dis_path = set_local_mod_enabled(dest_v, False)
+            self.assertTrue(ok_t)
+            self.assertTrue(dis_path.name.endswith(".disabled"))
+            ok_d, _ = delete_local_mod(dis_path)
+            self.assertTrue(ok_d)
+            self.assertFalse(dis_path.exists())
+
+    def test_check_mod_updates_and_benchmark_bypass_and_diagnostics_section(self) -> None:
+        installed = {
+            "vise": InstalledModRecord(id="vise", version="v0.4.0", file_count=4),
+            "drivelab": InstalledModRecord(id="drivelab", version="abcdef1", file_count=1),
+        }
+
+        def fake_fetch(url: str) -> object:
+            if "releases/latest" in url:
+                return {"tag_name": "v0.5.0", "html_url": "https://example.invalid/rel"}
+            return [{"sha": "abcdef1234567890", "html_url": "https://example.invalid/commit"}]
+
+        updates = check_mod_updates(self.catalog, installed, fetcher=fake_fetch)
+        self.assertTrue(updates["vise"].has_update)
+        self.assertEqual(updates["vise"].latest_version, "v0.5.0")
+
+        # Benchmarks default to VICTORY_NO_MODS=1 unless allow_mods=True.
+        repo = Path("/tmp/repo")
+        cmd_clean = build_benchmark_command(repo, BenchmarkConfig())
+        self.assertIn("VICTORY_NO_MODS=1", cmd_clean.argv)
+        cmd_modded = build_benchmark_command(repo, BenchmarkConfig(allow_mods=True))
+        self.assertNotIn("VICTORY_NO_MODS=1", cmd_modded.argv)
+
+        # Diagnostics includes Active & Installed Mods section.
+        mod_lines = format_mods_for_diagnostics(self.catalog, installed)
+        rep = collect_report(
+            None,
+            runner=lambda _c: (0, ""),
+            launcher_version="0.3.3",
+            in_flatpak=False,
+            mod_lines=mod_lines,
+        )
+        self.assertIn("== Active & Installed Mods", rep.text)
+        self.assertIn("vise", rep.text)
 
 
 if __name__ == "__main__":

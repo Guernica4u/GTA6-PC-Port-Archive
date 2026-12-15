@@ -115,10 +115,12 @@ class SettingsPage(Gtk.Box):
         *,
         on_save: Callable[[dict[str, str | None]], None],
         on_reload: Callable[[], None],
+        on_edit_keybinds: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
         self._on_save = on_save
         self._on_reload = on_reload
+        self._on_edit_keybinds = on_edit_keybinds
 
         self._doc: RunConfDocument | None = None
         self._display_settings: list[DisplaySetting] = []
@@ -145,6 +147,10 @@ class SettingsPage(Gtk.Box):
         reload_btn = Gtk.Button(label="Reload from Disk", tooltip_text="Re-read run.conf without modifying it")
         reload_btn.connect("clicked", lambda _b: self._on_reload())
         search_box.append(self._search_entry)
+        if self._on_edit_keybinds is not None:
+            kb_btn = Gtk.Button(label="Keybinds…", tooltip_text="Edit keyboard & mouse bindings (native-keys.txt)")
+            kb_btn.connect("clicked", lambda _b: self._on_edit_keybinds())
+            search_box.append(kb_btn)
         search_box.append(reload_btn)
         search_bar_bin.set_child(search_box)
         self.append(search_bar_bin)
@@ -486,19 +492,43 @@ class SettingsPage(Gtk.Box):
 
             # Show any extra keys already present in user's run.conf (preserved verbatim on save).
             extra_keys = sorted(k for k in self._doc.explicit if k not in known_keys)
-            if extra_keys:
-                extra_group = Adw.PreferencesGroup(
-                    title="Other Preserved run.conf Lines",
-                    description="These extra variables in your run.conf are read and preserved untouched.",
+            extra_group = Adw.PreferencesGroup(
+                title="Extra Custom Overrides",
+                description=(
+                    "Preserved run.conf variables outside the catalog. Add any custom KEY=VALUE override "
+                    "below without editing run.conf by hand."
+                ),
+            )
+            add_override_btn = Gtk.Button(label="Add Override…", valign=Gtk.Align.CENTER)
+            add_override_btn.add_css_class("flat")
+            add_override_btn.connect("clicked", lambda _b: self._prompt_add_override())
+            extra_group.set_header_suffix(add_override_btn)
+
+            extra_keys = sorted(
+                k
+                for k in (set(self._doc.explicit.keys()) | set(self._pending.keys()))
+                if k not in known_keys and self._current_explicit(k) is not None
+            )
+            if not extra_keys:
+                empty_extra = make_action_row(
+                    "No extra custom variables",
+                    "Click Add Override… to stage an extra KEY=VALUE entry in run.conf.",
                 )
+                extra_group.add(empty_extra)
+                self._row_index.append((extra_group, empty_extra, "extra custom override run.conf"))
+            else:
                 for key in extra_keys:
-                    val = self._doc.explicit[key]
+                    val = self._current_explicit(key) or ""
                     row = make_action_row(key, val)
                     row.add_css_class("property")
                     row.set_subtitle_selectable(True)
+                    rm_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text=f"Remove {key}", valign=Gtk.Align.CENTER)
+                    rm_btn.add_css_class("flat")
+                    rm_btn.connect("clicked", lambda _b, k=key: self._remove_extra_override(k))
+                    row.add_suffix(rm_btn)
                     extra_group.add(row)
-                    self._row_index.append((extra_group, row, f"{key} {val} extra preserved".lower()))
-                page.add(extra_group)
+                    self._row_index.append((extra_group, row, f"{key} {val} extra preserved custom override".lower()))
+            page.add(extra_group)
         finally:
             self._rebuilding = False
         self._apply_search_filter()
@@ -630,6 +660,43 @@ class SettingsPage(Gtk.Box):
 
     def _on_search_changed(self, _entry: Gtk.SearchEntry) -> None:
         self._apply_search_filter()
+
+    def _remove_extra_override(self, key: str) -> None:
+        if self._record_edit(key, None):
+            self._rebuild_ui()
+
+    def _prompt_add_override(self) -> None:
+        dlg = Adw.AlertDialog.new(
+            "Add Custom run.conf Override",
+            "Enter a variable name (letters, digits, underscores) and value. Click Save to run.conf afterward to apply.",
+        )
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        key_entry = Gtk.Entry(placeholder_text="Variable name (e.g., VICTORY_CUSTOM_FLAG)")
+        val_entry = Gtk.Entry(placeholder_text="Value (e.g., 1)")
+        val_entry.set_activates_default(True)
+        box.append(key_entry)
+        box.append(val_entry)
+        dlg.set_extra_child(box)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("add", "Stage Override")
+        dlg.set_response_appearance("add", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("add")
+        dlg.set_close_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "add":
+                return
+            import re
+
+            k = key_entry.get_text().strip()
+            v = val_entry.get_text().strip()
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+                return
+            if self._record_edit(k, v):
+                self._rebuild_ui()
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self)
 
     def _apply_search_filter(self) -> None:
         query = self._search_entry.get_text().strip().lower()

@@ -195,6 +195,7 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             d3dcomp_bytes = b"d3dcompiler-v1"
             dxgi_bytes = b"dxgi-v1"
             d3d11_bytes = b"d3d11-v1"
+            d3d10core_bytes = b"d3d10core-v1"
             fsr4_up_bytes = b"fsr4-upscaler-v1"
             fsr4_fg_bytes = b"fsr4-fg-v1"
             fsr4_drv_bytes = b"fsr4-driver-v1"
@@ -257,6 +258,7 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             (repo / "deps" / "dxc" / "dxil.dll").write_bytes(b"dxil")
             (repo / "deps" / "dxgi.dll").write_bytes(dxgi_bytes)
             (repo / "deps" / "d3d11.dll").write_bytes(d3d11_bytes)
+            (repo / "deps" / "d3d10core.dll").write_bytes(d3d10core_bytes)
             (repo / "deps" / "d3dcompiler_47.dll").write_bytes(d3dcomp_bytes)
 
             (repo / "deps" / "mesa" / ".git").mkdir(parents=True)
@@ -288,6 +290,7 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             (sys32 / "d3d12core.dll").write_bytes(b"d3d12core")
             (sys32 / "dxgi.dll").write_bytes(dxgi_bytes)
             (sys32 / "d3d11.dll").write_bytes(d3d11_bytes)
+            (sys32 / "d3d10core.dll").write_bytes(d3d10core_bytes)
             (sys32 / "d3dcompiler_47.dll").write_bytes(d3dcomp_bytes)
             (sys32 / "amdxcffx64.dll").write_bytes(fsr4_drv_bytes)
 
@@ -356,13 +359,24 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             self.assertEqual(pref_d3d11_rep.missing_prepare_steps, ["prefix"])
             (sys32 / "d3d11.dll").write_bytes(d3d11_bytes)
 
-            # D2. Missing deps/d3d11.dll flags dlls refresh
+            (sys32 / "d3d10core.dll").write_bytes(b"wine-builtin-d3d10core")
+            pref_d3d10_rep = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertTrue(pref_d3d10_rep.prefix_stale)
+            self.assertEqual(pref_d3d10_rep.missing_prepare_steps, ["prefix"])
+            (sys32 / "d3d10core.dll").write_bytes(d3d10core_bytes)
+
+            # D2. Missing deps/d3d11.dll or deps/d3d10core.dll flags dlls refresh
             (repo / "deps" / "d3d11.dll").unlink()
             d3d11_missing_rep = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
             self.assertTrue(d3d11_missing_rep.dlls_stale)
             self.assertIn("dlls", d3d11_missing_rep.missing_prepare_steps)
             (repo / "deps" / "d3d11.dll").write_bytes(d3d11_bytes)
 
+            (repo / "deps" / "d3d10core.dll").unlink()
+            d3d10_missing_rep = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertTrue(d3d10_missing_rep.dlls_stale)
+            self.assertIn("dlls", d3d10_missing_rep.missing_prepare_steps)
+            (repo / "deps" / "d3d10core.dll").write_bytes(d3d10core_bytes)
             # E. Mismatched d3dcompiler_47.dll hash flags dlls + prefix
             (repo / "deps" / "d3dcompiler_47.dll").write_bytes(b"tampered")
             dll_rep = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
@@ -1201,6 +1215,30 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             self.assertTrue(exited2.wait(timeout=2.0))
             self.assertFalse(task2.is_running)
             self.assertEqual(exit_codes2, [143])
+
+    def test_build_play_wrapper_ordering_and_mangoapp_dedup(self) -> None:
+        from victory_launcher.core.commands import build_play_wrapper
+
+        self.assertEqual(build_play_wrapper(), [])
+        self.assertEqual(
+            build_play_wrapper(use_gamemode=True, use_mangohud=True),
+            ["gamemoderun", "mangohud"],
+        )
+        # Inside Gamescope: gamemoderun wraps gamescope, mangohud runs after `--`
+        self.assertEqual(
+            build_play_wrapper(["gamescope", "-f", "--"], use_gamemode=True, use_mangohud=True),
+            ["gamemoderun", "gamescope", "-f", "--", "mangohud"],
+        )
+        # When Gamescope already passes --mangoapp, do not append duplicate mangohud
+        self.assertEqual(
+            build_play_wrapper(
+                ["gamescope", "-f", "--mangoapp", "--"],
+                use_gamemode=True,
+                use_mangohud=True,
+                gamescope_has_mangoapp=True,
+            ),
+            ["gamemoderun", "gamescope", "-f", "--mangoapp", "--"],
+        )
 
 
 if __name__ == "__main__":

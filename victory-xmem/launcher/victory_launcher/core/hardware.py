@@ -80,6 +80,34 @@ _AMD_IGPU_IDS: frozenset[str] = frozenset(
     }
 )
 
+# Linux vm.max_map_count recommended floor for Wine/Proton & large unified-memory mappings.
+MIN_RECOMMENDED_MAP_COUNT = 1_048_576
+
+
+def _parse_pcie_width(raw: str) -> int:
+    """Parse a sysfs PCIe link width (`current_link_width` / `max_link_width`)."""
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return 0
+    return val if 1 <= val <= 64 else 0
+
+
+def _clean_pcie_speed(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "unknown":
+        return ""
+    return cleaned
+
+
+def parse_vm_max_map_count(text: str) -> int:
+    """Parse `/proc/sys/vm/max_map_count` integer (returns 0 if unreadable/invalid)."""
+    try:
+        val = int(text.strip())
+        return val if val > 0 else 0
+    except ValueError:
+        return 0
+
 
 @dataclass(frozen=True)
 class DrmCardInfo:
@@ -92,6 +120,10 @@ class DrmCardInfo:
     vis_vram_total_bytes: int = 0
     boot_vga: bool = False
     connected_modes: tuple[str, ...] = ()
+    pcie_current_width: int = 0
+    pcie_max_width: int = 0
+    pcie_current_speed: str = ""
+    pcie_max_speed: str = ""
 
 
 @dataclass(frozen=True)
@@ -107,6 +139,10 @@ class GpuInfo:
     vis_vram_mib: int
     rebar: RebarStatus
     is_integrated: bool = False
+    pcie_current_width: int = 0
+    pcie_max_width: int = 0
+    pcie_current_speed: str = ""
+    pcie_max_speed: str = ""
 
     @property
     def vram_gb_label(self) -> str:
@@ -117,6 +153,28 @@ class GpuInfo:
         if abs(gib - rounded) < 0.35:
             return f"{rounded} GB"
         return f"{gib:.1f} GB"
+
+    @property
+    def pcie_width_throttled(self) -> bool:
+        """Return True when a discrete GPU runs at fewer PCIe lanes than its hardware max."""
+        return (
+            not self.is_integrated
+            and self.pcie_current_width > 0
+            and self.pcie_max_width > 0
+            and self.pcie_current_width < self.pcie_max_width
+        )
+
+    @property
+    def pcie_label(self) -> str:
+        if self.pcie_current_width <= 0:
+            return ""
+        if self.pcie_max_width > 0 and self.pcie_current_width < self.pcie_max_width:
+            base = f"PCIe x{self.pcie_current_width} (max x{self.pcie_max_width})"
+        else:
+            base = f"PCIe x{self.pcie_current_width}"
+        if self.pcie_max_speed:
+            return f"{base} · {self.pcie_max_speed}"
+        return base
 
 
 @dataclass(frozen=True)
@@ -140,6 +198,8 @@ class HardwareProfile:
     cpu: CpuInfo
     ram_mib: int
     display_resolution: str  # e.g. "2560x1440" or ""
+    ntsync_available: bool | None = None
+    vm_max_map_count: int = 0
 
     @property
     def ram_gib(self) -> float:
@@ -335,6 +395,10 @@ def select_primary_gpu(
         vis_vram_mib=vis_vram_mib,
         rebar=rebar,
         is_integrated=is_igpu,
+        pcie_current_width=best.pcie_current_width,
+        pcie_max_width=best.pcie_max_width,
+        pcie_current_speed=best.pcie_current_speed,
+        pcie_max_speed=best.pcie_max_speed,
     )
 
 
@@ -458,6 +522,10 @@ def scan_sysfs_drm(sys_drm: Path = Path("/sys/class/drm")) -> tuple[list[DrmCard
             vram = _read_int(dev / "mem_info_vram_total")
             vis_vram = _read_int(dev / "mem_info_vis_vram_total")
             boot_vga = _read_text(dev / "boot_vga") == "1"
+            cur_width = _parse_pcie_width(_read_text(dev / "current_link_width"))
+            max_width = _parse_pcie_width(_read_text(dev / "max_link_width"))
+            cur_speed = _clean_pcie_speed(_read_text(dev / "current_link_speed"))
+            max_speed = _clean_pcie_speed(_read_text(dev / "max_link_speed"))
             cards.append(
                 DrmCardInfo(
                     card_name=name,
@@ -466,6 +534,10 @@ def scan_sysfs_drm(sys_drm: Path = Path("/sys/class/drm")) -> tuple[list[DrmCard
                     vram_total_bytes=vram,
                     vis_vram_total_bytes=vis_vram,
                     boot_vga=boot_vga,
+                    pcie_current_width=cur_width,
+                    pcie_max_width=max_width,
+                    pcie_current_speed=cur_speed,
+                    pcie_max_speed=max_speed,
                 )
             )
         elif re.match(r"^card\d+-", name):
@@ -486,6 +558,8 @@ def build_hardware_profile(
     vulkaninfo_text: str = "",
     lspci_text: str = "",
     fallback_resolution: str = "",
+    ntsync_available: bool | None = None,
+    vm_max_map_count: int = 0,
 ) -> HardwareProfile:
     """Assemble a complete `HardwareProfile` from collected text and sysfs data."""
     vnames = parse_vulkaninfo_devices(vulkaninfo_text)
@@ -499,4 +573,6 @@ def build_hardware_profile(
         cpu=cpu,
         ram_mib=ram_mib,
         display_resolution=res,
+        ntsync_available=ntsync_available,
+        vm_max_map_count=vm_max_map_count,
     )

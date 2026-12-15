@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from datetime import datetime
 from pathlib import Path
 
 import gi
@@ -13,8 +14,10 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gtk
 
 from victory_launcher.core.commands import profile_dir_path
+from victory_launcher.core.crash_recovery import CrashDiagnosis
 from victory_launcher.core.readiness import ReadinessReport, StepStatus
 from victory_launcher.core.run_conf import RunConfDocument
+from victory_launcher.core.sessions import SessionHistorySummary, format_playtime
 from victory_launcher.core.updates import UpdateState, UpdateStatus
 from victory_launcher.core.version_control import (
     BranchCatalogState,
@@ -22,6 +25,7 @@ from victory_launcher.core.version_control import (
     VersionHistoryState,
     format_step_list,
 )
+from victory_launcher.ui.log_viewer import FilterableLogView
 from victory_launcher.ui.markup import esc, make_action_row
 from victory_launcher.ui.responsive import ResponsivePage
 
@@ -59,12 +63,16 @@ class DashboardPage(Gtk.Box):
         on_load_last_log: Callable[[], None],
         on_create_report: Callable[[], None],
         on_get_code: Callable[[], None],
+        on_add_to_steam: Callable[[], None],
+        on_quick_play_shortcut: Callable[[], None] | None = None,
+        on_recovery_action: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
         self._on_play = on_play
         self._on_stop = on_stop
         self._on_quick_step = on_quick_step
         self._on_switch_branch = on_switch_branch
+        self._on_recovery_action = on_recovery_action
         self._running = False
         self._active_task_label = ""
         self._readiness: ReadinessReport | None = None
@@ -119,6 +127,13 @@ class DashboardPage(Gtk.Box):
         self._get_code_btn.set_visible(False)
         self._get_code_btn.connect("clicked", lambda _b: on_get_code())
 
+        self._steam_btn = Gtk.Button(label="Add to Steam…")
+        self._steam_btn.set_tooltip_text("Add or update a Non-Steam Game shortcut in Steam")
+        self._steam_btn.add_css_class("pill")
+        self._steam_btn.set_visible(False)
+        self._steam_btn.connect("clicked", lambda _b: on_add_to_steam())
+
+        btn_box.append(self._steam_btn)
         btn_box.append(self._stale_btn)
         btn_box.append(self._get_code_btn)
         btn_box.append(self._play_btn)
@@ -134,6 +149,50 @@ class DashboardPage(Gtk.Box):
 
         hero_group.add(hero_card)
         self._page.add(hero_group)
+
+        # --- Inline Crash Recovery Card (revealed on unintended non-zero Play exit) ---
+        self._recovery_group = Adw.PreferencesGroup()
+        self._recovery_group.set_visible(False)
+        recovery_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        recovery_card.add_css_class("card")
+        recovery_card.add_css_class("recovery-card")
+
+        rec_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        rec_icon = Gtk.Image(icon_name="dialog-error-symbolic", pixel_size=28, valign=Gtk.Align.START)
+        rec_icon.add_css_class("recovery-icon")
+        rec_title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+        self._recovery_title = Gtk.Label(label="", xalign=0, wrap=True)
+        self._recovery_title.add_css_class("title-4")
+        self._recovery_title.add_css_class("recovery-title")
+        self._recovery_summary = Gtk.Label(label="", xalign=0, wrap=True)
+        self._recovery_summary.add_css_class("body")
+        rec_title_box.append(self._recovery_title)
+        rec_title_box.append(self._recovery_summary)
+
+        rec_dismiss = Gtk.Button(
+            icon_name="window-close-symbolic",
+            tooltip_text="Dismiss recovery notice",
+            valign=Gtk.Align.START,
+        )
+        rec_dismiss.add_css_class("flat")
+        rec_dismiss.add_css_class("circular")
+        rec_dismiss.connect("clicked", lambda _b: self.clear_crash_recovery())
+
+        rec_head.append(rec_icon)
+        rec_head.append(rec_title_box)
+        rec_head.append(rec_dismiss)
+        recovery_card.append(rec_head)
+
+        self._recovery_evidence = Gtk.Label(label="", xalign=0, wrap=True, selectable=True)
+        self._recovery_evidence.add_css_class("recovery-evidence")
+        self._recovery_evidence.set_visible(False)
+        recovery_card.append(self._recovery_evidence)
+
+        self._recovery_actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        recovery_card.append(self._recovery_actions_box)
+
+        self._recovery_group.add(recovery_card)
+        self._page.add(self._recovery_group)
 
         # --- Crash & Diagnostic Report (deliberately red so it is found when something broke) ---
         diag_group = Adw.PreferencesGroup()
@@ -198,6 +257,22 @@ class DashboardPage(Gtk.Box):
         self._open_profile_btn.connect("clicked", lambda _b: on_open_profile_dir())
         self._profile_dir_row.add_suffix(self._open_profile_btn)
         repo_group.add(self._profile_dir_row)
+
+        self._quick_play_row = make_action_row(
+            "Quick Play Desktop Shortcut",
+            "Create an application launcher shortcut that boots VIctory directly via --play",
+        )
+        self._quick_play_btn = Gtk.Button(label="Create Shortcut…", valign=Gtk.Align.CENTER)
+        self._quick_play_btn.set_tooltip_text(
+            "Add or remove a Play VIctory-xmem desktop launcher entry (~/.local/share/applications)"
+        )
+        self._quick_play_btn.set_sensitive(False)
+        self._quick_play_btn.connect(
+            "clicked",
+            lambda _b: on_quick_play_shortcut() if on_quick_play_shortcut is not None else None,
+        )
+        self._quick_play_row.add_suffix(self._quick_play_btn)
+        repo_group.add(self._quick_play_row)
 
         self._branch_row = make_action_row("Release Branch", "Checking available GitHub branches…")
         branch_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
@@ -286,46 +361,36 @@ class DashboardPage(Gtk.Box):
         self._readiness_rows: list[Gtk.Widget] = []
         self._page.add(self._readiness_group)
 
+        # --- Recent Play Sessions & Playtime ---
+        self._sessions_group = Adw.PreferencesGroup(
+            title=esc("Recent Play Sessions & Playtime"),
+            description=esc(
+                "Automatically indexed from local/run/play-*.log to track playtime, FPS trends, and regressions."
+            ),
+        )
+        self._playtime_pill = Gtk.Label(label="0m played", valign=Gtk.Align.CENTER)
+        self._playtime_pill.add_css_class("status-pill")
+        self._playtime_pill.add_css_class("pill-neutral")
+        self._sessions_group.set_header_suffix(self._playtime_pill)
+        self._sessions_group.set_visible(False)
+        self._session_rows: list[Gtk.Widget] = []
+        self._on_revert_commit_cb = on_revert_commit
+        self._page.add(self._sessions_group)
+
         # --- Live Output & Play Log ---
         log_group = Adw.PreferencesGroup(
             title=esc("Live Output & Log"),
-            description="Shows live output from Play, Shaders, Warm, Build, and Setup commands.",
+            description="Filter by Errors, Warnings, Game, or Build, search with Ctrl+F, or copy a redacted log.",
         )
         log_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         load_last_btn = Gtk.Button(label="Load last.log")
         load_last_btn.add_css_class("flat")
         load_last_btn.connect("clicked", lambda _b: on_load_last_log())
-        copy_btn = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copy Log")
-        copy_btn.add_css_class("flat")
-        copy_btn.connect("clicked", self._on_copy_log)
-        clear_btn = Gtk.Button(icon_name="edit-clear-symbolic", tooltip_text="Clear Log")
-        clear_btn.add_css_class("flat")
-        clear_btn.connect("clicked", lambda _b: self.clear_log())
         log_actions.append(load_last_btn)
-        log_actions.append(copy_btn)
-        log_actions.append(clear_btn)
         log_group.set_header_suffix(log_actions)
 
-        self._log_buffer = Gtk.TextBuffer()
-        self._log_view = Gtk.TextView(
-            buffer=self._log_buffer,
-            editable=False,
-            cursor_visible=False,
-            wrap_mode=Gtk.WrapMode.WORD_CHAR,
-            monospace=True,
-        )
-        self._log_view.add_css_class("log-view")
-
-        scroller = Gtk.ScrolledWindow(
-            min_content_height=220,
-            max_content_height=340,
-            vexpand=False,
-            hexpand=True,
-        )
-        scroller.add_css_class("log-frame")
-        scroller.set_child(self._log_view)
-        self._log_scroller = scroller
-        log_group.add(scroller)
+        self._log_viewer = FilterableLogView(min_height=220)
+        log_group.add(self._log_viewer)
         self._page.add(log_group)
 
     def _on_primary_clicked(self, _btn: Gtk.Button) -> None:
@@ -334,42 +399,114 @@ class DashboardPage(Gtk.Box):
         else:
             self._on_play(False)
 
-    def _on_copy_log(self, _btn: Gtk.Button) -> None:
-        start, end = self._log_buffer.get_bounds()
-        text = self._log_buffer.get_text(start, end, False)
-        display = Gdk.Display.get_default()
-        if display is not None:
-            display.get_clipboard().set(text)
+    def focus_log_search(self) -> None:
+        self._log_viewer.focus_search()
 
     def append_log(self, line: str) -> None:
-        end_iter = self._log_buffer.get_end_iter()
-        self._log_buffer.insert(end_iter, line)
-        # Keep buffer bounded (~4000 lines) so long warm logs stay snappy.
-        if self._log_buffer.get_line_count() > 4000:
-            cut_start = self._log_buffer.get_start_iter()
-            ok, cut_end = self._log_buffer.get_iter_at_line(1000)
-            if ok:
-                self._log_buffer.delete(cut_start, cut_end)
-        adj = self._log_scroller.get_vadjustment()
-        if adj is not None:
-            adj.set_value(adj.get_upper() - adj.get_page_size())
+        self._log_viewer.append_line(line)
+
+    def append_logs(self, lines: Sequence[str]) -> None:
+        self._log_viewer.append_lines(lines)
 
     def set_log_text(self, text: str) -> None:
-        self._log_buffer.set_text(text)
-        adj = self._log_scroller.get_vadjustment()
-        if adj is not None:
-            adj.set_value(adj.get_upper() - adj.get_page_size())
+        self._log_viewer.set_text(text)
 
     def clear_log(self) -> None:
-        self._log_buffer.set_text("")
+        self._log_viewer.clear()
 
     def set_report_busy(self, busy: bool) -> None:
         self._report_btn.set_sensitive(not busy)
         self._report_btn.set_label("Collecting…" if busy else "Create Diagnostic Report")
 
+    def update_steam_status(self, *, in_steam: bool, shortcut_name: str = "") -> None:
+        if in_steam:
+            self._steam_btn.set_label("Steam Shortcut…")
+            who = f" as {shortcut_name!r}" if shortcut_name else ""
+            self._steam_btn.set_tooltip_text(
+                f"Already in Steam{who} — click to update options, copy command, or remove"
+            )
+        else:
+            self._steam_btn.set_label("Add to Steam…")
+            self._steam_btn.set_tooltip_text("Add or update a Non-Steam Game shortcut in Steam")
+
     def get_log_text(self) -> str:
-        start, end = self._log_buffer.get_bounds()
-        return self._log_buffer.get_text(start, end, False)
+        return self._log_viewer.get_full_text()
+
+    def update_session_history(self, summary: SessionHistorySummary | None) -> None:
+        for old in self._session_rows:
+            self._sessions_group.remove(old)
+        self._session_rows.clear()
+        if summary is None or not summary.sessions:
+            self._sessions_group.set_visible(False)
+            return
+
+        self._sessions_group.set_visible(True)
+        self._playtime_pill.set_label(
+            f"{format_playtime(summary.total_playtime_s)} · {summary.total_sessions} session"
+            + ("" if summary.total_sessions == 1 else "s")
+        )
+
+        cmp = summary.latest_comparison
+        if cmp is not None:
+            sign = "+" if cmp.fps_delta >= 0 else ""
+            delta_txt = f"{sign}{cmp.fps_delta:.1f} fps vs previous session"
+            if cmp.changes:
+                detail = f"Changed since last session: {' · '.join(cmp.changes)}"
+            else:
+                detail = "No commit, Proton, upscaler, or mod changes detected between the last two sessions."
+            cmp_row = make_action_row(
+                f"Performance Regression Detected ({delta_txt})" if cmp.is_regression else f"Latest Session Trend ({delta_txt})",
+                detail,
+            )
+            pill = Gtk.Label(label=f"{sign}{cmp.fps_delta:.1f} fps", valign=Gtk.Align.CENTER)
+            pill.add_css_class("status-pill")
+            pill.add_css_class(
+                "pill-error" if cmp.is_regression else ("pill-ok" if cmp.fps_delta >= 1.0 else "pill-neutral")
+            )
+            cmp_row.add_suffix(pill)
+            if cmp.is_regression:
+                rb_btn = Gtk.Button(label="Revert 1 Commit", valign=Gtk.Align.CENTER)
+                rb_btn.connect("clicked", lambda _b: self._on_revert_commit_cb())
+                cmp_row.add_suffix(rb_btn)
+            self._sessions_group.add(cmp_row)
+            self._session_rows.append(cmp_row)
+
+        for sess in summary.sessions[:5]:
+            try:
+                when = datetime.fromtimestamp(sess.started_ts).strftime("%Y-%m-%d %H:%M")
+            except (OSError, OverflowError, ValueError):
+                when = sess.session_id
+            title = f"{when} · {format_playtime(sess.duration_s)}"
+            parts: list[str] = []
+            if sess.mean_fps > 0:
+                parts.append(f"{sess.mean_fps:.1f} fps avg")
+                if sess.low_1pct_fps > 0:
+                    parts.append(f"{sess.low_1pct_fps:.1f} 1% low")
+            else:
+                parts.append("Menu / short session")
+            if sess.hitches > 0:
+                parts.append(f"{sess.hitches} hitch" + ("" if sess.hitches == 1 else "es"))
+            if sess.git_commit:
+                parts.append(sess.git_commit)
+            if sess.proton_label:
+                parts.append(sess.proton_label)
+            if sess.upscaler:
+                parts.append(sess.upscaler)
+            if sess.mods_loaded:
+                parts.append(f"{len(sess.mods_loaded)} mod(s)")
+            row = make_action_row(title, " · ".join(parts))
+            if sess.crashed:
+                p = Gtk.Label(label="Crash", valign=Gtk.Align.CENTER)
+                p.add_css_class("status-pill")
+                p.add_css_class("pill-error")
+                row.add_suffix(p)
+            elif sess.mean_fps > 0:
+                p = Gtk.Label(label=f"{sess.mean_fps:.0f} fps", valign=Gtk.Align.CENTER)
+                p.add_css_class("status-pill")
+                p.add_css_class("pill-ok" if sess.mean_fps >= 30.0 else "pill-warning")
+                row.add_suffix(p)
+            self._sessions_group.add(row)
+            self._session_rows.append(row)
 
     def set_running_state(self, *, running: bool, label: str = "", active_scopes: list[str] | None = None) -> None:
         self._running = running
@@ -520,6 +657,7 @@ class DashboardPage(Gtk.Box):
         readiness: ReadinessReport | None,
     ) -> None:
         self._readiness = readiness
+        self._steam_btn.set_visible(repo is not None)
         self._repo_row.set_subtitle(str(repo) if repo else "Not configured — select your VIctory-xmem folder")
         if repo is None:
             self._profile_dir_row.set_subtitle("Repository not configured")
@@ -685,3 +823,53 @@ class DashboardPage(Gtk.Box):
         self._update_details_btn.set_visible(
             status.state in (UpdateState.UPDATE_AVAILABLE, UpdateState.LOCAL_AHEAD, UpdateState.UP_TO_DATE)
         )
+
+    def show_crash_recovery(self, diagnosis: CrashDiagnosis) -> None:
+        """Display the inline Crash Recovery Card with plain-English cause and 1-click fixes."""
+        self._recovery_title.set_label(diagnosis.title)
+        self._recovery_summary.set_label(diagnosis.summary)
+        if diagnosis.evidence:
+            self._recovery_evidence.set_label(diagnosis.evidence)
+            self._recovery_evidence.set_visible(True)
+        else:
+            self._recovery_evidence.set_visible(False)
+
+        while (child := self._recovery_actions_box.get_first_child()) is not None:
+            self._recovery_actions_box.remove(child)
+
+        for action in diagnosis.actions:
+            btn = Gtk.Button(label=action.label)
+            btn.add_css_class("pill")
+            if action.suggested:
+                btn.add_css_class("suggested-action")
+            elif action.destructive:
+                btn.add_css_class("destructive-action")
+            if action.tooltip:
+                btn.set_tooltip_text(action.tooltip)
+            aid = action.action_id
+            btn.connect(
+                "clicked",
+                lambda _b, action_id=aid: self._on_recovery_action(action_id)
+                if self._on_recovery_action is not None
+                else None,
+            )
+            self._recovery_actions_box.append(btn)
+
+        self._recovery_group.set_visible(True)
+
+    def clear_crash_recovery(self) -> None:
+        """Hide the inline Crash Recovery Card."""
+        self._recovery_group.set_visible(False)
+
+    def update_quick_play_shortcut_status(self, *, installed: bool, repo_ready: bool) -> None:
+        self._quick_play_btn.set_sensitive(repo_ready)
+        if installed:
+            self._quick_play_row.set_subtitle(
+                esc("Installed in ~/.local/share/applications — launches VIctory directly via --play")
+            )
+            self._quick_play_btn.set_label("Manage…")
+        else:
+            self._quick_play_row.set_subtitle(
+                esc("Add a Play VIctory-xmem entry to your desktop launcher (uses --play)")
+            )
+            self._quick_play_btn.set_label("Create Shortcut…")

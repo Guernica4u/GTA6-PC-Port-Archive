@@ -69,6 +69,11 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
                 icon-name: "application-x-addon-symbolic";
               }
 
+              Adw.SidebarItem saves_item {
+                title: "Saves";
+                icon-name: "document-save-symbolic";
+              }
+
               Adw.SidebarItem hotkeys_item {
                 title: "Hotkeys";
                 icon-name: "input-keyboard-symbolic";
@@ -195,6 +200,13 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
             }
 
             StackPage {
+              name: "saves";
+              child: Box saves_slot {
+                orientation: vertical;
+              };
+            }
+
+            StackPage {
               name: "hotkeys";
               child: Box hotkeys_slot {
                 orientation: vertical;
@@ -230,8 +242,11 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
 
 menu primary_menu {
   section {
+    item ("_Guided Setup & Runtimes…", "win.guided-setup")
     item ("_Select Repository Folder…", "win.choose-repo")
     item ("_Open Saves & Profile Folder", "win.open-profile-dir")
+    item ("_Add to Steam…", "win.add-to-steam")
+    item ("_Quick Play Desktop Shortcut…", "win.quick-play-shortcut")
     item ("_Check for Updates", "win.check-updates")
     item ("_Reload run.conf", "win.reload-conf")
   }

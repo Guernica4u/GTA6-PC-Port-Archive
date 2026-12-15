@@ -179,8 +179,10 @@ flatpak install --user xmemlauncher-x86_64.flatpak
 
 Installed that way, the launcher looks for your checkout in a few usual places, such as `~/VIctory-xmem` and
 `~/Git/VIctory-xmem`. If it finds none, Download VIctory xmem… on Play & Status clones one; if it picks the wrong
-one, set it with Change…. From a terminal
-it starts with `flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher` (add `--play` to boot straight into the game without opening the launcher window). The release has an x86_64 bundle only.
+one, set it with Change…. You can also add the game as a Non-Steam Game directly from **Add to Steam…** on Play &
+Status (supporting Native, Flatpak, and Snap Steam installs). From a terminal it starts with
+`flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher` (add `--play` to boot straight into the game without
+opening the launcher window, or `--stop` to stop an active session). The release has an x86_64 bundle only.
 
 ### Without the launcher
 
@@ -689,6 +691,9 @@ Contributors have also shared 6-minute (`330 s`) `downtown` runs across other RD
 | `MUTE=1` | No sound |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0; `run.sh` then sets `VICTORY_LSFG_V1_BRIDGE=1`, which gives the game's Vulkan device the surface and swap chain extensions that version looks for). Off by default |
 | `VICTORY_MENU=0` | No settings menu on `F1`. Its rows, descriptions and defaults come from `run.conf.default`; it edits `run.conf`. In it, `F10` saves and restarts the game |
+| `VICTORY_QAM=1` | In-game Quick Access Menu (`F11`, `Ctrl+2`, or controller `LB+RB+View` / `Guide+A` / Deck `…`; `0` disables). Suppresses keyboard, mouse, and controller input while open and pairs with host `overlay_ipc.py` for PipeWire/MPRIS audio, atomic save backups, Mod Hub, and MangoApp; classic `F1` remains intact |
+| `VICTORY_QAM_KEY=F11` | Keyboard hotkey for the Quick Access Menu (`F11`, `F6`, `F7`, `F8`, `F9`, or `HOME`; `Ctrl+2` always toggles too) |
+| `VICTORY_OVERLAY_STYLE=pc` | Visual style for all in-game overlays (`pc` monospace tactical HUD, or `console` for Pindu-launcher Lobby dark glass drawers with Adwaita Sans, 3×2 Quick tiles, and controller glyphs; switches live in QAM Quick or F1 without restarting) |
 | `VICTORY_PANEL=full` | The performance panel: `full`, `compact`, `fps` or `off` (`F3` hides it, `Shift+F3` steps through modes, `F3+Arrows` moves corner, `F3+ +/-/0` resizes, `F3+R` resets rolling lows/hitches) |
 | `VICTORY_PANEL_LOCATION=topleft` | Performance panel startup location: `topleft`, `topright`, `bottomleft`, `bottomright`. Shorthand `tl`,`tr`,`bl`,`br` also accepted |
 | `VICTORY_LOG=info` | Log level: `info`, `warn`, `error`, `off` |

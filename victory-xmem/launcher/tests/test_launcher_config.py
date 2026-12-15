@@ -27,6 +27,12 @@ class LauncherConfigTests(unittest.TestCase):
             cfg.distrobox_name = "development"
             cfg.use_distrobox_for_build = True
             cfg.nix_shell_file = "dev shell/shell.nix"
+            cfg.use_gamemode = True
+            cfg.use_mangohud = True
+            cfg.minimize_while_playing = True
+            cfg.auto_backup_saves_on_play = True
+            cfg.save_sync_dir = "/tmp/sync-saves"
+            cfg.onboarding_completed = True
             cfg.save(cfg_file)
 
             reloaded = LauncherConfig.load(cfg_file)
@@ -37,6 +43,12 @@ class LauncherConfigTests(unittest.TestCase):
             self.assertEqual(reloaded.distrobox_name, "development")
             self.assertTrue(reloaded.use_distrobox_for_build)
             self.assertEqual(reloaded.nix_shell_file, "dev shell/shell.nix")
+            self.assertTrue(reloaded.use_gamemode)
+            self.assertTrue(reloaded.use_mangohud)
+            self.assertTrue(reloaded.minimize_while_playing)
+            self.assertTrue(reloaded.auto_backup_saves_on_play)
+            self.assertEqual(reloaded.save_sync_dir, "/tmp/sync-saves")
+            self.assertTrue(reloaded.onboarding_completed)
             self.assertEqual(reloaded.extra.get("future_field"), [1, 2, 3])
 
     def test_legacy_launcher_json_defaults_recommendation_revisions_to_zero(self) -> None:

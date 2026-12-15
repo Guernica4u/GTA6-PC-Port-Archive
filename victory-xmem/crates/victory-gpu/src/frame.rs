@@ -33,8 +33,12 @@ const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 
 /// `VICTORY_FRAME_INTERVAL_MS`: the interval asked for in place of the
-/// title's (zero: no wait). Read once.
+/// title's (zero: no wait). Consults the live QAM override first so the player
+/// can adjust the frame rate cap in-game without restarting.
 fn asked() -> Option<Duration> {
+    if let Some(live) = victory_core::qam::live_frame_interval() {
+        return Some(live);
+    }
     static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         // Unset: the title's interval, as this switch's documentation says.

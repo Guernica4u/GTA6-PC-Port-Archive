@@ -220,6 +220,7 @@ class BenchmarkConfig:
     minutes: int = 6
     ground_wait_s: int = 60
     use_gamescope: bool = False
+    allow_mods: bool = False
 
     def to_mapping(self) -> dict[str, object]:
         return {
@@ -229,6 +230,7 @@ class BenchmarkConfig:
             "minutes": self.minutes,
             "ground_wait_s": self.ground_wait_s,
             "use_gamescope": self.use_gamescope,
+            "allow_mods": self.allow_mods,
         }
 
     @classmethod
@@ -261,6 +263,12 @@ class BenchmarkConfig:
         ground_wait = max(60, min(300, ground_wait))
         rt_val = raw.get("ray_tracing", True)
         ray_tracing = bool(rt_val) if isinstance(rt_val, bool) else str(rt_val).lower() not in {"0", "false", "off"}
+        allow_mods_val = raw.get("allow_mods", False)
+        allow_mods = (
+            bool(allow_mods_val)
+            if isinstance(allow_mods_val, bool)
+            else str(allow_mods_val).lower() in {"1", "true", "on", "yes"}
+        )
         return cls(
             profile=profile,
             ray_tracing=ray_tracing,
@@ -268,6 +276,7 @@ class BenchmarkConfig:
             minutes=minutes,
             ground_wait_s=ground_wait,
             use_gamescope=bool(raw.get("use_gamescope", False)),
+            allow_mods=allow_mods,
         )
 
 
@@ -423,6 +432,9 @@ def build_benchmark_command(
     # PortWatch 4K is the default when neither BENCH_USE_CONF nor BENCH_PROFILE=buildwatch is set.
     if cfg.ground_wait_s > 60:
         extra["VICTORY_BENCH_GROUND_WAIT"] = str(min(300, cfg.ground_wait_s))
+    # Community mods ride script hooks and can contaminate benchmark timing or crash route flights.
+    if not cfg.allow_mods:
+        extra["VICTORY_NO_MODS"] = "1"
 
     return run_script_command(
         repo,

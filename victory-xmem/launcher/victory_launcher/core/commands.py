@@ -179,6 +179,34 @@ def wrap_distrobox(
     return tuple(argv)
 
 
+def build_play_wrapper(
+    gamescope_argv: Sequence[str] = (),
+    *,
+    use_gamemode: bool = False,
+    use_mangohud: bool = False,
+    gamescope_has_mangoapp: bool = False,
+) -> list[str]:
+    """Compose `gamemoderun`, `gamescope ... --`, and `mangohud` in the right Linux order.
+
+    - `gamemoderun` wraps the entire launch tree (outermost).
+    - When Gamescope is enabled, `mangohud` sits after Gamescope's `--` separator
+      unless Gamescope already uses `--mangoapp` (preventing double overlays).
+    - When Gamescope is off, `mangohud` wraps `./run.sh play` directly.
+    """
+    out: list[str] = []
+    if use_gamemode:
+        out.append("gamemoderun")
+    gs = list(gamescope_argv)
+    has_mangoapp = gamescope_has_mangoapp or ("--mangoapp" in gs)
+    if gs:
+        out.extend(gs)
+        if use_mangohud and not has_mangoapp:
+            out.append("mangohud")
+    elif use_mangohud:
+        out.append("mangohud")
+    return out
+
+
 def run_script_command(
     repo: Path,
     mode: str,

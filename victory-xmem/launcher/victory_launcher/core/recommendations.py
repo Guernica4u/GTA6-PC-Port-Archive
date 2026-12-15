@@ -11,7 +11,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from victory_launcher.core.hardware import GpuArch, GpuInfo, GpuVendor, HardwareProfile, RebarStatus
+from victory_launcher.core.hardware import (
+    MIN_RECOMMENDED_MAP_COUNT,
+    GpuArch,
+    GpuInfo,
+    GpuVendor,
+    HardwareProfile,
+    RebarStatus,
+)
 from victory_launcher.core.run_conf import RunConfDocument
 
 # Increment when hardware recommendations add important stability/VRAM fixes so
@@ -409,6 +416,46 @@ def generate_recommendations(
                 detail=(
                     f"Only {gpu.vis_vram_mib} MiB of {gpu.vram_mib} MiB VRAM is CPU-visible. "
                     "Enable 'Resizable BAR' / 'Above 4G Decoding' in your motherboard BIOS for much higher FPS."
+                ),
+            )
+        )
+
+    if gpu.pcie_width_throttled:
+        advisories.append(
+            HardwareAdvisory(
+                severity="warning",
+                title=f"GPU running at PCIe x{gpu.pcie_current_width} (capable of x{gpu.pcie_max_width})",
+                detail=(
+                    f"Your {gpu.model} negotiated x{gpu.pcie_current_width} PCIe lanes instead of x{gpu.pcie_max_width}. "
+                    "VIctory-xmem streams unified memory pages continuously across PCIe, so reduced lane width can "
+                    "cause hitching or lower FPS. Check that the card is seated in the primary x16 slot and no BIOS "
+                    "bifurcation or M.2 sharing is cutting lanes."
+                ),
+            )
+        )
+
+    if 0 < profile.vm_max_map_count < MIN_RECOMMENDED_MAP_COUNT:
+        advisories.append(
+            HardwareAdvisory(
+                severity="warning",
+                title=f"Low vm.max_map_count ({profile.vm_max_map_count:,})",
+                detail=(
+                    f"Linux allows {profile.vm_max_map_count:,} memory mappings per process, which is below the "
+                    f"recommended {MIN_RECOMMENDED_MAP_COUNT:,} for Wine/Proton unified memory workloads and can "
+                    "cause out-of-memory crashes. Raise it with: sudo sysctl -w vm.max_map_count=1048576 "
+                    "(or persist via /etc/sysctl.d/99-victory-max-map-count.conf)."
+                ),
+            )
+        )
+
+    if profile.ntsync_available is False:
+        advisories.append(
+            HardwareAdvisory(
+                severity="info",
+                title="Linux NTSYNC (/dev/ntsync) not detected",
+                detail=(
+                    "Proton will fall back to fsync/esync, which works fine. On Linux 6.14+, enabling the ntsync "
+                    "kernel module (sudo modprobe ntsync) reduces Wine synchronization overhead."
                 ),
             )
         )

@@ -110,6 +110,30 @@
   color: var(--error-color);
 }
 
+/* Inline crash recovery card shown on Play & Status after an unintended non-zero exit. */
+.recovery-card {
+  padding: 16px 18px;
+  background-color: color-mix(in srgb, var(--error-bg-color) 16%, var(--card-bg-color));
+  border: 1px solid color-mix(in srgb, var(--error-bg-color) 50%, transparent);
+}
+
+.recovery-card .recovery-icon {
+  color: var(--error-color);
+}
+
+.recovery-card .recovery-title {
+  color: var(--error-color);
+}
+
+.recovery-evidence {
+  font-family: monospace;
+  font-size: 0.85em;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background-color: color-mix(in srgb, var(--view-bg-color) 75%, transparent);
+  border: 1px solid var(--border-color);
+}
+
 .command-preview {
   font-size: 0.9em;
   padding: 2px 0;

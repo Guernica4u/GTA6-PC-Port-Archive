@@ -4,7 +4,7 @@ Inspects a VIctory-xmem checkout completely read-only during `inspect_readiness(
 both normal startup/refresh AND after a git pull or one-commit revert the launcher knows
 precisely which setup/build/cache steps need to run again:
 - `sdk` (`deps/msvc/VC`, `XWIN` pin)
-- `dlls` (`deps/dxc/dxil.dll`, `deps/dxgi.dll`, `deps/d3d11.dll`, `deps/d3dcompiler_47.dll` SHA-256)
+- `dlls` (`deps/dxc/dxil.dll`, `deps/dxgi.dll`, `deps/d3d11.dll`, `deps/d3d10core.dll`, `deps/d3dcompiler_47.dll` SHA-256)
 - `mesa` (`deps/mesa-inst` ICD + `libvulkan_radeon.so`, `deps/mesa/.git/um-stamp` vs
   `MESA` + `patches/mesa*.patch`, and `RADV_BUILD_ID` vs `intro-buildoptions.json`)
 - `vkd3d` (`deps/vkd3d/.git/um-stamp` vs `VKD3D` + `patches/vkd3d*.patch`, installed DLLs)
@@ -1220,12 +1220,13 @@ def inspect_readiness(
         sdk_stale = True
         sdk_reason = "Windows SDK pin (XWIN) changed on this commit — run ./setup.sh sdk."
 
-    # --- 2. Core DLLs staleness (`dxc`, `dxgi`, `d3d11`, `d3dcompiler_47`) ---
+    # --- 2. Core DLLs staleness (`dxc`, `dxgi`, `d3d11`, `d3d10core`, `d3dcompiler_47`) ---
     dlls_stale = False
     dlls_reason = ""
     if pins.has_setup_sh:
         dxgi_dep = deps / "dxgi.dll"
         d3d11_dep = deps / "d3d11.dll"
+        d3d10core_dep = deps / "d3d10core.dll"
         d3dcomp_dep = deps / "d3dcompiler_47.dll"
         if dxc_exists and not dxgi_dep.is_file():
             dlls_stale = True
@@ -1233,6 +1234,9 @@ def inspect_readiness(
         elif dxc_exists and not d3d11_dep.is_file():
             dlls_stale = True
             dlls_reason = "deps/d3d11.dll is missing — run ./setup.sh dlls."
+        elif dxc_exists and not d3d10core_dep.is_file():
+            dlls_stale = True
+            dlls_reason = "deps/d3d10core.dll is missing — run ./setup.sh dlls."
         elif dxc_exists and not d3dcomp_dep.is_file():
             dlls_stale = True
             dlls_reason = "deps/d3dcompiler_47.dll is missing — run ./setup.sh dlls."
@@ -1331,6 +1335,7 @@ def inspect_readiness(
         for dep_path, sys_name in (
             (deps / "dxgi.dll", "dxgi.dll"),
             (deps / "d3d11.dll", "d3d11.dll"),
+            (deps / "d3d10core.dll", "d3d10core.dll"),
             (deps / "d3dcompiler_47.dll", "d3dcompiler_47.dll"),
             (fsr4_driver, "amdxcffx64.dll"),
         ):

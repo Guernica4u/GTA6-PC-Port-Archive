@@ -669,3 +669,23 @@ VICTORY_PRESENT_TIMING=
 # choices: full|compact|fps|off
 # label: Performance panel (F3)
 VICTORY_PANEL=full
+
+# In-game Quick Access Menu (F11, Ctrl+2, or controller LB+RB+View; 0 turns it
+# off; classic F1 settings menu remains available either way).
+# choices: 1|0
+# label: Quick Access Menu (QAM)
+VICTORY_QAM=1
+
+# Keyboard toggle key for the Quick Access Menu (Ctrl+2 always works too).
+# choices: F11|F6|F7|F8|F9|HOME
+# label: QAM toggle key
+VICTORY_QAM_KEY=F11
+
+# Visual style for all in-game overlays (QAM, F1 menu, and F3 diagnostics HUD;
+# changes apply live without restarting). pc: compact monospace tactical HUD
+# with dark obsidian glass and red/orange accents; console: Pindu-launcher Lobby
+# style with full-height dark glass drawers, Adwaita Sans typography, expanding
+# pill tabs, 3x2 Quick tiles, soft boxed lists, and crisp white focus rings.
+# choices: pc|console
+# label: Overlay style
+VICTORY_OVERLAY_STYLE=pc

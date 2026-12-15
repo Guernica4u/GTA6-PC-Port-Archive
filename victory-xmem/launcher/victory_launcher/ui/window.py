@@ -37,15 +37,25 @@ from victory_launcher.core.benchmark import (
 from victory_launcher.core.cache_status import CacheReport, format_bytes, inspect_cache, prune_old_pipeline_caches
 from victory_launcher.core.commands import (
     HostCommand,
+    build_play_wrapper,
     build_script_command,
     command_uses_wine_scope,
     git_command,
-    mod_install_command,
-    mod_uninstall_command,
     profile_dir_path,
     run_script_command,
     setup_script_command,
     wrap_nix_shell,
+)
+from victory_launcher.core.crash_recovery import (
+    CrashDiagnosis,
+    diagnose_play_exit,
+    latest_play_log_tail,
+)
+from victory_launcher.core.desktop_shortcut import (
+    install_quick_play_shortcut,
+    quick_play_desktop_path,
+    quick_play_shortcut_installed,
+    remove_quick_play_shortcut,
 )
 from victory_launcher.core.diagnostics import (
     FLUXER_NOTE,
@@ -78,17 +88,21 @@ from victory_launcher.core.install import (
     read_checkout_launcher_version,
     reinstall_launcher_command,
 )
+from victory_launcher.core.keybinds import LOCAL_NATIVE_KEYS_REL, load_keybinds
 from victory_launcher.core.launcher_config import (
     LauncherConfig,
     detect_repo_candidates,
     validate_repo_dir,
 )
+from victory_launcher.core.log_filter import LogLineBatcher
+from victory_launcher.core.mod_profiles import ModProfile, list_mod_profiles
 from victory_launcher.core.mods import (
     InstalledModRecord,
+    LocalModRecord,
     ModsCatalog,
     load_mods_catalog,
-    mods_dir_path,
     scan_installed_mods,
+    scan_local_mods,
 )
 from victory_launcher.core.readiness import (
     ReadinessReport,
@@ -108,6 +122,21 @@ from victory_launcher.core.recommendations import (
     series_s_output_exceeds_cap,
 )
 from victory_launcher.core.run_conf import RunConfDocument
+from victory_launcher.core.sessions import (
+    SessionHistorySummary,
+    latest_play_log_stem,
+    record_session_metadata,
+    scan_play_sessions,
+)
+from victory_launcher.core.steam import (
+    SteamAccount,
+    SteamShortcutSpec,
+    compute_shortcut_appid,
+    discover_steam_accounts,
+    grid_icon_host_path,
+    remove_steam_shortcut,
+    upsert_steam_shortcut,
+)
 from victory_launcher.core.updates import (
     UpdateState,
     UpdateStatus,
@@ -132,8 +161,11 @@ from victory_launcher.ui.dashboard_page import DashboardPage
 from victory_launcher.ui.gamescope_page import GamescopePage
 from victory_launcher.ui.hardware_page import HardwarePage
 from victory_launcher.ui.hotkeys_page import HotkeysPage
-from victory_launcher.ui.mods_page import ModsPage
+from victory_launcher.ui.keybinds_dialog import KeybindsDialog
+from victory_launcher.ui.mod_controller import ModController
+from victory_launcher.ui.onboarding_dialog import OnboardingDialog
 from victory_launcher.ui.prepare_page import PreparePage
+from victory_launcher.ui.saves_controller import SavesController
 from victory_launcher.ui.settings_page import SettingsPage
 
 log = logging.getLogger(__name__)
@@ -155,6 +187,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     settings_item: Adw.SidebarItem = Gtk.Template.Child()
     gamescope_item: Adw.SidebarItem = Gtk.Template.Child()
     mods_item: Adw.SidebarItem = Gtk.Template.Child()
+    saves_item: Adw.SidebarItem = Gtk.Template.Child()
     hotkeys_item: Adw.SidebarItem = Gtk.Template.Child()
     prepare_item: Adw.SidebarItem = Gtk.Template.Child()
     cache_item: Adw.SidebarItem = Gtk.Template.Child()
@@ -172,14 +205,22 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     settings_slot: Gtk.Box = Gtk.Template.Child()
     gamescope_slot: Gtk.Box = Gtk.Template.Child()
     mods_slot: Gtk.Box = Gtk.Template.Child()
+    saves_slot: Gtk.Box = Gtk.Template.Child()
     hotkeys_slot: Gtk.Box = Gtk.Template.Child()
     prepare_slot: Gtk.Box = Gtk.Template.Child()
     cache_slot: Gtk.Box = Gtk.Template.Child()
     hardware_slot: Gtk.Box = Gtk.Template.Child()
 
-    def __init__(self, *, application: Adw.Application, state: Gio.Settings | None) -> None:
+    def __init__(
+        self,
+        *,
+        application: Adw.Application,
+        state: Gio.Settings | None,
+        initial_repo: str = "",
+    ) -> None:
         super().__init__(application=application)
         self._state = state
+        self._initial_repo = initial_repo.strip()
         self._cfg = LauncherConfig.load()
         self._previous_launcher_version: str = self._cfg.last_launcher_version
         self._had_existing_config: bool = bool(
@@ -204,17 +245,24 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._remote_branch_heads: dict[str, dict[str, str]] = {}
         self._distroboxes: list[str] = []
         self._gamescope_installed: bool | None = None
+        self._gamemode_installed: bool | None = None
+        self._mangohud_installed: bool | None = None
+        self._inhibit_cookie: int = 0
+        self._minimized_for_play: bool = False
+        self._onboarding_prompted: bool = False
+        self._play_session_meta: dict[str, object] = {}
         self._host_os_text = ""
         self._host_immutable = False
         self._missing_programs: tuple[list[str], list[str]] = ([], [])
         self._task_install_first: list[str] = []
+        self._task_output_tail: list[str] = []
+        self._user_stopped_task: bool = False
+        self._last_play_safe_mode: bool = False
         self._outdated_modules: dict[str, str] = {}
         self._checkout_launcher_version = ""
 
         self._active_task: host.StreamingTask | None = None
-        self._mod_task: host.StreamingTask | None = None
-        self._mods_catalog: ModsCatalog = load_mods_catalog(None)
-        self._installed_mods: dict[str, InstalledModRecord] = {}
+        self._task_log_batcher: LogLineBatcher | None = None
         self._hotkey_report: HotkeyReport | None = None
         self._hotkeys_badge: Gtk.Label = Gtk.Label(valign=Gtk.Align.CENTER, visible=False)
         self._hotkeys_badge.add_css_class("sidebar-conflict-badge")
@@ -252,6 +300,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             "settings": self.settings_item,
             "gamescope": self.gamescope_item,
             "mods": self.mods_item,
+            "saves": self.saves_item,
             "hotkeys": self.hotkeys_item,
             "prepare": self.prepare_item,
             "cache": self.cache_item,
@@ -263,6 +312,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             "settings": "Game Settings",
             "gamescope": "Gamescope",
             "mods": "Mods",
+            "saves": "Saves",
             "hotkeys": "Hotkeys",
             "prepare": "Prepare & Build",
             "cache": "Shader & Pipeline Cache",
@@ -289,6 +339,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_load_last_log=self._load_latest_play_log,
             on_create_report=self.create_diagnostic_report,
             on_get_code=self.prompt_clone_repo,
+            on_add_to_steam=self.open_steam_shortcut_dialog,
+            on_quick_play_shortcut=self.open_quick_play_shortcut_dialog,
+            on_recovery_action=self._handle_recovery_action,
         )
         self._benchmark = BenchmarkPage(
             on_start_benchmark=self.start_benchmark,
@@ -303,6 +356,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._settings = SettingsPage(
             on_save=self._save_run_conf_edits,
             on_reload=self._reload_run_conf_from_disk,
+            on_edit_keybinds=self.open_keybinds_dialog,
         )
         self._prepare = PreparePage(
             on_run_step=self._run_prepare_step,
@@ -314,27 +368,25 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_nix_shell_changed=self._on_nix_shell_changed,
         )
         self._prepare.set_nix_shell(self._cfg.nix_shell_file)
-        self._gamescope = GamescopePage(on_changed=self._on_gamescope_changed)
-        self._gamescope.load_options(GamescopeOptions.from_mapping(self._cfg.gamescope))
-        self._mods = ModsPage(
-            on_install_mod=self._install_mod,
-            on_uninstall_mod=self._uninstall_mod,
-            on_cancel_task=self._cancel_mod_task,
-            on_open_mods_dir=self.open_mods_dir,
-            on_open_game_settings=lambda: self.select_section("settings"),
-            on_open_hotkeys=lambda: self.select_section("hotkeys"),
-            on_choose_game_dir=self.prompt_choose_game_dir,
-            on_refresh=self.refresh_all,
-            on_toggle_bypass=self._set_mods_bypass,
-            on_toast=self.toast,
+        self._gamescope = GamescopePage(
+            on_changed=self._on_gamescope_changed,
+            on_launch_prefs_changed=self._on_launch_prefs_changed,
         )
-        self._mods.update_state(None, self._mods_catalog, {})
+        self._gamescope.load_options(GamescopeOptions.from_mapping(self._cfg.gamescope))
+        self._gamescope.load_launch_prefs(
+            use_gamemode=self._cfg.use_gamemode,
+            use_mangohud=self._cfg.use_mangohud,
+            minimize_while_playing=self._cfg.minimize_while_playing,
+        )
+        self._mod_ctrl = ModController(self)
+        self._mods = self._mod_ctrl.page
+        self._saves_ctrl = SavesController(self)
         self._hotkeys = HotkeysPage(
             on_rescan=lambda: self._refresh_hotkeys(notify=True),
             on_rebind=self._rebind_hotkey,
             on_disable_switch=self._disable_hotkey_switch,
             on_open_path=self._open_host_path,
-            on_open_mods_dir=self.open_mods_dir,
+            on_open_mods_dir=self._mod_ctrl.open_mods_dir,
             on_open_settings=lambda: self.select_section("settings"),
             on_preview_toggled=lambda _enabled: self._refresh_hotkeys(notify=False),
             on_ignore_conflict=self._ignore_hotkey_conflict,
@@ -359,6 +411,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.settings_slot.append(self._settings)
         self.gamescope_slot.append(self._gamescope)
         self.mods_slot.append(self._mods)
+        self.saves_slot.append(self._saves_ctrl.page)
         self.hotkeys_slot.append(self._hotkeys)
         self.prepare_slot.append(self._prepare)
         self.cache_slot.append(self._cache)
@@ -401,21 +454,54 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         )
 
     def _on_close_request(self, _win: Gtk.Window) -> bool:
+        self._task_log_batcher = None
+        self._release_idle_inhibit()
+        self._mod_ctrl.stop_spotify_bridge()
         for src in self._timers:
             GLib.source_remove(src)
         self._timers.clear()
         return False
 
+    def _acquire_idle_inhibit(self, reason: str) -> None:
+        if self._inhibit_cookie:
+            return
+        app = self.get_application()
+        if app is None:
+            return
+        try:
+            self._inhibit_cookie = int(app.inhibit(self, Gtk.ApplicationInhibitFlags.IDLE, reason))
+        except Exception:  # noqa: BLE001
+            log.debug("Could not acquire desktop idle inhibit", exc_info=True)
+            self._inhibit_cookie = 0
+
+    def _release_idle_inhibit(self) -> None:
+        cookie = self._inhibit_cookie
+        self._inhibit_cookie = 0
+        if not cookie:
+            return
+        app = self.get_application()
+        if app is None:
+            return
+        try:
+            app.uninhibit(cookie)
+        except Exception:  # noqa: BLE001
+            log.debug("Could not release desktop idle inhibit", exc_info=True)
+
     def _add_window_actions(self) -> None:
         actions = [
             ("refresh", lambda: self.refresh_all()),
+            ("guided-setup", self.open_guided_setup),
             ("choose-repo", self.prompt_choose_repo),
             ("open-profile-dir", self.open_profile_dir),
+            ("add-to-steam", self.open_steam_shortcut_dialog),
+            ("quick-play-shortcut", self.open_quick_play_shortcut_dialog),
             ("check-updates", lambda: self.trigger_update_check(silent_if_ok=False)),
             ("reload-conf", self._reload_run_conf_from_disk),
             ("toggle-play", self._toggle_play_action),
             ("open-benchmarks", lambda: self.select_section("benchmark")),
             ("open-mods", lambda: self.select_section("mods")),
+            ("open-saves", lambda: self.select_section("saves")),
+            ("undo-save-swap", self._saves_ctrl.undo_last_swap),
             ("open-hotkeys", lambda: self.select_section("hotkeys")),
             ("save-settings", self._save_settings_shortcut),
             ("search-settings", self._search_settings_shortcut),
@@ -442,11 +528,26 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if visible == "mods":
             self._mods.focus_search()
             return
+        if visible == "dashboard":
+            self._dashboard.focus_log_search()
+            return
+        if visible == "prepare":
+            self._prepare.focus_log_search()
+            return
         if visible == "hotkeys":
             self._hotkeys.focus_search()
             return
         self.select_section("settings")
         self._settings.focus_search()
+
+    def open_guided_setup(self) -> None:
+        def _mark_done() -> None:
+            if not self._cfg.onboarding_completed:
+                self._cfg.onboarding_completed = True
+                self._cfg.save()
+
+        dlg = OnboardingDialog(self, on_completed=_mark_done)
+        dlg.present(self)
 
     def toast(self, message: str, *, button_label: str = "", action_name: str = "") -> None:
         toast = Adw.Toast(title=message)
@@ -495,6 +596,11 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     # --- Repo Resolution & Loading ---
 
     def _resolve_initial_repo(self) -> None:
+        if self._initial_repo:
+            ok, _ = validate_repo_dir(self._initial_repo)
+            if ok:
+                self._repo = Path(self._initial_repo).expanduser().resolve()
+                return
         if self._cfg.repo_path:
             ok, _ = validate_repo_dir(self._cfg.repo_path)
             if ok:
@@ -577,17 +683,24 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self._dashboard.update_repo_and_readiness(None, None, None)
             self._dashboard.update_version_history(None)
             self._dashboard.update_branch_catalog(None)
+            self._dashboard.update_session_history(None)
+            self._dashboard.update_quick_play_shortcut_status(
+                installed=quick_play_shortcut_installed(),
+                repo_ready=False,
+            )
             self._prepare.update_readiness(None)
             self._cache.update_status(None, None)
             self._benchmark.set_runs([])
             self._bench_routes = DEFAULT_ROUTE_CHOICES
-            self._mods_catalog = load_mods_catalog(None)
-            self._installed_mods = {}
-            self._mods.update_state(None, self._mods_catalog, {})
+            self._mod_ctrl.clear_no_repo()
+            self._saves_ctrl.clear_no_repo()
             self._hotkey_report = None
             self._hotkeys.update_report(None, None)
             self._update_hotkeys_sidebar_badge(None)
             self._sync_benchmark_context()
+            if not self._cfg.onboarding_completed and not self._onboarding_prompted:
+                self._onboarding_prompted = True
+                GLib.idle_add(self._auto_open_guided_setup)
             return
 
         repo = self._repo
@@ -631,6 +744,10 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             scopes = host.query_active_scopes()
             mods_catalog = load_mods_catalog(repo)
             installed_mods = scan_installed_mods(repo, game_dir=game_dir)
+            local_mods = scan_local_mods(repo, installed_mods, mods_catalog)
+            mod_profiles = list_mod_profiles(repo)
+            steam_accounts = discover_steam_accounts(repo=repo)
+            session_history = scan_play_sessions(repo)
             bench_routes = discover_benchmark_routes(repo)
             GLib.idle_add(
                 self._apply_refresh_results,
@@ -643,11 +760,19 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 scopes,
                 mods_catalog,
                 installed_mods,
+                local_mods,
+                mod_profiles,
                 game_dir_ok,
+                steam_accounts,
+                session_history,
                 bench_routes,
             )
 
         threading.Thread(target=_worker, name="refresh-status", daemon=True).start()
+
+    def _auto_open_guided_setup(self) -> bool:
+        self.open_guided_setup()
+        return GLib.SOURCE_REMOVE
 
     def _apply_refresh_results(
         self,
@@ -660,8 +785,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         scopes: list[str],
         mods_catalog: ModsCatalog,
         installed_mods: dict[str, InstalledModRecord],
+        local_mods: list[LocalModRecord],
+        mod_profiles: list[ModProfile],
         game_dir_ok: bool,
-        bench_routes: tuple[tuple[str, str, str], ...],
+        steam_accounts: list[SteamAccount] | None = None,
+        session_history: SessionHistorySummary | None = None,
+        bench_routes: tuple[tuple[str, str, str], ...] = DEFAULT_ROUTE_CHOICES,
     ) -> bool:
         if self._repo != repo:
             return GLib.SOURCE_REMOVE
@@ -671,8 +800,6 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._version_history = history
         self._branch_catalog = catalog
         self._external_scopes = scopes
-        self._mods_catalog = mods_catalog
-        self._installed_mods = installed_mods
         self._bench_routes = bench_routes
 
         # If the user returned to a named branch (here or from a terminal), clear saved rollback origin.
@@ -683,6 +810,15 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._dashboard.update_repo_and_readiness(repo, self._doc, readiness)
         self._dashboard.update_version_history(history)
         self._dashboard.update_branch_catalog(catalog)
+        self._dashboard.update_session_history(session_history)
+        self._apply_steam_status(steam_accounts or [])
+        if not game_dir_ok and not self._cfg.onboarding_completed and not self._onboarding_prompted:
+            self._onboarding_prompted = True
+            GLib.idle_add(self._auto_open_guided_setup)
+        self._dashboard.update_quick_play_shortcut_status(
+            installed=quick_play_shortcut_installed(),
+            repo_ready=True,
+        )
         self._prepare.update_readiness(readiness)
         if self._doc is not None:
             output, _ = self._doc.effective_value("VICTORY_OUTPUT")
@@ -691,16 +827,19 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._cache.update_status(readiness.binary, cache)
         no_mods_val, _ = self._doc.effective_value("VICTORY_NO_MODS") if self._doc else ("", "")
         mods_bypassed = (no_mods_val or "").strip().lower() in ("1", "true", "yes", "on")
-        self._mods.update_state(
+        self._mod_ctrl.apply_refresh(
             repo,
             mods_catalog,
             installed_mods,
+            local_mods,
+            mod_profiles,
             mods_bypassed=mods_bypassed,
             game_dir_valid=game_dir_ok,
         )
         self._refresh_hotkeys(notify=False)
         self._sync_benchmark_context()
         self._refresh_benchmark_runs_async()
+        self._saves_ctrl.refresh_async()
         self._sync_running_ui()
         if self._hw_profile is not None:
             self._rebuild_hardware_plan()
@@ -794,18 +933,18 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         return (
             self._launch_pending
             or (self._active_task is not None and self._active_task.is_running)
-            or (self._mod_task is not None and self._mod_task.is_running)
+            or self._mod_ctrl.is_running
             or bool(self._external_scopes)
         )
 
     def _sync_running_ui(self) -> None:
         task_running = self._active_task is not None and self._active_task.is_running
-        mod_running = self._mod_task is not None and self._mod_task.is_running
+        mod_running = self._mod_ctrl.is_running
         any_running = self._launch_pending or task_running or mod_running or bool(self._external_scopes)
         if task_running and self._active_task is not None:
             label = self._active_task.label
-        elif mod_running and self._mod_task is not None:
-            label = self._mod_task.label
+        elif mod_running and self._mod_ctrl.task is not None:
+            label = self._mod_ctrl.task.label
         elif self._launch_pending:
             label = self._launch_pending_label or "Starting"
         elif self._external_scopes:
@@ -821,6 +960,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._prepare.set_running(any_running, label)
         self._cache.set_game_running(any_running)
         self._mods.set_game_running(self._launch_pending or task_running or bool(self._external_scopes))
+        self._saves_ctrl.set_game_running(any_running)
         self._benchmark.set_running_state(
             any_running=any_running,
             benchmark_running=self._benchmark_active and (task_running or self._launch_pending),
@@ -929,37 +1069,81 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     ) -> None:
         self._active_step_id = step_id
         self._task_install_first = []
+        self._task_output_tail = []
+        self._user_stopped_task = False
         banner = f"\n=== Starting {label} ===\n"
         self._dashboard.append_log(banner)
         self._prepare.append_log(banner)
 
+        batcher = LogLineBatcher()
+        self._task_log_batcher = batcher
+
         def _on_line(line: str) -> None:
-            GLib.idle_add(self._append_task_output, line)
+            if batcher.push(line):
+                GLib.timeout_add(50, self._flush_task_output, batcher)
 
         def _on_exit(code: int) -> None:
-            GLib.idle_add(self._on_task_exited, label, code, on_finished)
+            GLib.idle_add(self._on_task_exited, label, code, on_finished, batcher)
 
         task = host.StreamingTask(label, cmd, on_line=_on_line, on_exit=_on_exit)
         self._active_task = task
+        if command_uses_wine_scope(cmd, step_id) or label.startswith(("VIctory Play", "Benchmark")):
+            self._acquire_idle_inhibit(f"{label} is running")
+        if label.startswith("VIctory Play") and self._cfg.minimize_while_playing:
+            self._minimized_for_play = True
+            self.minimize()
         task.start()
         self._sync_running_ui()
 
-    def _append_task_output(self, line: str) -> bool:
-        if "install first:" in line or "does not satisfy requirement)" in line:
-            self._task_install_first.append(line)
-        self._dashboard.append_log(line)
-        self._prepare.append_log(line)
-        if self._benchmark_active:
-            self._handle_benchmark_output_line(line)
-        return GLib.SOURCE_REMOVE
+    def _flush_task_output(self, batcher: LogLineBatcher) -> bool:
+        if batcher is not self._task_log_batcher:
+            return GLib.SOURCE_REMOVE
+        lines, has_more = batcher.drain(max_lines=500)
+        if lines:
+            self._append_task_output_batch(lines)
+        return GLib.SOURCE_CONTINUE if has_more else GLib.SOURCE_REMOVE
 
-    def _on_task_exited(self, label: str, code: int, on_finished: object) -> bool:
+    def _append_task_output_batch(self, lines: list[str]) -> None:
+        for line in lines:
+            if (
+                "install first:" in line
+                or "install first, before the prefix is made:" in line
+                or "does not satisfy requirement)" in line
+            ):
+                self._task_install_first.append(line)
+        self._task_output_tail.extend(lines)
+        if len(self._task_output_tail) > 400:
+            del self._task_output_tail[:-400]
+        self._dashboard.append_logs(lines)
+        self._prepare.append_logs(lines)
+        if self._benchmark_active:
+            self._handle_benchmark_output_batch(lines)
+
+    def _on_task_exited(
+        self,
+        label: str,
+        code: int,
+        on_finished: object,
+        batcher: LogLineBatcher | None = None,
+    ) -> bool:
+        active_batcher = batcher if batcher is not None else self._task_log_batcher
+        if active_batcher is not None:
+            remaining = active_batcher.drain_all()
+            if remaining:
+                self._append_task_output_batch(remaining)
+            if self._task_log_batcher is active_batcher:
+                self._task_log_batcher = None
         footer = f"\n=== {label} exited with code {code} ===\n"
         self._dashboard.append_log(footer)
         self._prepare.append_log(footer)
         completed_step = self._active_step_id
         self._active_step_id = ""
         self._active_task = None
+        self._release_idle_inhibit()
+        self._mod_ctrl.stop_spotify_bridge()
+        if self._minimized_for_play:
+            self._minimized_for_play = False
+            self.present()
         self._sync_running_ui()
         self._poll_scopes_once()
 
@@ -985,6 +1169,19 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_finished(code)
             return GLib.SOURCE_REMOVE
 
+        if label.startswith("VIctory Play") and self._repo is not None and self._play_session_meta:
+            meta = dict(self._play_session_meta)
+            meta["exit_code"] = code
+            self._play_session_meta = {}
+            repo_ref = self._repo
+            threading.Thread(
+                target=lambda: (
+                    (stem := latest_play_log_stem(repo_ref)) and record_session_metadata(repo_ref, stem, meta)
+                ),
+                name="record-play-session",
+                daemon=True,
+            ).start()
+
         if code == 0:
             self.toast(f"{label} finished cleanly.")
             if self._queued_steps:
@@ -1007,6 +1204,11 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             return GLib.SOURCE_REMOVE
         else:
             self._queued_steps.clear()
+            stopped_by_user = self._user_stopped_task
+            self._user_stopped_task = False
+            output_snapshot = list(self._task_output_tail)
+            if label.startswith("VIctory Play") and not stopped_by_user:
+                self._diagnose_play_crash_async(code, output_snapshot)
             hint = (
                 f"{label} exited with code 53 (missing Windows DLL / outdated Proton) — see log."
                 if code == 53
@@ -1032,23 +1234,154 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             return True
         return False
 
-    def start_game(self, run_stale: bool = False) -> None:
+    def start_game(self, run_stale: bool = False, *, safe_mode_no_mods: bool = False) -> None:
         if self._repo is None:
             self.toast("Select your VIctory-xmem repository first.")
             return
         if self._guard_series_s_output():
             return
-        wrapper: list[str] = []
-        label = "VIctory Play"
+        self._saves_ctrl.check_before_play(
+            lambda: self._start_game_now(run_stale=run_stale, safe_mode_no_mods=safe_mode_no_mods)
+        )
+
+    def _start_game_now(self, *, run_stale: bool = False, safe_mode_no_mods: bool = False) -> None:
+        if self._repo is None:
+            return
+        self._dashboard.clear_crash_recovery()
+        self._last_play_safe_mode = safe_mode_no_mods
+        gamescope_argv: list[str] = []
+        label = "VIctory Play (Safe Mode)" if safe_mode_no_mods else "VIctory Play"
         opts = self._gamescope.options
         if opts.enabled:
             if self._gamescope_installed is False and not self._cfg.nix_shell_file:
                 self.toast("Gamescope is not installed. Install it, or turn it off on the Gamescope page.")
                 return
-            wrapper = self._gamescope_argv()
-            label = "VIctory Play (gamescope)"
-        cmd = run_script_command(self._repo, "play", run_stale=run_stale, wrapper=wrapper)
+            gamescope_argv = self._gamescope_argv()
+            label = f"{label} (gamescope)"
+        if self._cfg.use_gamemode and self._gamemode_installed is False and not self._cfg.nix_shell_file:
+            self.toast("Feral GameMode (gamemoderun) is not installed. Install gamemode or turn it off on Gamescope.")
+            return
+        if (
+            self._cfg.use_mangohud
+            and not (opts.enabled and opts.mangoapp)
+            and self._mangohud_installed is False
+            and not self._cfg.nix_shell_file
+        ):
+            self.toast("MangoHud is not installed. Install mangohud or turn it off on Gamescope.")
+            return
+        wrapper = build_play_wrapper(
+            gamescope_argv,
+            use_gamemode=self._cfg.use_gamemode,
+            use_mangohud=self._cfg.use_mangohud,
+            gamescope_has_mangoapp=bool(opts.enabled and opts.mangoapp),
+        )
+        extra_vars = {"VICTORY_NO_MODS": "1"} if safe_mode_no_mods else None
+        self._play_session_meta = self._collect_play_session_metadata(safe_mode_no_mods=safe_mode_no_mods)
+        self._mod_ctrl.maybe_start_spotify_bridge(safe_mode_no_mods=safe_mode_no_mods)
+        cmd = run_script_command(
+            self._repo,
+            "play",
+            extra_vars=extra_vars,
+            run_stale=run_stale,
+            wrapper=wrapper,
+        )
         self._start_streaming_task(label, wrap_nix_shell(cmd, self._cfg.nix_shell_file))
+
+    def _collect_play_session_metadata(self, *, safe_mode_no_mods: bool) -> dict[str, object]:
+        commit = (
+            self._version_history.head.short_sha
+            if (self._version_history is not None and self._version_history.head is not None)
+            else ""
+        )
+        upscaler = ""
+        preset = ""
+        rt_mode = ""
+        if self._doc is not None:
+            fsr, _ = self._doc.effective_value("VICTORY_FSR")
+            xess, _ = self._doc.effective_value("VICTORY_XESS")
+            if fsr and fsr.strip().lower() not in ("", "0", "off", "false", "none"):
+                upscaler = f"FSR 4 {fsr.strip().title()}"
+            elif xess and xess.strip().lower() not in ("", "0", "off", "false", "none"):
+                upscaler = f"XeSS {xess.strip().title()}"
+            else:
+                upscaler = "Native"
+            p_val, _ = self._doc.effective_value("VICTORY_PRESET")
+            preset = (p_val or "").strip()
+            bvh, _ = self._doc.effective_value("VICTORY_BVH_BUILDER")
+            rt_mode = "RT Off" if (bvh or "").strip() == "0" else "RT On"
+        mods = [] if safe_mode_no_mods else self._active_mod_names_for_recovery()
+        return {
+            "git_commit": commit,
+            "upscaler": upscaler,
+            "preset": preset,
+            "rt_mode": rt_mode,
+            "mods_loaded": mods,
+        }
+
+    def _active_mod_names_for_recovery(self) -> list[str]:
+        if self._last_play_safe_mode:
+            return []
+        no_mods_val, _ = self._doc.effective_value("VICTORY_NO_MODS") if self._doc else ("", "")
+        if (no_mods_val or "").strip().lower() in ("1", "true", "yes", "on"):
+            return []
+        return self._mod_ctrl.active_mod_names()
+
+    def _diagnose_play_crash_async(self, code: int, output_snapshot: list[str]) -> None:
+        repo = self._repo
+        active_mods = self._active_mod_names_for_recovery()
+
+        def _worker() -> None:
+            log_text = latest_play_log_tail(repo) if repo is not None else ""
+            dmesg_text = ""
+            try:
+                rc, out = host.diagnostic_runner(
+                    HostCommand(
+                        argv=(
+                            "sh",
+                            "-c",
+                            "dmesg --time-format=iso 2>/dev/null | grep -iE 'amdgpu|drm|oom|killed process|ring .* timeout|gpu reset' | tail -n 25 || true",
+                        )
+                    )
+                )
+                if rc == 0:
+                    dmesg_text = out
+            except Exception:  # noqa: BLE001
+                dmesg_text = ""
+            diag = diagnose_play_exit(
+                code,
+                output_lines=output_snapshot,
+                log_text=log_text,
+                dmesg_text=dmesg_text,
+                active_mods=active_mods,
+            )
+            if diag is not None:
+                GLib.idle_add(self._apply_crash_recovery, diag)
+
+        threading.Thread(target=_worker, name="diagnose-play-crash", daemon=True).start()
+
+    def _apply_crash_recovery(self, diag: CrashDiagnosis) -> bool:
+        self._dashboard.show_crash_recovery(diag)
+        return GLib.SOURCE_REMOVE
+
+    def _handle_recovery_action(self, action_id: str) -> None:
+        if action_id == "safe_mode_play":
+            self.start_game(run_stale=False, safe_mode_no_mods=True)
+        elif action_id == "rebuild_binary":
+            self._run_prepare_step("build")
+        elif action_id == "run_stale":
+            self.start_game(run_stale=True)
+        elif action_id == "open_settings":
+            self.select_section("settings")
+        elif action_id == "open_prepare":
+            self.select_section("prepare")
+        elif action_id == "open_hardware":
+            self.select_section("hardware")
+        elif action_id == "open_mods":
+            self.select_section("mods")
+        elif action_id == "choose_game_dir":
+            self.prompt_choose_game_dir()
+        elif action_id == "create_report":
+            self.create_diagnostic_report()
 
     def _gamescope_argv(self) -> list[str]:
         output = ""
@@ -1194,54 +1527,61 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._benchmark.begin_live_benchmark(cfg)
         self._start_streaming_task(label, cmd, on_finished=self._on_benchmark_finished)
 
-    def _handle_benchmark_output_line(self, line: str) -> None:
-        if self._bench_run_dir is None:
-            found_dir = parse_bench_dir_line(line)
-            if found_dir is not None:
-                if not found_dir.is_absolute() and self._repo is not None:
-                    found_dir = self._repo / found_dir
-                self._bench_run_dir = found_dir
+    def _handle_benchmark_output_batch(self, lines: list[str]) -> None:
+        last_phase: str | None = None
+        last_elapsed_s: float | None = None
+        new_frames: list[FrameSample] = []
 
-        phase = parse_bench_phase(line)
-        if phase and "Running benchmark route" in phase and self._bench_route_origin_epoch is None:
-            self._bench_route_origin_epoch = time.time()
-            self._bench_start_mono = time.monotonic()
-            self._bench_live_gpus.clear()
+        for line in lines:
+            if self._bench_run_dir is None:
+                found_dir = parse_bench_dir_line(line)
+                if found_dir is not None:
+                    if not found_dir.is_absolute() and self._repo is not None:
+                        found_dir = self._repo / found_dir
+                    self._bench_run_dir = found_dir
 
-        parsed_frame = parse_stats_frame_line(line, origin_epoch=self._bench_route_origin_epoch)
-        frame_sample: FrameSample | None = None
-        elapsed_s: float | None = None
-        if parsed_frame is not None:
-            ep, raw_sample = parsed_frame
-            # Skip pre-world loading/menu frames (high FPS, tiny draw counts).
-            if not (raw_sample.draws < 100.0 and raw_sample.fps > 200.0):
-                if self._bench_route_origin_epoch is None:
-                    self._bench_route_origin_epoch = ep if ep is not None else time.time()
+            phase = parse_bench_phase(line)
+            if phase:
+                last_phase = phase
+                if "Running benchmark route" in phase and self._bench_route_origin_epoch is None:
+                    self._bench_route_origin_epoch = time.time()
                     self._bench_start_mono = time.monotonic()
                     self._bench_live_gpus.clear()
-                    elapsed_s = 0.0
-                elif ep is not None:
-                    elapsed_s = max(0.0, ep - self._bench_route_origin_epoch)
-                else:
-                    elapsed_s = max(0.0, time.monotonic() - self._bench_start_mono)
-                frame_sample = FrameSample(
-                    elapsed_s=elapsed_s,
-                    fps=raw_sample.fps,
-                    frame_ms=raw_sample.frame_ms,
-                    preparing_ms=raw_sample.preparing_ms,
-                    gpu_wait_ms=raw_sample.gpu_wait_ms,
-                    copy_ms=raw_sample.copy_ms,
-                    draws=raw_sample.draws,
-                    dropped=raw_sample.dropped,
-                    in_window=(elapsed_s >= self._bench_skip_s),
-                )
-                self._bench_live_frames.append(frame_sample)
+
+            parsed_frame = parse_stats_frame_line(line, origin_epoch=self._bench_route_origin_epoch)
+            if parsed_frame is not None:
+                ep, raw_sample = parsed_frame
+                # Skip pre-world loading/menu frames (high FPS, tiny draw counts).
+                if not (raw_sample.draws < 100.0 and raw_sample.fps > 200.0):
+                    if self._bench_route_origin_epoch is None:
+                        self._bench_route_origin_epoch = ep if ep is not None else time.time()
+                        self._bench_start_mono = time.monotonic()
+                        self._bench_live_gpus.clear()
+                        elapsed_s = 0.0
+                    elif ep is not None:
+                        elapsed_s = max(0.0, ep - self._bench_route_origin_epoch)
+                    else:
+                        elapsed_s = max(0.0, time.monotonic() - self._bench_start_mono)
+                    frame_sample = FrameSample(
+                        elapsed_s=elapsed_s,
+                        fps=raw_sample.fps,
+                        frame_ms=raw_sample.frame_ms,
+                        preparing_ms=raw_sample.preparing_ms,
+                        gpu_wait_ms=raw_sample.gpu_wait_ms,
+                        copy_ms=raw_sample.copy_ms,
+                        draws=raw_sample.draws,
+                        dropped=raw_sample.dropped,
+                        in_window=(elapsed_s >= self._bench_skip_s),
+                    )
+                    self._bench_live_frames.append(frame_sample)
+                    new_frames.append(frame_sample)
+                    last_elapsed_s = elapsed_s
 
         self._benchmark.update_live_progress(
-            phase=phase,
-            elapsed_s=elapsed_s,
-            frame_sample=frame_sample,
-            log_line=line,
+            phase=last_phase,
+            elapsed_s=last_elapsed_s,
+            frame_samples=new_frames or None,
+            log_line="".join(lines),
         )
 
     def _on_benchmark_finished(self, code: int) -> None:
@@ -1282,17 +1622,52 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     def detect_gamescope_async(self) -> None:
         def _worker() -> None:
             installed, version = host.query_gamescope()
+            gm_ok, mh_ok = host.query_play_wrappers()
+            sp_tools = host.query_spotify_bridge_tools()
             os_text, immutable = host.query_host_os()
-            GLib.idle_add(self._apply_gamescope_detection, installed, version, os_text, immutable)
+            GLib.idle_add(
+                self._apply_gamescope_detection,
+                installed,
+                version,
+                gm_ok,
+                mh_ok,
+                sp_tools,
+                os_text,
+                immutable,
+            )
 
         threading.Thread(target=_worker, name="detect-gamescope", daemon=True).start()
 
-    def _apply_gamescope_detection(self, installed: bool, version: str, os_text: str, immutable: bool) -> bool:
+    def _apply_gamescope_detection(
+        self,
+        installed: bool,
+        version: str,
+        gamemode_ok: bool,
+        mangohud_ok: bool,
+        spotify_tools: tuple[bool, bool, bool],
+        os_text: str,
+        immutable: bool,
+    ) -> bool:
         self._gamescope_installed = installed
+        self._gamemode_installed = gamemode_ok
+        self._mangohud_installed = mangohud_ok
+        self._mod_ctrl.set_spotify_tools(*spotify_tools)
         self._host_os_text = os_text
         self._host_immutable = is_immutable_os(os_text, immutable)
         self._gamescope.set_availability(installed, version)
+        self._gamescope.set_wrapper_availability(gamemode=gamemode_ok, mangohud=mangohud_ok)
         return GLib.SOURCE_REMOVE
+
+    def _on_launch_prefs_changed(
+        self,
+        use_gamemode: bool,
+        use_mangohud: bool,
+        minimize_while_playing: bool,
+    ) -> None:
+        self._cfg.use_gamemode = use_gamemode
+        self._cfg.use_mangohud = use_mangohud
+        self._cfg.minimize_while_playing = minimize_while_playing
+        self._cfg.save()
 
     def _on_gamescope_changed(self, opts: GamescopeOptions) -> None:
         prev_hdr = bool(self._cfg.gamescope.get("enabled") and self._cfg.gamescope.get("hdr"))
@@ -1307,6 +1682,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     def stop_active(self) -> None:
         """Stop active game/warm via `systemctl --user stop um-*.scope` + child terminate fallback."""
         self._queued_steps.clear()
+        self._user_stopped_task = True
         task = self._active_task
 
         def _worker() -> None:
@@ -1788,26 +2164,32 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
             threading.Thread(target=_prep_worker, name="branch-checkout-prep", daemon=True).start()
 
-        if target.available_on_remote and target.remote:
-            try:
-                fetch_cmd = fetch_branch_command(repo, target.remote, target.branch)
-            except ValueError as exc:
-                self.toast(str(exc))
-                return
+        def _begin_switch() -> None:
+            if target.available_on_remote and target.remote:
+                try:
+                    fetch_cmd = fetch_branch_command(repo, target.remote, target.branch)
+                except ValueError as exc:
+                    self.toast(str(exc))
+                    return
 
-            def _after_fetch(code: int) -> None:
-                if code == 0:
-                    _checkout_after_fetch()
-                else:
-                    _finish(code, f"Could not fetch {target.remote}/{target.branch} (exit {code}) — see log.")
+                def _after_fetch(code: int) -> None:
+                    if code == 0:
+                        _checkout_after_fetch()
+                    else:
+                        _finish(code, f"Could not fetch {target.remote}/{target.branch} (exit {code}) — see log.")
 
-            self._start_streaming_task(
-                f"Fetch {target.remote}/{target.branch}",
-                fetch_cmd,
-                on_finished=_after_fetch,
-            )
-        else:
-            _checkout_after_fetch()
+                self._start_streaming_task(
+                    f"Fetch {target.remote}/{target.branch}",
+                    fetch_cmd,
+                    on_finished=_after_fetch,
+                )
+            else:
+                _checkout_after_fetch()
+
+        self._saves_ctrl.run_with_safety_backup(
+            f"Before switching branch to {target.branch}",
+            _begin_switch,
+        )
 
     @Gtk.Template.Callback()
     def on_update_banner_clicked(self, _banner: Adw.Banner) -> None:
@@ -1888,10 +2270,13 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 self.toast(f"git checkout HEAD~1 exited with code {code} — see log.")
                 self.refresh_all()
 
-        self._start_streaming_task(
-            f"Revert 1 Commit ({target_short})",
-            revert_one_commit_command(repo),
-            on_finished=_after_revert,
+        self._saves_ctrl.run_with_safety_backup(
+            f"Before reverting to {target_short}",
+            lambda: self._start_streaming_task(
+                f"Revert 1 Commit ({target_short})",
+                revert_one_commit_command(repo),
+                on_finished=_after_revert,
+            ),
         )
 
     def _prompt_return_to_branch(self) -> None:
@@ -1959,10 +2344,13 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 self.toast(f"git checkout {branch} exited with code {code} — see log.")
                 self.refresh_all()
 
-        self._start_streaming_task(
-            f"Return to {branch}",
-            cmd,
-            on_finished=_after_return,
+        self._saves_ctrl.run_with_safety_backup(
+            f"Before returning to {branch}",
+            lambda: self._start_streaming_task(
+                f"Return to {branch}",
+                cmd,
+                on_finished=_after_return,
+            ),
         )
 
     def _safe_git_pull(self) -> None:
@@ -2007,30 +2395,33 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 on_finished=_after_pull,
             )
 
-        if history.can_return_to_branch:
-            branch = history.return_branch
-            try:
-                checkout_cmd = return_to_branch_command(repo, branch)
-            except ValueError as exc:
-                self.toast(str(exc))
-                return GLib.SOURCE_REMOVE
+        def _begin_pull() -> None:
+            if history.can_return_to_branch:
+                branch = history.return_branch
+                try:
+                    checkout_cmd = return_to_branch_command(repo, branch)
+                except ValueError as exc:
+                    self.toast(str(exc))
+                    return
 
-            def _after_checkout(code: int) -> None:
-                if code == 0:
-                    self._cfg.revert_origin_branches.pop(str(repo), None)
-                    self._cfg.save()
-                    _run_pull()
-                else:
-                    self.toast(f"git checkout {branch} exited with code {code} — see log.")
-                    self.refresh_all()
+                def _after_checkout(code: int) -> None:
+                    if code == 0:
+                        self._cfg.revert_origin_branches.pop(str(repo), None)
+                        self._cfg.save()
+                        _run_pull()
+                    else:
+                        self.toast(f"git checkout {branch} exited with code {code} — see log.")
+                        self.refresh_all()
 
-            self._start_streaming_task(
-                f"Return to {branch}",
-                checkout_cmd,
-                on_finished=_after_checkout,
-            )
-        else:
-            _run_pull()
+                self._start_streaming_task(
+                    f"Return to {branch}",
+                    checkout_cmd,
+                    on_finished=_after_checkout,
+                )
+            else:
+                _run_pull()
+
+        self._saves_ctrl.run_with_safety_backup("Before git pull update", _begin_pull)
         return GLib.SOURCE_REMOVE
 
     # --- Installing Everything From the Launcher ---
@@ -2153,12 +2544,20 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         hw = self._hw_profile
         if hw is None:
             return []
-        return [
-            ("GPU", f"{hw.gpu.model} ({hw.gpu.arch.value}, {hw.gpu.vram_gb_label}, ReBAR {hw.gpu.rebar.value})"),
+        gpu_details = [hw.gpu.arch.value, hw.gpu.vram_gb_label, f"ReBAR {hw.gpu.rebar.value}"]
+        if hw.gpu.pcie_label:
+            gpu_details.append(hw.gpu.pcie_label)
+        rows = [
+            ("GPU", f"{hw.gpu.model} ({', '.join(gpu_details)})"),
             ("CPU", f"{hw.cpu.model} ({hw.cpu.physical_cores}C/{hw.cpu.logical_threads}T)"),
             ("RAM", hw.ram_gb_label),
             ("Display", hw.display_resolution or "unknown"),
         ]
+        if hw.ntsync_available is not None:
+            rows.append(("NTSYNC", "available (/dev/ntsync)" if hw.ntsync_available else "not loaded"))
+        if hw.vm_max_map_count > 0:
+            rows.append(("vm.max_map_count", str(hw.vm_max_map_count)))
+        return rows
 
     def create_diagnostic_report(self) -> None:
         repo = self._repo
@@ -2168,14 +2567,28 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             else []
         )
         wrapper = ""
-        if self._gamescope.options.enabled:
-            wrapper = describe_command([*self._gamescope_argv(), "./run.sh", "play"])
+        opts = self._gamescope.options
+        eff_wrapper = build_play_wrapper(
+            self._gamescope_argv() if opts.enabled else [],
+            use_gamemode=self._cfg.use_gamemode,
+            use_mangohud=self._cfg.use_mangohud,
+            gamescope_has_mangoapp=bool(opts.enabled and opts.mangoapp),
+        )
+        if eff_wrapper:
+            wrapper = describe_command([*eff_wrapper, "./run.sh", "play"])
         live_log = self._dashboard.get_log_text()
         hardware = self._hardware_summary()
-        if self._gamescope.options.enabled:
+        if opts.enabled:
             hardware.append(("Gamescope", "on"))
+        if self._cfg.use_gamemode:
+            hardware.append(("GameMode", "on"))
+        if self._cfg.use_mangohud:
+            hardware.append(("MangoHud", "on"))
         self._dashboard.set_report_busy(True)
         saved_branch = self._cfg.revert_origin_branches.get(str(repo), "") if repo is not None else ""
+        no_mods_val, _ = self._doc.effective_value("VICTORY_NO_MODS") if self._doc else ("", "")
+        mods_bypassed = (no_mods_val or "").strip().lower() in ("1", "true", "yes", "on")
+        mod_lines = self._mod_ctrl.diagnostic_lines(bypassed=mods_bypassed)
 
         def _worker() -> None:
             name = report_filename()
@@ -2193,6 +2606,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                     in_flatpak=host.in_flatpak(),
                     hardware_summary=hardware,
                     readiness_lines=readiness_lines,
+                    mod_lines=mod_lines,
                     gamescope_command=wrapper,
                     live_log=live_log,
                 )
@@ -2250,106 +2664,201 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         dialogs.open_uri(self, ISSUES_NEW_URL)
 
-    # --- Open-Source Mods ---
+    # --- Visual Keyboard & Mouse Bindings Editor ---
 
-    def open_mods_dir(self) -> None:
+    def open_keybinds_dialog(self) -> None:
         if self._repo is None:
             self.toast("Select your VIctory-xmem repository first.")
             return
-        mdir = mods_dir_path(self._repo)
-        ok, detail = host.open_directory(mdir, create=True)
-        if ok:
-            self.toast("Opened local/mods folder.")
-        else:
-            self.toast(detail)
-
-    def _set_mods_bypass(self, bypass: bool) -> None:
-        if self._repo is None or self._doc is None:
+        kb_doc = load_keybinds(self._repo, self._doc)
+        if not kb_doc.entries:
+            self.toast("No native-keys.default.txt found in this repository.")
             return
-        self._save_run_conf_edits({"VICTORY_NO_MODS": "1" if bypass else None})
 
-    def _install_mod(self, mod_id: str, with_deps: bool, replace_conflicts: bool) -> None:
-        if self._repo is None:
-            self.toast("Select your VIctory-xmem repository first.")
+        def _on_saved(_dest: Path) -> None:
+            self._save_run_conf_edits({"VICTORY_NATIVE_KEYS": str(LOCAL_NATIVE_KEYS_REL)})
+            self.toast("Saved custom keybinds (local/native-keys.txt) — hot-reloads within 1 s.")
+
+        dlg = KeybindsDialog(repo=self._repo, kb_doc=kb_doc, on_saved=_on_saved)
+        dlg.present(self)
+
+    # --- Steam Non-Steam Game Integration ---
+
+    def _apply_steam_status(self, accounts: list[SteamAccount]) -> None:
+        for acc in accounts:
+            if acc.existing_shortcuts:
+                self._dashboard.update_steam_status(
+                    in_steam=True,
+                    shortcut_name=acc.existing_shortcuts[0].app_name,
+                )
+                return
+        self._dashboard.update_steam_status(in_steam=False)
+
+    def _refresh_steam_status_async(self) -> None:
+        repo = self._repo
+        if repo is None:
+            self._dashboard.update_steam_status(in_steam=False)
             return
-        if self._is_anything_running():
-            self.toast("Wait for the current game or task to finish before installing mods.")
-            return
-        mod = self._mods_catalog.mod_by_id(mod_id)
-        mod_name = mod.name if mod is not None else mod_id
-        game_dir = self._doc.explicit.get("GAME", "") if self._doc else ""
-        try:
-            cmd = mod_install_command(
-                self._repo,
-                mod_id,
-                with_deps=with_deps,
-                replace_conflicts=replace_conflicts,
-                game_dir=game_dir,
-            )
-        except ValueError as exc:
-            self.toast(str(exc))
-            return
-        self._start_mod_task(mod_id, f"Installing {mod_name}", cmd)
 
-    def _uninstall_mod(self, mod_id: str, force: bool) -> None:
-        if self._repo is None:
-            self.toast("Select your VIctory-xmem repository first.")
-            return
-        if self._is_anything_running():
-            self.toast("Wait for the current game or task to finish before uninstalling mods.")
-            return
-        mod = self._mods_catalog.mod_by_id(mod_id)
-        mod_name = mod.name if mod is not None else mod_id
-        game_dir = self._doc.explicit.get("GAME", "") if self._doc else ""
-        try:
-            cmd = mod_uninstall_command(
-                self._repo,
-                mod_id,
-                force=force,
-                game_dir=game_dir,
-            )
-        except ValueError as exc:
-            self.toast(str(exc))
-            return
-        self._start_mod_task(mod_id, f"Uninstalling {mod_name}", cmd)
+        def _worker() -> None:
+            accounts = discover_steam_accounts(repo=repo)
+            GLib.idle_add(self._apply_steam_status_for_repo, repo, accounts)
 
-    def _start_mod_task(self, mod_id: str, label: str, cmd: HostCommand) -> None:
-        self._mods.set_mod_task_state(busy=True, mod_id=mod_id, label=label)
-        self._dashboard.append_log(f"\n=== {label} ===\n")
+        threading.Thread(target=_worker, name="steam-status", daemon=True).start()
 
-        def _on_line(line: str) -> None:
-            GLib.idle_add(self._on_mod_task_line, line)
-
-        def _on_exit(code: int) -> None:
-            GLib.idle_add(self._on_mod_task_exit, label, code)
-
-        task = host.StreamingTask(label, cmd, on_line=_on_line, on_exit=_on_exit)
-        self._mod_task = task
-        task.start()
-        self._sync_running_ui()
-
-    def _on_mod_task_line(self, line: str) -> bool:
-        self._mods.append_task_log(line)
-        self._dashboard.append_log(line)
+    def _apply_steam_status_for_repo(self, repo: Path, accounts: list[SteamAccount]) -> bool:
+        if self._repo == repo:
+            self._apply_steam_status(accounts)
         return GLib.SOURCE_REMOVE
 
-    def _on_mod_task_exit(self, label: str, code: int) -> bool:
-        self._mod_task = None
-        self._mods.set_mod_task_state(busy=False)
-        self._dashboard.append_log(f"=== {label} exited with code {code} ===\n")
-        self._sync_running_ui()
-        if code == 0:
-            self.toast(f"{label} completed.")
-        elif code in (143, -15):
-            self.toast(f"{label} cancelled.")
-        else:
-            self.toast(f"{label} failed (exit {code}) — check the log.")
-        self.refresh_all()
+    def open_steam_shortcut_dialog(self) -> None:
+        if self._repo is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        repo = self._repo
+
+        def _worker() -> None:
+            accounts = discover_steam_accounts(repo=repo)
+            steam_running = host.is_steam_running()
+            flatpak_installed = host.is_xmemlauncher_flatpak_installed()
+            flatpak_bin = host.query_flatpak_bin()
+            has_flatpak_steam = any(a.install_kind == "flatpak" for a in accounts)
+            flatpak_perm = host.query_flatpak_steam_host_permission() if has_flatpak_steam else None
+            GLib.idle_add(
+                self._present_steam_dialog,
+                repo,
+                accounts,
+                steam_running,
+                flatpak_installed,
+                flatpak_bin,
+                flatpak_perm,
+            )
+
+        threading.Thread(target=_worker, name="steam-discover", daemon=True).start()
+
+    def _present_steam_dialog(
+        self,
+        repo: Path,
+        accounts: list[SteamAccount],
+        steam_running: bool,
+        flatpak_installed: bool,
+        flatpak_bin: str,
+        flatpak_perm: bool | None,
+    ) -> bool:
+        if self._repo != repo:
+            return GLib.SOURCE_REMOVE
+
+        def _grant_perm(cb) -> None:
+            def _worker() -> None:
+                ok, msg = host.grant_flatpak_steam_host_permission()
+                GLib.idle_add(_finish_grant, ok, msg)
+
+            def _finish_grant(ok: bool, msg: str) -> bool:
+                cb(ok, msg)
+                self.toast(msg)
+                return GLib.SOURCE_REMOVE
+
+            threading.Thread(target=_worker, name="steam-flatpak-perm", daemon=True).start()
+
+        dialogs.show_steam_shortcut_dialog(
+            self,
+            repo=repo,
+            accounts=accounts,
+            steam_running=steam_running,
+            flatpak_launcher_installed=flatpak_installed,
+            flatpak_bin=flatpak_bin,
+            flatpak_steam_permitted=flatpak_perm,
+            on_save=lambda acc, spec: self._save_steam_shortcut(repo, acc, spec, steam_running),
+            on_remove=lambda acc, mode: self._remove_steam_shortcut(repo, acc, mode, steam_running),
+            on_grant_flatpak_permission=_grant_perm,
+        )
         return GLib.SOURCE_REMOVE
 
-    def _cancel_mod_task(self) -> None:
-        if self._mod_task is not None and self._mod_task.is_running:
-            self._mod_task.terminate()
+    def _save_steam_shortcut(
+        self,
+        repo: Path,
+        account: SteamAccount,
+        spec: SteamShortcutSpec,
+        steam_running: bool,
+    ) -> None:
+        existing_appid = 0
+        for ex in account.existing_shortcuts:
+            if ex.launch_mode == spec.launch_mode and ex.appid:
+                existing_appid = ex.appid & 0xFFFFFFFF
+                break
+        target_appid = existing_appid or compute_shortcut_appid(spec.exe, spec.app_name)
+        icon_dest = grid_icon_host_path(account, target_appid)
+        icon_written = host.export_steam_icon_png(icon_dest)
+
+        res = upsert_steam_shortcut(
+            account,
+            spec,
+            repo=repo,
+            icon_host_path=icon_dest if icon_written else None,
+        )
+        if res.ok:
+            suffix = " Restart Steam so the shortcut appears." if steam_running else ""
+            self.toast(f"{res.message}{suffix}")
+        else:
+            self.toast(res.message)
+        self._refresh_steam_status_async()
+
+    def _remove_steam_shortcut(
+        self,
+        repo: Path,
+        account: SteamAccount,
+        launch_mode: str,
+        steam_running: bool,
+    ) -> None:
+        res = remove_steam_shortcut(account, repo=repo, launch_mode=launch_mode)
+        if res.ok:
+            suffix = " Restart Steam for the removal to take effect." if steam_running else ""
+            self.toast(f"{res.message}{suffix}")
+        else:
+            self.toast(res.message)
+        self._refresh_steam_status_async()
+
+    # --- Quick Play Desktop Shortcut ---
+
+    def open_quick_play_shortcut_dialog(self) -> None:
+        if self._repo is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        repo = self._repo
+        installed = quick_play_shortcut_installed()
+        dest = quick_play_desktop_path()
+        heading = "Update Quick Play Shortcut?" if installed else "Create Quick Play Desktop Shortcut?"
+        body = (
+            f"Adds a 'Play VIctory-xmem' entry to your desktop application menu ({dest}) "
+            f"that launches the game directly with your saved Gamescope, wrapper, and run.conf settings "
+            f"(zero-GUI --play mode)."
+        )
+        dlg = Adw.AlertDialog.new(heading, body)
+        dlg.add_response("cancel", "Cancel")
+        if installed:
+            dlg.add_response("remove", "Remove Shortcut")
+            dlg.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.add_response("save", "Update Shortcut" if installed else "Create Shortcut")
+        dlg.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("save")
+        dlg.set_close_response("cancel")
+
+        def _on_response(_d: Adw.AlertDialog, response: str) -> None:
+            if response == "save":
+                res = install_quick_play_shortcut(repo, in_flatpak=host.in_flatpak())
+                self.toast(res.message)
+            elif response == "remove":
+                res = remove_quick_play_shortcut()
+                self.toast(res.message)
+            else:
+                return
+            self._dashboard.update_quick_play_shortcut_status(
+                installed=quick_play_shortcut_installed(),
+                repo_ready=self._repo is not None,
+            )
+
+        dlg.connect("response", _on_response)
+        dlg.present(self)
 
     # --- Dynamic Hotkeys & Conflict Management ---
 
@@ -2375,8 +2884,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             return
         repo = self._repo
         doc = self._doc
-        catalog = self._mods_catalog
-        installed = dict(self._installed_mods)
+        catalog = self._mod_ctrl.catalog
+        installed = dict(self._mod_ctrl.installed)
         preview = self._hotkeys.preview_catalog
         ignored = tuple(self._cfg.ignored_hotkey_conflicts)
 

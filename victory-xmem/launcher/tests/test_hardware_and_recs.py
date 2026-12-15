@@ -508,6 +508,63 @@ class HardwareAndRecommendationTests(unittest.TestCase):
         unknown_rec_map = {r.key: r.recommended for r in unknown_plan.recommendations}
         self.assertNotIn("VICTORY_CROSS_QUEUE_JOIN", unknown_rec_map)
 
+    def test_pcie_link_width_ntsync_and_max_map_count_advisories(self) -> None:
+        from victory_launcher.core.hardware import parse_vm_max_map_count, scan_sysfs_drm
+
+        with tempfile.TemporaryDirectory() as tmp:
+            drm = Path(tmp) / "drm"
+            dev = drm / "card1" / "device"
+            dev.mkdir(parents=True)
+            (dev / "vendor").write_text("0x1002\n", encoding="utf-8")
+            (dev / "device").write_text("0x744c\n", encoding="utf-8")
+            (dev / "mem_info_vram_total").write_text(str(20 * 1024**3) + "\n", encoding="utf-8")
+            (dev / "mem_info_vis_vram_total").write_text(str(20 * 1024**3) + "\n", encoding="utf-8")
+            (dev / "boot_vga").write_text("1\n", encoding="utf-8")
+            (dev / "current_link_width").write_text("8\n", encoding="utf-8")
+            (dev / "max_link_width").write_text("16\n", encoding="utf-8")
+            (dev / "current_link_speed").write_text("2.5 GT/s PCIe\n", encoding="utf-8")
+            (dev / "max_link_speed").write_text("16.0 GT/s PCIe\n", encoding="utf-8")
+
+            cards, modes = scan_sysfs_drm(drm)
+            self.assertEqual(len(cards), 1)
+            self.assertEqual(cards[0].pcie_current_width, 8)
+            self.assertEqual(cards[0].pcie_max_width, 16)
+            self.assertEqual(cards[0].pcie_max_speed, "16.0 GT/s PCIe")
+
+            profile = build_hardware_profile(
+                cards=cards,
+                connected_modes=modes,
+                cpuinfo_text="",
+                meminfo_text="MemTotal:       32768000 kB\n",
+                ntsync_available=False,
+                vm_max_map_count=parse_vm_max_map_count("65530\n"),
+            )
+            self.assertTrue(profile.gpu.pcie_width_throttled)
+            self.assertIn("PCIe x8 (max x16)", profile.gpu.pcie_label)
+            plan = generate_recommendations(profile)
+            titles = [a.title for a in plan.advisories]
+            self.assertTrue(any("PCIe x8" in t and "x16" in t for t in titles))
+            self.assertTrue(any("vm.max_map_count" in t for t in titles))
+            self.assertTrue(any("NTSYNC" in t for t in titles))
+
+            # Full x16 width + 1,048,576 map count + NTSYNC active emits none of these advisories.
+            (dev / "current_link_width").write_text("16\n", encoding="utf-8")
+            ok_cards, _ = scan_sysfs_drm(drm)
+            ok_profile = build_hardware_profile(
+                cards=ok_cards,
+                connected_modes=["2560x1440"],
+                cpuinfo_text="",
+                meminfo_text="MemTotal:       32768000 kB\n",
+                ntsync_available=True,
+                vm_max_map_count=1_048_576,
+            )
+            self.assertFalse(ok_profile.gpu.pcie_width_throttled)
+            ok_plan = generate_recommendations(ok_profile)
+            ok_titles = [a.title for a in ok_plan.advisories]
+            self.assertFalse(any("PCIe" in t for t in ok_titles))
+            self.assertFalse(any("vm.max_map_count" in t for t in ok_titles))
+            self.assertFalse(any("NTSYNC" in t for t in ok_titles))
+
 
 if __name__ == "__main__":
     unittest.main()

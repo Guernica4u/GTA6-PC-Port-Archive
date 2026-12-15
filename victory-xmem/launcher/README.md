@@ -48,11 +48,18 @@ This bypasses GTK startup completely and runs `./run.sh play` on the host using 
 
 Optional companion flags with `--play`:
 
-- `--run-stale` — start the existing `victory.exe` even if it predates `HEAD` (`RUN_STALE=1`).
-- `--no-gamescope` — bypass saved Gamescope settings for this launch (useful inside Steam Gaming Mode).
-- `--repo /path/to/VIctory-xmem` — use a specific checkout instead of the saved path.
-- `--dry-run` — print the resolved host command and exit without launching.
+- `--steam`: Steam shortcut launch mode. Forwards Steam identity, overlay, and Steam Input variables across `flatpak-spawn --host`, and skips nested Gamescope when already running inside Steam Gaming Mode.
+- `--run-stale`: start the existing `victory.exe` even if it predates `HEAD` (`RUN_STALE=1`).
+- `--no-gamescope`: bypass saved Gamescope settings for this launch.
+- `--gamescope`: force saved Gamescope settings even when already inside Steam Gaming Mode.
+- `--no-gamemode`: bypass saved Feral GameMode (`gamemoderun`) wrapper for this launch.
+- `--no-mangohud`: bypass saved MangoHud overlay wrapper for this launch.
+- `--no-overlay`: disable the Steam Vulkan overlay layer for this launch.
+- `--repo /path/to/VIctory-xmem`: use a specific checkout instead of the saved path (also works without `--play` to open the launcher window on that checkout).
+- `--dry-run`: print the resolved host command and exit without launching.
 - Trailing `KEY=VALUE` arguments (for example `MUTE=1` or `CONSOLE=series-s`) are forwarded straight to `./run.sh play`.
+
+To stop an active session from a terminal or script without opening GTK, run `--stop` (or `stop`, with optional `--dry-run`).
 
 ## Features
 
@@ -62,7 +69,11 @@ Optional companion flags with `--play`:
    - **Release Branch Switcher (`Release Branch`)**: switch directly from the home screen between `Main (Stable)`, `Test` (GitHub `test` branch), and future channels such as `Unstable` (detected automatically from `origin` once published on GitHub). Fetches safely, handles `--single-branch` clones, fast-forwards without clobbering local commits or `run.conf`, and automatically re-runs setup freshness checks afterwards.
    - **Repeatable Version Rollback (`Revert 1 Commit`)**: steps back one commit at a time (`git checkout --detach HEAD~1`) without modifying your branch, `run.conf`, saves, or caches; previews affected setup/build steps before confirming, remembers your origin branch so **Return to `<branch>`** (or **Return & Pull**) brings you right back, and refuses dirty tracked edits.
    - **Automatic Setup & Readiness Check** right on the home screen (on startup, after Refresh, Pull, Revert, or Return): verifies `GAME=`, Windows SDK & core DLLs (`d3dcompiler_47.dll` SHA-256), patched Mesa RADV (`patches/mesa.patch`, Mesa ref, `RADV_BUILD_ID` vs build options), vkd3d-proton (`patches/vkd3d.patch`, prefix DLL sync), AMD FSR 4 & Frame Generation DLL hashes, `victory.exe` freshness (`victory.source`), shader translator revisions, and GPU pipeline cache keys — with one-click **Run Needed Steps** and per-step buttons directly on the home screen.
-   - Detects sessions started outside Xmemlauncher (polling `um-*.scope`), provides a one-click **Open Folder** shortcut to the saves & profile directory (`local/data/7952987A/saves/...`), and streams live output or tails `local/run/last.log`.
+   - Detects sessions started outside Xmemlauncher (polling `um-*.scope`), acquires a desktop idle/screensaver inhibit while playing, provides one-click **Quick Play Desktop Shortcut** and **Open Folder** actions, and streams live output or tails `local/run/last.log`.
+   - **Inline Crash Recovery Card**: automatically diagnoses non-zero exits from the run log, exit code, active mods, and kernel `dmesg` (exit 53 / Proton DLL, stale binary, corrupt `packs.rpf`, GPU reset, OOM, title hang watchdog, or mod-related faults) and presents targeted one-click recovery buttons including **Launch Safe Mode (No Mods)**.
+   - **Recent Play Sessions & Playtime**: automatically indexes `local/run/play-*.log` into a cached session history showing total playtime, average and 1% low FPS, hitches, active commit/Proton/upscaler/mods, and automatic session-to-session FPS deltas with one-click commit rollback when a regression is detected.
+   - **Searchable & Filterable Logs**: filter live and loaded logs across `All`, `Errors`, `Warnings`, `Game`, and `Build`, search with `Ctrl+F`, and copy privacy-redacted snippets in one click.
+   - **Guided Setup & Verified Runtime Manager**: 4-step first-run onboarding wizard (also in the primary menu) walking through repository/game setup, hardware & Linux kernel preflight, SHA-512-verified GE-Proton installation plus AMD FSR 4 and Intel XeSS setup, and build/warm/save import.
 2. **Prepare & Build Workflow (`Prepare & Build`)**
    - Shares the same granular setup freshness checks, highlights out-of-date individual components (`mesa`, `vkd3d`, `dlls`, `prefix`) with live status pills, and runs only the minimal missing or out-of-date steps in dependency order.
    - Runs `./setup.sh`, `./setup.sh fsr4`, `./build.sh build`, `./run.sh shaders`, and `./run.sh warm` individually or in sequence with live progress output.
@@ -72,22 +83,29 @@ Optional companion flags with `--play`:
    - Scales setting cards proportionally with the window size (small, windowed, or maximized) and keeps selected values on the right side concise and un-truncated while showing full plain-English tradeoff details inside each dropdown popover.
    - Surfaces one-click companion banners when Frame Generation needs companion settings or when running below 4K without Separate 4K HUD Plane (`3840x2160`) enabled.
    - Preserves all comments, blank lines, ordering, custom values, and unknown variables verbatim; never touches `run.conf` until you explicitly click **Save to run.conf**.
+   - Includes a visual click-to-rebind **Keyboard & Mouse Bindings** editor (`native-keys.txt`, with duplicate-key conflict highlighting and 1-second live hot-reload) plus an **Extra Custom Overrides** editor for staging arbitrary custom variables in `run.conf`.
 4. **Shader & Pipeline Cache Status + Safe Pruning (`Shader & Pipeline Cache`)**
    - Shows binary build freshness, translated shader counts, `known-shaders.bin` / `known-pipelines.bin` / `native-id.bin` status, and every `native-*` pipeline cache directory with `.pso` count and disk usage.
    - Always marks and protects the active pipeline cache folder (as well as the companion standard/HWRT cache for your current checkout) from deletion, refuses pruning while the game or warming is active, and shows an explicit confirmation listing exact folders and GiB to be freed.
 5. **Hardware Detection & Strictly Opt-In Tuning (`Hardware & Tuning`)**
-   - Detects GPU model/architecture (AMD RDNA 2 / RDNA 3 / RDNA 4, NVIDIA, Intel), VRAM size, Resizable BAR status, CPU model/cores (including Ryzen X3D and 5800X3D detection), total system RAM, and display resolution.
+   - Detects GPU model/architecture (AMD RDNA 2 / RDNA 3 / RDNA 4, NVIDIA, Intel), VRAM size, Resizable BAR status, PCIe negotiated vs. maximum link width/speed, CPU model/cores (including Ryzen X3D and 5800X3D detection), total system RAM, display resolution, Linux `/dev/ntsync` availability, and `vm.max_map_count`.
    - Offers side-by-side hardware-tailored recommendations with plain-English explanations and explicit **Apply Selected** or **Decline & Keep Current** buttons (declining persists per hardware profile so it never nags or overrides your settings).
 6. **Non-Destructive Update Checker (Startup, Post-Play & Pre-Report)**
    - Checks at startup, right after a game or build session ends, and before creating a diagnostic report (plus a manual **Check Now** button) using read-only `git ls-remote` against your remote tracking branch — with no periodic background polling while playing.
    - Never mutates your working tree or `run.conf`. When behind, offers an optional clean fast-forward pull (`git pull --ff-only`) — including a **Pull Update First** option right inside the diagnostic report dialog if your checkout is behind upstream.
 
-7. **Gamescope (`Gamescope`)**
-   - Wraps `./run.sh play` as `gamescope <options> -- bash run.sh play` when switched on. Every gamescope option is a dropdown or switch (window mode, output and game resolution, refresh rate, upscaling filter and sharpness, scaling mode, HDR, adaptive sync, tearing, MangoHud, cursor grab, backend), with presets, an extra-arguments field and a live command preview. Stored in `launcher.json` under `gamescope`; shader translation and warming never use it.
+7. **Gamescope & Launch Wrappers (`Gamescope`)**
+   - Wraps `./run.sh play` in `gamescope`, Feral GameMode (`gamemoderun`), and/or MangoHud (`mangohud`, automatically deduplicated when Gamescope `--mangoapp` is enabled), plus an optional **Minimize Launcher While Playing** preference. Stored in `launcher.json`; shader translation and warming never use launch wrappers.
 8. **Open-Source Mods (`Mods`)**
    - Bazaar-inspired Libadwaita catalog of 23 curated open-source mods across Frameworks & Trainers (VISE, Kerosene, ViceHook), Player & Character, Gameplay & Features, and World & Activities, driven dynamically by `config/mods-catalog.json`.
-   - One-click **Install**, **Update**, and **Uninstall** delegate to `./tools/mod-install.sh` and `./tools/mod-uninstall.sh`, dynamically pulling the latest release archive, shallow git clone, or Codefloe package, verifying SHA-256 checksums when published, discarding temporary archives/sources, preserving user configs, and tracking every installed file in `local/mods/manifests/`.
-   - Automatic pre-flight checks inform you about missing framework dependencies (offering one-click dependency + mod installation) and mutually incompatible frameworks or mods before changing files.
+   - One-click **Install**, **Update**, **Enable/Disable in place** (preserving `.ini`/`.json` configs), **Check Updates** against GitHub releases, and **Uninstall** via `./tools/mod-install.sh` and `./tools/mod-uninstall.sh`, tracking every installed file in `local/mods/manifests/`.
+   - **Local & Unmanaged Mod Import with PE32+ Preflight**: discovers manually dropped `.asi`/`.dll`/`.luau` files, inspects PE64 headers/imports/exports fail-closed (rejecting 32-bit or corrupt binaries), auto-routes VISE plugins and Luau scripts, and copies same-stem config siblings.
+   - Automatic framework exclusivity checks (Kerosene vs. ViceHook vs. VISE), default mod bypass during Benchmarks (with an explicit opt-in toggle), **Mod Profiles** (built-in *Vanilla (All Mods Off)* plus reusable custom sets), an opt-in managed Linux PipeWire **Spotify Radio Bridge** (`playerctl`/`pactl`/`parec`), and an **Active & Installed Mods** section in diagnostic reports.
+9. **Saves & Profiles (`Saves`)**
+   - Read-only story save slot inspector reading XGameSave containers (both versioned and legacy formats) to show slot numbers, mission titles, timestamps, sizes, and container integrity without modifying active saves.
+   - Atomic same-volume backups (`saves-backup-v1-*`) taken automatically before git updates, branch switches, commit rollbacks, restores, and imports (plus an opt-in **Auto-Backup Before Play** toggle and **Backup With Note…**), retaining the 10 newest managed backups plus all backups under 24 hours old, with one-click restore, automatic rollback on error, and one-click Undo (also restores `tools/backup-saves.sh` `.tar.gz` archives).
+   - **Named Save Profiles**: create blank or cloned profiles (e.g., *Main Story*, *Modded Sandbox*, *Benchmark Save*) and switch atomically with safety snapshots.
+   - **Cross-Emulator Import & Sync Folder**: auto-detects compatible Linux save folders, previews slot overwrites/additions/merges from folders or `.tar.gz`/`.zip` archives, and monitors an optional Syncthing/Nextcloud sync folder to warn before Play if newer saves exist remotely.
 9. **Crash & Diagnostic Report (`Play & Status`, red card)**
    - Collects the last session's logs, `run.conf`, readiness, hardware, `vulkaninfo --summary`, kernel GPU messages, recent core dumps, git state and versions into `local/diagnostics/xmem-diagnostic-<UTC>.txt`, with the home folder and user name replaced. Lines that look like errors are listed at the top.
    - **Report on GitHub** opens a prefilled issue on `lobomfz/VIctory-xmem` and shows the file to attach; the dialog also points to a private message to the maintainers on Fluxer.
@@ -96,6 +114,9 @@ Optional companion flags with `--play`:
    - **Missing Programs** (Prepare & Build) reads setup's `install first:` lines and installs the packages with dnf, apt or pacman through `pkexec`, or inside the selected distrobox with its passwordless `sudo`. The program-to-package table is best-effort per distribution.
    - **Create a Build Container** makes a Fedora `development` distrobox and switches builds into it.
    - **Launcher updates**: when the checkout's launcher version is newer than the running one, a banner offers to run `./install-launcher.sh`.
+10. **Add to Steam (`Play & Status` and main menu)**
+    - Detects Native, Flatpak (`com.valvesoftware.Steam`), and Snap Steam installs and their `userdata` accounts, with a folder picker for custom Steam paths.
+    - Writes, updates, or removes a Non-Steam Game entry in `shortcuts.vdf` using `env -u LD_LIBRARY_PATH -u LD_PRELOAD` (plus `flatpak-spawn --host` for Flatpak Steam) and `--play --steam` (or opening Xmemlauncher directly). Saves a `shortcuts.vdf.xmemlauncher.bak` backup, keeps existing shortcuts, playtime, collections, and custom artwork intact when updating, exports a 256x256 PNG icon into Steam's `config/grid/` folder, and can grant Flatpak Steam's host Flatpak permission in one click.
 
 ## Flatpak Permissions
 
@@ -112,6 +133,14 @@ All core logic lives in `launcher/victory_launcher/core/` with zero GTK dependen
 ```sh
 PYTHONPATH=launcher python3 -m unittest discover -s launcher/tests -v
 ```
+
+## Non-Flatpak Portable Build & Translations
+
+- Build a relocatable Linux AppDir, portable `.tar.gz`, or `.AppImage` (with `appimagetool`) directly from source:
+  ```sh
+  python3 launcher/build_portable.py --appdir /tmp/Xmemlauncher.AppDir --tarball /tmp/Xmemlauncher-x86_64.tar.gz
+  ```
+- GNU `gettext` scaffolding lives in `launcher/victory_launcher/core/i18n.py` (domain `xmemlauncher`), falling back cleanly to English when no `.mo` catalog is installed for the active locale.
 
 ### Using an existing Nix shell
 

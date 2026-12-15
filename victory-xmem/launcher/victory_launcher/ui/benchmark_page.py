@@ -31,6 +31,7 @@ from victory_launcher.core.benchmark import (
     summarize_my_config,
 )
 from victory_launcher.core.hardware import HardwareProfile
+from victory_launcher.core.log_filter import strip_ansi
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.ui.charts import (
     BarItem,
@@ -351,6 +352,13 @@ class BenchmarkPage(Gtk.Box):
         self._gamescope_row.connect("notify::active", self._on_gamescope_toggled)
         adv_exp.add_row(self._gamescope_row)
 
+        self._allow_mods_row = Adw.SwitchRow(
+            title="Keep Community Mods Enabled (Non-Comparable)",
+            subtitle="Off by default (passes VICTORY_NO_MODS=1) so mods never affect route hooks or scores.",
+        )
+        self._allow_mods_row.connect("notify::active", self._on_allow_mods_toggled)
+        adv_exp.add_row(self._allow_mods_row)
+
         cmd_row = Adw.ActionRow(title="Command Preview")
         self._cmd_preview_lbl = Gtk.Label(
             label="",
@@ -507,13 +515,13 @@ class BenchmarkPage(Gtk.Box):
             editable=False,
             cursor_visible=False,
             monospace=True,
-            wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            wrap_mode=Gtk.WrapMode.NONE,
         )
         tv.add_css_class("log-view")
         sw = Gtk.ScrolledWindow(
             min_content_height=140,
             max_content_height=220,
-            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
             propagate_natural_width=False,
         )
         sw.add_css_class("log-frame")
@@ -1053,6 +1061,7 @@ class BenchmarkPage(Gtk.Box):
         phase: str | None = None,
         elapsed_s: float | None = None,
         frame_sample: FrameSample | None = None,
+        frame_samples: list[FrameSample] | tuple[FrameSample, ...] | None = None,
         log_line: str | None = None,
     ) -> None:
         if phase:
@@ -1061,11 +1070,23 @@ class BenchmarkPage(Gtk.Box):
             self._live_elapsed_lbl.set_label(f"{_format_mmss(elapsed_s)} / {_format_mmss(self._live_target_s)}")
             frac = min(1.0, elapsed_s / max(1.0, self._live_target_s))
             self._live_progress.set_fraction(frac)
-        if log_line is not None:
-            end_it = self._live_log_buf.get_end_iter()
-            self._live_log_buf.insert(end_it, log_line)
+        if log_line:
+            safe_chunk = strip_ansi(log_line.replace("\x00", "") if "\x00" in log_line else log_line)
+            if safe_chunk:
+                end_it = self._live_log_buf.get_end_iter()
+                self._live_log_buf.insert(end_it, safe_chunk)
+                if self._live_log_buf.get_line_count() > 4000:
+                    cut_start = self._live_log_buf.get_start_iter()
+                    ok, cut_end = self._live_log_buf.get_iter_at_line(1000)
+                    if ok:
+                        self._live_log_buf.delete(cut_start, cut_end)
+        added_samples: list[FrameSample] = []
         if frame_sample is not None:
-            self._live_frames.append(frame_sample)
+            added_samples.append(frame_sample)
+        if frame_samples:
+            added_samples.extend(frame_samples)
+        if added_samples:
+            self._live_frames.extend(added_samples)
             if len(self._live_frames) > 200:
                 self._live_frames = self._live_frames[-200:]
             pts = tuple((s.elapsed_s, s.fps) for s in self._live_frames)
@@ -1179,6 +1200,7 @@ class BenchmarkPage(Gtk.Box):
             self._duration_dropdown.set_selected(dur_idx)
             self._ground_wait_row.set_value(float(self._cfg.ground_wait_s))
             self._gamescope_row.set_active(self._cfg.use_gamescope)
+            self._allow_mods_row.set_active(self._cfg.allow_mods)
         finally:
             self._syncing_controls = False
         self._sync_runner_pill()
@@ -1201,6 +1223,7 @@ class BenchmarkPage(Gtk.Box):
                 minutes=self._cfg.minutes,
                 ground_wait_s=self._cfg.ground_wait_s,
                 use_gamescope=self._cfg.use_gamescope,
+                allow_mods=self._cfg.allow_mods,
             )
         )
 
@@ -1215,6 +1238,7 @@ class BenchmarkPage(Gtk.Box):
                 minutes=self._cfg.minutes,
                 ground_wait_s=self._cfg.ground_wait_s,
                 use_gamescope=self._cfg.use_gamescope,
+                allow_mods=self._cfg.allow_mods,
             )
         )
 
@@ -1234,6 +1258,7 @@ class BenchmarkPage(Gtk.Box):
                     minutes=minutes,
                     ground_wait_s=self._cfg.ground_wait_s,
                     use_gamescope=self._cfg.use_gamescope,
+                    allow_mods=self._cfg.allow_mods,
                 )
             )
 
@@ -1251,6 +1276,7 @@ class BenchmarkPage(Gtk.Box):
                     minutes=mins,
                     ground_wait_s=self._cfg.ground_wait_s,
                     use_gamescope=self._cfg.use_gamescope,
+                    allow_mods=self._cfg.allow_mods,
                 )
             )
 
@@ -1265,6 +1291,7 @@ class BenchmarkPage(Gtk.Box):
                 minutes=self._cfg.minutes,
                 ground_wait_s=int(row.get_value()),
                 use_gamescope=self._cfg.use_gamescope,
+                allow_mods=self._cfg.allow_mods,
             )
         )
 
@@ -1279,6 +1306,22 @@ class BenchmarkPage(Gtk.Box):
                 minutes=self._cfg.minutes,
                 ground_wait_s=self._cfg.ground_wait_s,
                 use_gamescope=row.get_active(),
+                allow_mods=self._cfg.allow_mods,
+            )
+        )
+
+    def _on_allow_mods_toggled(self, row: Adw.SwitchRow, _pspec: object) -> None:
+        if self._syncing_controls:
+            return
+        self._emit_config(
+            BenchmarkConfig(
+                profile=self._cfg.profile,
+                ray_tracing=self._cfg.ray_tracing,
+                route=self._cfg.route,
+                minutes=self._cfg.minutes,
+                ground_wait_s=self._cfg.ground_wait_s,
+                use_gamescope=self._cfg.use_gamescope,
+                allow_mods=row.get_active(),
             )
         )
 

@@ -12,6 +12,7 @@ pub mod logging;
 pub mod menu;
 pub mod pad;
 pub mod policy;
+pub mod qam;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

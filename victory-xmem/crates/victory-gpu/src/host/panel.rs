@@ -28,24 +28,28 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
 use windows::core::{PCSTR, PCWSTR, s, w};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_F10, VK_LEFT,
-    VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
+    GetAsyncKeyState, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3,
+    VK_F8, VK_F10, VK_F11, VK_LBUTTON, VK_LEFT, VK_MENU, VK_NUMPAD0, VK_OEM_4, VK_OEM_6,
+    VK_OEM_MINUS, VK_OEM_PLUS, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
-use victory_core::menu;
+use victory_core::{menu, qam};
+
+mod console;
 
 const EVERY: Duration = Duration::from_millis(250);
 const GRAPH_BARS: usize = 110;
@@ -65,6 +69,41 @@ const FPS_SIZE: (u32, u32) = (276, 26);
 /// The first run's notice, a box at the bottom left.
 const MODE_NOTICE: u8 = 5;
 const NOTICE_SIZE: (u32, u32) = (360, 82);
+/// Pindu-inspired right-docked Quick Access Menu (`F11` / `Ctrl+2` / `LB+RB+View`).
+const MODE_QAM: u8 = 6;
+const QAM_SIZE: (u32, u32) = (368, 520);
+const QAM_VISIBLE_ROWS: usize = 20;
+const QAM_ROW_H: i32 = 17;
+const QAM_STRIP_Y: i32 = 28;
+const QAM_LIST_Y: i32 = 55;
+
+/// Shared scrolling window calculation for both `paint_qam` and mouse hit-testing.
+fn qam_visible_window(total: usize, focused_idx: Option<usize>) -> (usize, usize) {
+    let shown = total.min(QAM_VISIBLE_ROWS);
+    let focus_pos = focused_idx.unwrap_or(0);
+    let first = focus_pos
+        .saturating_sub(shown.saturating_sub(3))
+        .min(total.saturating_sub(shown));
+    (first, shown)
+}
+
+/// Last drawn render-target rectangle for QAM mouse hit-testing.
+#[derive(Clone, Copy)]
+struct QamScreenRect {
+    rt_w: u32,
+    rt_h: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+}
+
+/// Character width in pixels sizing the right-docked QAM drawer to ~84% height / ~34% width.
+fn qam_advance(width: u32, height: u32) -> i32 {
+    let by_height = height as f64 * 0.84 * 6.0 / f64::from(QAM_SIZE.1);
+    let by_width = width as f64 * 0.34 * 6.0 / f64::from(QAM_SIZE.0);
+    (by_height.min(by_width).round() as i32).clamp(base_advance(height), ADVANCE_MAX)
+}
 /// Width in units, and the most setting rows shown at once (more scroll).
 const MENU_WIDE: u32 = 660;
 const MENU_ROWS: usize = 22;
@@ -111,8 +150,8 @@ const BG_G: u8 = 0;
 const BG_B: u8 = 0;
 
 const SHADER_SRC: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
-cbuffer Size : register(b0) { float2 panel_size; float scale; float hdr_mode; };
+#define RS "RootConstants(num32BitConstants=5, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Size : register(b0) { float2 panel_size; float scale; float hdr_mode; float style_mode; };
 Texture2D<float4> hud : register(t0);
 SamplerState samp : register(s0);
 
@@ -155,41 +194,77 @@ float rounded_box_sdf(float2 p, float2 half_size, float radius) {
 float4 ps(V v) : SV_Target {
     float2 px = v.uv * panel_size;
     float2 half_size = panel_size * 0.5;
-    float sdf = rounded_box_sdf(px - half_size, half_size - 0.5, 7.0 * scale);
-    float mask = 1.0 - smoothstep(-0.75, 0.75, sdf);
-    if (mask <= 0.001) discard;
+    float3 col;
+    float alpha;
 
-    float3 src = hud.SampleLevel(samp, v.uv, 0).rgb;
-    float diff = max(src.r, max(src.g, src.b));
-    float fg = saturate(diff * 10.0);
+    if (style_mode < 0.5) {
+        // PC mode: rounded obsidian-glass tactical HUD with red->orange top racing bar.
+        float sdf = rounded_box_sdf(px - half_size, half_size - 0.5, 7.0 * scale);
+        float mask = 1.0 - smoothstep(-0.75, 0.75, sdf);
+        if (mask <= 0.001) discard;
 
-    // Pure #000000 anchor with a subtle 4-corner warm obsidian glass sheen
-    // (slightly lifted at top-right so the card reads cleanly over dark scenes).
-    float3 tl = float3(0.014, 0.011, 0.013);
-    float3 tr = float3(0.082, 0.044, 0.040);
-    float3 bl = float3(0.000, 0.000, 0.000);
-    float3 br = float3(0.030, 0.022, 0.023);
-    float3 bg = lerp(lerp(tl, tr, v.uv.x), lerp(bl, br, v.uv.x), v.uv.y);
+        float3 src = hud.SampleLevel(samp, v.uv, 0).rgb;
+        float diff = max(src.r, max(src.g, src.b));
+        float fg = saturate(diff * 10.0);
 
-    // Additive fallback avoids dark anti-aliased glyph halos on the warmer top-right.
-    float3 col = saturate(src + bg * (1.0 - fg));
-    float alpha = lerp(0.84, 0.99, fg) * mask;
+        // Pure #000000 anchor with a subtle 4-corner warm obsidian glass sheen
+        // (slightly lifted at top-right so the card reads cleanly over dark scenes).
+        float3 tl = float3(0.014, 0.011, 0.013);
+        float3 tr = float3(0.082, 0.044, 0.040);
+        float3 bl = float3(0.000, 0.000, 0.000);
+        float3 br = float3(0.030, 0.022, 0.023);
+        float3 bg = lerp(lerp(tl, tr, v.uv.x), lerp(bl, br, v.uv.x), v.uv.y);
 
-    // Brand top racing stripe: #D91A22 (red) -> #F77502 (orange).
-    float3 brand_red = float3(217.0 / 255.0, 26.0 / 255.0, 34.0 / 255.0);
-    float3 brand_orange = float3(247.0 / 255.0, 117.0 / 255.0, 2.0 / 255.0);
-    float3 brand = lerp(brand_red, brand_orange, smoothstep(0.05, 0.95, v.uv.x));
-    float top_bar = (1.0 - smoothstep(1.8 * scale, 2.7 * scale, px.y)) * mask;
-    col = lerp(col, brand, top_bar * 0.96);
-    alpha = max(alpha, top_bar * 0.96 * mask);
+        // Additive fallback avoids dark anti-aliased glyph halos on the warmer top-right.
+        col = saturate(src + bg * (1.0 - fg));
+        alpha = lerp(0.84, 0.99, fg) * mask;
 
-    // Hairline border fading from a warm brand rim near the top to dark carbon.
-    float edge = sdf / scale;
-    float border = smoothstep(-1.5, -0.55, edge) * (1.0 - smoothstep(-0.35, 0.55, edge));
-    float top_glow = 1.0 - smoothstep(0.0, 0.35, v.uv.y);
-    float3 border_col = lerp(float3(0.28, 0.24, 0.25), brand, top_glow * 0.65);
-    col = lerp(col, border_col, border * 0.68);
-    alpha = max(alpha, border * 0.72 * mask);
+        // Brand top racing stripe: #D91A22 (red) -> #F77502 (orange).
+        float3 brand_red = float3(217.0 / 255.0, 26.0 / 255.0, 34.0 / 255.0);
+        float3 brand_orange = float3(247.0 / 255.0, 117.0 / 255.0, 2.0 / 255.0);
+        float3 brand = lerp(brand_red, brand_orange, smoothstep(0.05, 0.95, v.uv.x));
+        float top_bar = (1.0 - smoothstep(1.8 * scale, 2.7 * scale, px.y)) * mask;
+        col = lerp(col, brand, top_bar * 0.96);
+        alpha = max(alpha, top_bar * 0.96 * mask);
+
+        // Hairline border fading from a warm brand rim near the top to dark carbon.
+        float edge = sdf / scale;
+        float border = smoothstep(-1.5, -0.55, edge) * (1.0 - smoothstep(-0.35, 0.55, edge));
+        float top_glow = 1.0 - smoothstep(0.0, 0.35, v.uv.y);
+        float3 border_col = lerp(float3(0.28, 0.24, 0.25), brand, top_glow * 0.65);
+        col = lerp(col, border_col, border * 0.68);
+        alpha = max(alpha, border * 0.72 * mask);
+    } else {
+        // Console mode (Pindu Lobby dark glass #0C0D11 with subtle white hairline edge).
+        float3 base_bg = float3(12.0 / 255.0, 13.0 / 255.0, 17.0 / 255.0);
+        float3 src = hud.SampleLevel(samp, v.uv, 0).rgb;
+        float fg = saturate(length(src - base_bg) * 8.0);
+
+        if (style_mode < 1.5) {
+            // 1.0: Floating rounded glass card (F3 diagnostics HUD / first-run notice).
+            float sdf = rounded_box_sdf(px - half_size, half_size - 0.5, 12.0 * scale);
+            float mask = 1.0 - smoothstep(-0.75, 0.75, sdf);
+            if (mask <= 0.001) discard;
+
+            col = src;
+            alpha = lerp(0.86, 0.99, fg) * mask;
+
+            float edge = sdf / scale;
+            float border = smoothstep(-1.35, -0.45, edge) * (1.0 - smoothstep(-0.25, 0.55, edge));
+            col = lerp(col, float3(1.0, 1.0, 1.0), border * 0.16);
+            alpha = max(alpha, border * 0.30 * mask);
+        } else {
+            // 2.0: Full-height right-docked QAM drawer (left hairline border).
+            // 3.0: Full-height left-docked F1 Menu drawer (right hairline border).
+            col = src;
+            alpha = lerp(0.90, 0.99, fg);
+
+            float edge_dist = (style_mode < 2.5) ? px.x : (panel_size.x - px.x);
+            float edge_line = 1.0 - smoothstep(0.6 * scale, 1.35 * scale, edge_dist);
+            col = lerp(col, float3(1.0, 1.0, 1.0), edge_line * 0.16);
+            alpha = max(alpha, edge_line * 0.35);
+        }
+    }
 
     if (hdr_mode > 0.5) {
         float3 lin = srgb_to_linear(col);
@@ -363,9 +438,33 @@ fn apply(chord: Chord) {
 static MENU: std::sync::Mutex<Option<menu::Menu>> = std::sync::Mutex::new(None);
 /// Set when what the menu shows changed.
 static MENU_CHANGED: AtomicBool = AtomicBool::new(false);
+/// The Quick Access Menu while it is open (coexists cleanly with classic F1).
+static QAM: std::sync::Mutex<Option<qam::QamState>> = std::sync::Mutex::new(None);
+/// Set when what the QAM shows changed.
+static QAM_CHANGED: AtomicBool = AtomicBool::new(false);
 
 fn menu_open() -> bool {
     MENU.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+fn qam_open() -> bool {
+    QAM.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+fn close_f1_menu() {
+    let mut guard = MENU.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.take().is_some() {
+        menu::set_open(false);
+        MENU_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn close_qam() {
+    let mut guard = QAM.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.take().is_some() {
+        qam::set_open(false);
+        QAM_CHANGED.store(true, Ordering::Relaxed);
+    }
 }
 
 fn menu_file() -> Option<std::path::PathBuf> {
@@ -430,6 +529,9 @@ impl MenuKeys {
         let open = guard.is_some();
         let toggled = pressed & 1 != 0 || (open && pressed & 2 != 0);
         if toggled {
+            if !open {
+                close_qam();
+            }
             menu::set_open(!open);
         }
         if toggled {
@@ -466,11 +568,14 @@ impl MenuKeys {
                 _ => edited = false,
             }
             if edited && pressed & 0b1100 == 0 {
-                if m.settings
-                    .get(m.selected)
-                    .is_some_and(|s| s.name == "VICTORY_PANEL")
-                {
-                    set_mode(mode_named(m.effective(m.selected).0));
+                if let Some(s) = m.settings.get(m.selected) {
+                    if s.name == "VICTORY_PANEL" {
+                        set_mode(mode_named(m.effective(m.selected).0));
+                    } else if s.name == "VICTORY_OVERLAY_STYLE" {
+                        qam::set_overlay_style(qam::parse_overlay_style(Some(
+                            m.effective(m.selected).0,
+                        )));
+                    }
                 }
                 if let Some(path) = menu_file() {
                     if let Err(e) = m.save(&path) {
@@ -481,6 +586,400 @@ impl MenuKeys {
         }
         MENU_CHANGED.store(true, Ordering::Relaxed);
     }
+}
+
+/// Keyboard, mouse, and gamepad controller for the Quick Access Menu (`F11`,
+/// `Ctrl+2`, `LB+RB+View`, `Guide+A`, or Steam Deck `Misc1`).
+#[derive(Default)]
+struct QamController {
+    held_keys: u16,
+    ctrl_two_held: bool,
+    kb_held_nav: Option<qam::QamInput>,
+    kb_held_since: Option<Instant>,
+    kb_last_repeat: Option<Instant>,
+    mouse_left_held: bool,
+    mouse_right_held: bool,
+    last_mouse_logical: Option<(i32, i32)>,
+    pad: qam::QamPadDecoder,
+    last_ipc: Option<Instant>,
+}
+
+const KB_REPEAT_DELAY: Duration = Duration::from_millis(320);
+const KB_REPEAT_RATE: Duration = Duration::from_millis(110);
+
+fn qam_cursor_logical(rect: QamScreenRect, logical_size: (u32, u32)) -> Option<(i32, i32, bool)> {
+    if rect.rt_w == 0 || rect.rt_h == 0 || rect.w == 0 || rect.h == 0 {
+        return None;
+    }
+    // SAFETY: plain foreground window and client cursor queries on our process window.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    let hwnd = HWND(hwnd);
+    let mut pt = POINT::default();
+    let mut client = RECT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_err()
+            || !ScreenToClient(hwnd, &mut pt).as_bool()
+            || GetClientRect(hwnd, &mut client).is_err()
+        {
+            return None;
+        }
+    }
+    let cw = (client.right - client.left) as i64;
+    let ch = (client.bottom - client.top) as i64;
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+    let rx = (i64::from(pt.x) * i64::from(rect.rt_w) / cw) as i32;
+    let ry = (i64::from(pt.y) * i64::from(rect.rt_h) / ch) as i32;
+    let inside = rx >= rect.x
+        && rx < rect.x + rect.w as i32
+        && ry >= rect.y
+        && ry < rect.y + rect.h as i32;
+    let ux = ((i64::from(rx - rect.x) * i64::from(logical_size.0)) / i64::from(rect.w)) as i32;
+    let uy = ((i64::from(ry - rect.y) * i64::from(logical_size.1)) / i64::from(rect.h)) as i32;
+    Some((ux, uy, inside))
+}
+
+impl QamController {
+    fn poll(&mut self, snap: Option<&Snapshot>, screen_rect: Option<QamScreenRect>) {
+        if !qam::enabled() {
+            return;
+        }
+        let now = Instant::now();
+        let focused = foreground_is_ours();
+        let mut events: Vec<qam::QamInput> = Vec::new();
+
+        if focused {
+            let toggle_vk = qam_toggle_vk();
+            let ctrl = key_down(VK_CONTROL);
+            let shift = key_down(VK_SHIFT);
+            let alt = key_down(VK_MENU);
+            let ctrl_two = ctrl && !shift && !alt && key_down(b'2' as u16);
+            if ctrl_two && !self.ctrl_two_held {
+                events.push(qam::QamInput::Toggle);
+            }
+            self.ctrl_two_held = ctrl_two;
+
+            const QAM_KEYS: [u16; 10] = [
+                VK_ESCAPE,
+                VK_UP,
+                VK_DOWN,
+                VK_LEFT,
+                VK_RIGHT,
+                VK_RETURN,
+                VK_BACK,
+                VK_OEM_4, // '['
+                VK_OEM_6, // ']'
+                b'Q' as u16,
+            ];
+            let mut held = 0u16;
+            // Require unmodified toggle key so mod chords like Ctrl+Shift+F11 never collide.
+            if !ctrl && !shift && !alt && key_down(toggle_vk) {
+                held |= 1 << 0;
+            }
+            for (i, &vk) in QAM_KEYS.iter().enumerate() {
+                if key_down(vk) {
+                    held |= 1 << (i + 1);
+                }
+            }
+            if key_down(b'E' as u16) {
+                held |= 1 << 11;
+            }
+            let pressed = held & !self.held_keys;
+            self.held_keys = held;
+
+            if pressed & (1 << 0) != 0 {
+                events.push(qam::QamInput::Toggle);
+            }
+            if qam_open() {
+                if pressed & (1 << 1) != 0 || pressed & (1 << 7) != 0 {
+                    events.push(qam::QamInput::Back);
+                }
+                let kb_dir = if held & (1 << 2) != 0 {
+                    Some(qam::QamInput::Up)
+                } else if held & (1 << 3) != 0 {
+                    Some(qam::QamInput::Down)
+                } else if held & (1 << 4) != 0 {
+                    Some(qam::QamInput::Left)
+                } else if held & (1 << 5) != 0 {
+                    Some(qam::QamInput::Right)
+                } else {
+                    None
+                };
+                if let Some(dir) = kb_dir {
+                    let emit = if self.kb_held_nav != Some(dir) {
+                        self.kb_held_nav = Some(dir);
+                        self.kb_held_since = Some(now);
+                        self.kb_last_repeat = Some(now);
+                        true
+                    } else if self
+                        .kb_held_since
+                        .is_some_and(|s| now.saturating_duration_since(s) >= KB_REPEAT_DELAY)
+                        && self
+                            .kb_last_repeat
+                            .is_some_and(|r| now.saturating_duration_since(r) >= KB_REPEAT_RATE)
+                    {
+                        self.kb_last_repeat = Some(now);
+                        true
+                    } else {
+                        false
+                    };
+                    if emit {
+                        events.push(dir);
+                    }
+                } else {
+                    self.kb_held_nav = None;
+                    self.kb_held_since = None;
+                    self.kb_last_repeat = None;
+                }
+                if pressed & (1 << 6) != 0 {
+                    events.push(qam::QamInput::Activate);
+                }
+                if pressed & (1 << 8) != 0 || pressed & (1 << 10) != 0 {
+                    events.push(qam::QamInput::PrevTab);
+                }
+                if pressed & (1 << 9) != 0 || pressed & (1 << 11) != 0 {
+                    events.push(qam::QamInput::NextTab);
+                }
+
+                // Desktop mouse hit-testing inside the QAM drawer (tabs, rows, outside dismiss).
+                let lbtn = key_down(VK_LBUTTON);
+                let rbtn = key_down(VK_RBUTTON);
+                let l_pressed = lbtn && !self.mouse_left_held;
+                let r_pressed = rbtn && !self.mouse_right_held;
+                self.mouse_left_held = lbtn;
+                self.mouse_right_held = rbtn;
+                let is_console = qam::overlay_style() == qam::OverlayStyle::Console;
+                let logical_size = if is_console {
+                    console::QAM_CONSOLE_SIZE
+                } else {
+                    QAM_SIZE
+                };
+                if let Some(rect) = screen_rect
+                    && let Some((ux, uy, inside)) = qam_cursor_logical(rect, logical_size)
+                {
+                    let moved = self.last_mouse_logical != Some((ux, uy));
+                    self.last_mouse_logical = Some((ux, uy));
+                    if !inside {
+                        if l_pressed {
+                            events.push(qam::QamInput::Toggle);
+                        }
+                    } else if is_console {
+                        let hit = {
+                            let guard = QAM.lock().unwrap_or_else(|e| e.into_inner());
+                            guard
+                                .as_ref()
+                                .and_then(|q| console::hit_test_qam_console(q, ux, uy))
+                        };
+                        match hit {
+                            Some(console::ConsoleHit::HeaderBack) => {
+                                if l_pressed {
+                                    events.push(qam::QamInput::Back);
+                                }
+                            }
+                            Some(console::ConsoleHit::Tab(tab)) => {
+                                if l_pressed {
+                                    events.push(qam::QamInput::SelectTab(tab));
+                                }
+                            }
+                            Some(console::ConsoleHit::Row {
+                                row_idx,
+                                arrow_left,
+                            }) => {
+                                if l_pressed {
+                                    match arrow_left {
+                                        Some(true) => events.push(qam::QamInput::Left),
+                                        Some(false) => events.push(qam::QamInput::Right),
+                                        None => events.push(qam::QamInput::ClickRow {
+                                            row_idx,
+                                            secondary: false,
+                                        }),
+                                    }
+                                } else if r_pressed {
+                                    events.push(qam::QamInput::ClickRow {
+                                        row_idx,
+                                        secondary: true,
+                                    });
+                                } else if moved {
+                                    events.push(qam::QamInput::FocusRow(row_idx));
+                                }
+                            }
+                            None => {}
+                        }
+                    } else if uy < QAM_STRIP_Y {
+                        if l_pressed {
+                            let in_bridge = QAM
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .is_some_and(|q| q.active_bridge_mod.is_some());
+                            if in_bridge {
+                                events.push(qam::QamInput::Back);
+                            }
+                        }
+                    } else if (QAM_STRIP_Y..=QAM_STRIP_Y + 18).contains(&uy) {
+                        if l_pressed && ux >= 10 && ux < QAM_SIZE.0 as i32 - 10 {
+                            let tab_w = (QAM_SIZE.0 as i32 - 20) / qam::QamTab::ALL.len() as i32;
+                            let idx = ((ux - 10) / tab_w).clamp(0, qam::QamTab::ALL.len() as i32 - 1)
+                                as usize;
+                            events.push(qam::QamInput::SelectTab(qam::QamTab::ALL[idx]));
+                        }
+                    } else if uy >= QAM_LIST_Y {
+                        let slot = ((uy - QAM_LIST_Y) / QAM_ROW_H) as usize;
+                        let hit_row = {
+                            let guard = QAM.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.as_ref().and_then(|q| {
+                                let rows = q.rows();
+                                let (first, shown) =
+                                    qam_visible_window(rows.len(), q.clamped_row_index(&rows));
+                                (slot < shown).then_some(first + slot)
+                            })
+                        };
+                        if let Some(row_idx) = hit_row {
+                            if l_pressed {
+                                events.push(qam::QamInput::ClickRow {
+                                    row_idx,
+                                    secondary: false,
+                                });
+                            } else if r_pressed {
+                                events.push(qam::QamInput::ClickRow {
+                                    row_idx,
+                                    secondary: true,
+                                });
+                            } else if moved {
+                                events.push(qam::QamInput::FocusRow(row_idx));
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.kb_held_nav = None;
+                self.mouse_left_held = key_down(VK_LBUTTON);
+                self.mouse_right_held = key_down(VK_RBUTTON);
+                self.last_mouse_logical = None;
+            }
+
+            let pad_events = self.pad.poll(qam::pad_snapshot(), qam_open(), now);
+            events.extend(pad_events);
+        } else {
+            self.held_keys = 0;
+            self.ctrl_two_held = false;
+            self.kb_held_nav = None;
+            self.mouse_left_held = false;
+            self.mouse_right_held = false;
+            self.last_mouse_logical = None;
+        }
+
+        if !events.is_empty() {
+            let mut guard = QAM.lock().unwrap_or_else(|e| e.into_inner());
+            for ev in events {
+                if ev == qam::QamInput::Toggle {
+                    if guard.is_some() {
+                        *guard = None;
+                        qam::set_open(false);
+                    } else {
+                        close_f1_menu();
+                        let state = qam::QamState::load(
+                            &std::path::PathBuf::from(
+                                std::env::var_os("VICTORY_MENU_DEFS").unwrap_or_default(),
+                            ),
+                            menu_file(),
+                            &menu::state_dir().unwrap_or_default(),
+                            qam::overlay_dir_from_env(),
+                            mode_cell().load(Ordering::Relaxed),
+                            CORNER.load(Ordering::Relaxed),
+                            SCALE_STEPS.load(Ordering::Relaxed),
+                        );
+                        *guard = Some(state);
+                        qam::set_open(true);
+                    }
+                    QAM_CHANGED.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                let Some(q) = guard.as_mut() else { continue };
+                let (cmd, should_close) = q.handle_input(ev);
+                match cmd {
+                    qam::QamCommand::None => {}
+                    qam::QamCommand::Redraw => {}
+                    qam::QamCommand::SetHudMode(m) => set_mode(m),
+                    qam::QamCommand::SetHudCorner(c) => CORNER.store(c, Ordering::Relaxed),
+                    qam::QamCommand::StepHudScale(d) => {
+                        apply(if d > 0 { Chord::Grow } else { Chord::Shrink });
+                    }
+                    qam::QamCommand::ResetHudScale => apply(Chord::Reset),
+                    qam::QamCommand::ResetHudStats => apply(Chord::ResetStats),
+                    qam::QamCommand::SetOverlayStyle(_) => {}
+                    qam::QamCommand::SaveAndRestart => leave(&q.menu, true),
+                    qam::QamCommand::StartBenchmark { rt, minutes } => {
+                        let tag = format!("{}:{minutes}", if rt { "rt" } else { "nort" });
+                        leave_with(&q.menu, Some(&tag));
+                    }
+                    qam::QamCommand::QuitGame => leave(&q.menu, false),
+                }
+                if should_close {
+                    *guard = None;
+                    qam::set_open(false);
+                }
+                QAM_CHANGED.store(true, Ordering::Relaxed);
+            }
+        }
+
+        // Refresh host IPC state & publish live game telemetry at ~2 Hz while QAM is open.
+        let due = self
+            .last_ipc
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(500));
+        if due {
+            let mut guard = QAM.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(q) = guard.as_mut() {
+                let telem = snap.map(|s| qam::GameTelemetry {
+                    fps: s.fps,
+                    ms: s.ms,
+                    low_1pct_fps: s.low_1pct_fps,
+                    vram_used_mb: s.vram_used >> 20,
+                    vram_budget_mb: s.vram_budget >> 20,
+                    draws: s.c[0] as u64,
+                    hud_mode: match mode_cell().load(Ordering::Relaxed) {
+                        MODE_HIDDEN => "off",
+                        MODE_COMPACT => "compact",
+                        MODE_FPS => "fps",
+                        _ => "full",
+                    }
+                    .to_owned(),
+                    fps_cap_label: q.fps_cap_label().to_owned(),
+                    fsr_sharpness: q.fsr_sharpness_value(),
+                    controller_connected: qam::pad_snapshot().connected,
+                    qam_open: true,
+                });
+                if q.refresh_ipc(telem.as_ref()) {
+                    QAM_CHANGED.store(true, Ordering::Relaxed);
+                }
+                self.last_ipc = Some(now);
+            }
+        }
+    }
+}
+
+fn qam_toggle_vk() -> u16 {
+    static KEY: OnceLock<u16> = OnceLock::new();
+    *KEY.get_or_init(|| {
+        match std::env::var("VICTORY_QAM_KEY")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .as_deref()
+        {
+            Some("F6") => 0x75,
+            Some("F7") => 0x76,
+            Some("F8") => VK_F8,
+            Some("F9") => 0x78,
+            Some("F11") => VK_F11,
+            Some("HOME") => 0x24,
+            _ => VK_F11,
+        }
+    })
 }
 
 /// `F3` state between frames. A plain `F3` tap hides / shows on release, so
@@ -1009,6 +1508,7 @@ struct GdiSurface {
     /// Width in pixels of ten regular-font characters; a unit is a sixth of
     /// a character on both axes.
     ten_chars: i32,
+    console: bool,
     dc: HDC,
     bmp: HBITMAP,
     old_bmp: HGDIOBJ,
@@ -1016,7 +1516,8 @@ struct GdiSurface {
     font_head: HFONT,
     font_bold: HFONT,
     font_reg: HFONT,
-    bits: *const u8,
+    font_small: HFONT,
+    bits: *mut u8,
 }
 
 // SAFETY: owned exclusively by `Panel` under the presenter mutex.
@@ -1024,13 +1525,14 @@ unsafe impl Send for GdiSurface {}
 
 impl Drop for GdiSurface {
     fn drop(&mut self) {
-        // SAFETY: resources created by `GdiSurface::new`.
+        // SAFETY: resources created by `GdiSurface::new_styled`.
         unsafe {
             let _ = SelectObject(self.dc, self.old_bmp);
             let _ = DeleteObject(self.font_hero.into());
             let _ = DeleteObject(self.font_head.into());
             let _ = DeleteObject(self.font_bold.into());
             let _ = DeleteObject(self.font_reg.into());
+            let _ = DeleteObject(self.font_small.into());
             let _ = DeleteObject(self.bmp.into());
             let _ = DeleteDC(self.dc);
         }
@@ -1054,6 +1556,28 @@ fn make_font(height: i32, weight: i32, face: PCWSTR) -> HFONT {
             CLIP_DEFAULT_PRECIS,
             ANTIALIASED_QUALITY,
             (FIXED_PITCH.0 | FF_MODERN.0) as u32,
+            face,
+        )
+    }
+}
+
+fn make_sans_font(height: i32, weight: i32, face: PCWSTR) -> HFONT {
+    // SAFETY: plain GDI proportional TrueType font creation (Adwaita Sans / sans fallback).
+    unsafe {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            (VARIABLE_PITCH.0 | FF_SWISS.0) as u32,
             face,
         )
     }
@@ -1105,18 +1629,53 @@ fn font_for_advance(dc: HDC, face: PCWSTR, advance: i32) -> (HFONT, i32, i32) {
 }
 
 impl GdiSurface {
+    #[cfg(test)]
     fn new(wide: u32, tall: u32, advance: i32) -> Option<Self> {
+        Self::new_styled(wide, tall, advance, false, false)
+    }
+
+    fn new_styled(
+        wide: u32,
+        tall: u32,
+        scale: i32,
+        console: bool,
+        exact_ten_chars: bool,
+    ) -> Option<Self> {
         // SAFETY: self-contained GDI memory DC + top-down 32-bit BGRA DIB section.
         unsafe {
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
                 return None;
             }
-            let face = w!("DejaVu Sans Mono");
-            let (font_reg, em, ten_chars) = font_for_advance(dc, face, advance);
-            let font_bold = make_font(em, FW_BOLD.0 as i32, face);
-            let font_head = make_font((em * 6 + 2) / 5, FW_BOLD.0 as i32, face);
-            let font_hero = make_font((em * 8 + 2) / 5, FW_BOLD.0 as i32, face);
+            let (font_reg, font_bold, font_head, font_hero, font_small, ten_chars) = if console {
+                let ten_chars = if exact_ten_chars {
+                    scale.max(50)
+                } else {
+                    (scale * 10).max(50)
+                };
+                let adv_f = f64::from(ten_chars) / 10.0;
+                let em = ((adv_f * 1.46).round() as i32).max(10);
+                let face = w!("Adwaita Sans");
+                (
+                    make_sans_font(em, FW_NORMAL.0 as i32, face),
+                    make_sans_font(em, FW_SEMIBOLD.0 as i32, face),
+                    make_sans_font(((f64::from(em) * 1.32).round() as i32).max(em + 2), FW_BOLD.0 as i32, face),
+                    make_sans_font(((f64::from(em) * 1.72).round() as i32).max(em + 4), FW_BOLD.0 as i32, face),
+                    make_sans_font(((f64::from(em) * 0.80).round() as i32).max(9), FW_MEDIUM.0 as i32, face),
+                    ten_chars,
+                )
+            } else {
+                let face = w!("DejaVu Sans Mono");
+                let (font_reg, em, ten_chars) = font_for_advance(dc, face, scale);
+                (
+                    font_reg,
+                    make_font(em, FW_BOLD.0 as i32, face),
+                    make_font((em * 6 + 2) / 5, FW_BOLD.0 as i32, face),
+                    make_font((em * 8 + 2) / 5, FW_BOLD.0 as i32, face),
+                    make_font((em * 4 + 2) / 5, FW_NORMAL.0 as i32, face),
+                    ten_chars,
+                )
+            };
             let unit = |v: u32| ((v as i32 * ten_chars * 2 + 60).div_euclid(120)) as u32;
             let (w, h) = (unit(wide), unit(tall));
             let free = || {
@@ -1124,6 +1683,7 @@ impl GdiSurface {
                 let _ = DeleteObject(font_head.into());
                 let _ = DeleteObject(font_bold.into());
                 let _ = DeleteObject(font_reg.into());
+                let _ = DeleteObject(font_small.into());
                 let _ = DeleteDC(dc);
             };
             let bmi = BITMAPINFO {
@@ -1156,6 +1716,7 @@ impl GdiSurface {
                 h,
                 wide: wide as i32,
                 ten_chars,
+                console,
                 dc,
                 bmp,
                 old_bmp,
@@ -1163,6 +1724,7 @@ impl GdiSurface {
                 font_head,
                 font_bold,
                 font_reg,
+                font_small,
                 bits: bits.cast(),
             })
         }
@@ -1207,7 +1769,7 @@ impl GdiSurface {
         let avail = self.px(x + max_w) - left;
         let need = text_width(self.dc, font, &wide);
         let n = wide.len() as i32;
-        let squeeze = if need > avail {
+        let squeeze = if !self.console && need > avail {
             ((need - avail + n - 1) / n).min((self.ten_chars / 30).max(1))
         } else {
             0
@@ -1253,6 +1815,26 @@ impl GdiSurface {
         let need_px = text_width(self.dc, font, &wide);
         let need_u = ((need_px * 60 + self.ten_chars - 1) / self.ten_chars).min(max_w);
         self.text(font, right_x - need_u, y, need_u, s, col)
+    }
+
+    /// Draw `s` horizontally centered inside `[x, x + max_w)`.
+    fn text_center(
+        &self,
+        font: HFONT,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        s: &str,
+        col: COLORREF,
+    ) -> i32 {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        if wide.is_empty() || max_w <= 0 {
+            return 0;
+        }
+        let need_px = text_width(self.dc, font, &wide);
+        let need_u = ((need_px * 60 + self.ten_chars - 1) / self.ten_chars).min(max_w);
+        let left = x + ((max_w - need_u) / 2).max(0);
+        self.text(font, left, y, need_u, s, col)
     }
 
     /// Header line for a horizontal metric bar: bold white title and optional
@@ -1343,7 +1925,11 @@ impl GdiSurface {
                 right,
                 bottom,
             },
-            COL_TRACK,
+            if self.console {
+                console::CONSOLE_TRACK
+            } else {
+                COL_TRACK
+            },
         );
         let denom = scale.max(1) as f64;
         let mut acc_bytes = 0u64;
@@ -1414,7 +2000,17 @@ impl GdiSurface {
     /// median-relative spike highlighting. Returns `(width_units, ceiling_ms, median_ms)`.
     fn graph(&self, s: &Snapshot, gx: i32, gy: i32, bars_max: usize, gh: i32) -> (i32, f32, f32) {
         let gw = (bars_max as i32) * 3;
-        self.fill_rect(gx, gy, gx + gw, gy + gh, COL_TRACK);
+        let track_col = if self.console {
+            console::CONSOLE_TRACK
+        } else {
+            COL_TRACK
+        };
+        let rule_col = if self.console {
+            console::CONSOLE_RULE
+        } else {
+            COL_RULE
+        };
+        self.fill_rect(gx, gy, gx + gw, gy + gh, track_col);
         let skip = s.bars_ms.len().saturating_sub(bars_max);
         let slice = &s.bars_ms[skip..];
         let mut sorted: Vec<f32> = slice.to_vec();
@@ -1429,7 +2025,7 @@ impl GdiSurface {
                 let frac = f64::from(ref_ms) / f64::from(top_ms);
                 let ry = gy + gh - (frac * f64::from(gh)).round() as i32;
                 if ry > gy && ry < gy + gh - 1 {
-                    self.fill_rect(gx, ry, gx + gw, ry + 1, COL_RULE);
+                    self.fill_rect(gx, ry, gx + gw, ry + 1, rule_col);
                 }
             }
         }
@@ -1446,18 +2042,24 @@ impl GdiSurface {
     }
 
     fn footer_hints(&self, mut x: i32, y: i32, right_edge: i32, hints: &[(&str, &str)]) {
+        let key_col = if self.console { COL_WHITE } else { COL_ORANGE };
+        let desc_col = if self.console {
+            console::CONSOLE_GREY
+        } else {
+            COL_DIM
+        };
         for &(key, desc) in hints {
             let rem = right_edge - x;
             if rem < 20 {
                 break;
             }
-            let u1 = self.text(self.font_bold, x, y, rem, key, COL_ORANGE);
+            let u1 = self.text(self.font_bold, x, y, rem, key, key_col);
             x += u1 + 3;
             let rem = right_edge - x;
             if rem < 10 {
                 break;
             }
-            let u2 = self.text(self.font_reg, x, y, rem, desc, COL_DIM);
+            let u2 = self.text(self.font_reg, x, y, rem, desc, desc_col);
             x += u2 + 8;
         }
     }
@@ -1466,6 +2068,17 @@ impl GdiSurface {
         let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
         let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
         let compact = mode == MODE_COMPACT;
+        let bg_col = if self.console {
+            console::CONSOLE_BG
+        } else {
+            COL_BG
+        };
+        let rule_col = if self.console {
+            console::CONSOLE_RULE
+        } else {
+            COL_RULE
+        };
+        let accent_col = if self.console { COL_WHITE } else { COL_ORANGE };
         self.fill_px(
             RECT {
                 left: 0,
@@ -1473,7 +2086,7 @@ impl GdiSurface {
                 right: self.w as i32,
                 bottom: self.h as i32,
             },
-            COL_BG,
+            bg_col,
         );
 
         let fg_tag = crate::framegen::hud_tag();
@@ -1484,7 +2097,7 @@ impl GdiSurface {
             self.fill_rect(10, 7, 13, 19, fcol);
             let u_fps = self.text(self.font_head, 17, 7, 38, &format!("{:.1}", s.fps), COL_WHITE);
             self.text(self.font_reg, 17 + u_fps + 3, 9, 20, "FPS", COL_DIM);
-            self.fill_rect(80, 8, 81, 18, COL_RULE);
+            self.fill_rect(80, 8, 81, 18, rule_col);
             let u_ms = self.text(
                 self.font_bold,
                 87,
@@ -1494,7 +2107,7 @@ impl GdiSurface {
                 ms_col(s.ms),
             );
             self.text(self.font_reg, 87 + u_ms + 3, 9, 14, "ms", COL_DIM);
-            self.fill_rect(139, 8, 140, 18, COL_RULE);
+            self.fill_rect(139, 8, 140, 18, rule_col);
             self.text(self.font_reg, 146, 9, 14, "1%", COL_DIM);
             self.text(
                 self.font_bold,
@@ -1504,7 +2117,7 @@ impl GdiSurface {
                 &format!("{:.1}", s.low_1pct_fps),
                 fps_col(s.low_1pct_fps),
             );
-            self.fill_rect(195, 8, 196, 18, COL_RULE);
+            self.fill_rect(195, 8, 196, 18, rule_col);
             if fg_tag != "FG:OFF" {
                 self.text_right(self.font_bold, self.wide - 10, 9, 66, fg_tag, fg_col(fg_tag));
             } else {
@@ -1584,7 +2197,7 @@ impl GdiSurface {
         }
 
         // Brand + render -> output target subtitle shared across compact and full modes.
-        let u_brand = self.text(self.font_bold, x0, 31, 48, "VIctory", COL_ORANGE);
+        let u_brand = self.text(self.font_bold, x0, 31, 48, "VIctory", accent_col);
         let sz = sizes(s.upscaler.short);
         self.text_right(
             self.font_bold,
@@ -1594,7 +2207,7 @@ impl GdiSurface {
             &sz,
             COL_AZURE,
         );
-        self.fill_rect(x0, 43, right_lim, 44, COL_RULE);
+        self.fill_rect(x0, 43, right_lim, 44, rule_col);
 
         // Precompute bar telemetry shared by compact and full vertical layouts.
         let frame_us = (s.ms * 1000.0).max(1.0);
@@ -1677,7 +2290,7 @@ impl GdiSurface {
 
         if compact {
             // 1. Adaptive Frame-Time Bar Graph + Header & Lows Strip.
-            self.fill_rect(x0, 48, x0 + 2, 55, COL_ORANGE);
+            self.fill_rect(x0, 48, x0 + 2, 55, accent_col);
             let u_ft = self.text(self.font_bold, x0 + 5, 47, 68, "FRAME TIME", COL_WHITE);
             let (_gw, top_ms, median_ms) = self.graph(s, x0, 59, 80, 26);
             self.text(
@@ -1714,7 +2327,7 @@ impl GdiSurface {
                 let u2 = self.text(self.font_bold, sx, 88, (right_lim - sx).max(0), &val, col);
                 sx += u2 + 8;
             }
-            self.fill_rect(x0, 100, right_lim, 101, COL_RULE);
+            self.fill_rect(x0, 100, right_lim, 101, rule_col);
 
             // 2. GPU Activity Bar.
             self.bar_header(
@@ -1835,7 +2448,7 @@ impl GdiSurface {
             self.meter(x0, 239, cw, 6, um_total.max(1), &um_segments, None);
 
             // Hardware Footer.
-            self.fill_rect(x0, 250, right_lim, 251, COL_RULE);
+            self.fill_rect(x0, 250, right_lim, 251, rule_col);
             let hw = format!("{} · {}", short_cpu(s.cpu), short_gpu(&s.adapter));
             self.text(self.font_reg, x0, 254, cw, &hw, COL_DIM);
             return;
@@ -1843,7 +2456,7 @@ impl GdiSurface {
 
         // ── Full Mode: Vertical Bar-First Telemetry Card ──
         // ── 1. Frame-Time Sparkline Graph & Pacing ──
-        self.fill_rect(x0, 48, x0 + 2, 55, COL_ORANGE);
+        self.fill_rect(x0, 48, x0 + 2, 55, accent_col);
         let u_ft = self.text(self.font_bold, x0 + 5, 47, 68, "FRAME TIME", COL_WHITE);
         let (_gw, top_ms, median_ms) = self.graph(s, x0, 59, 86, 28);
         self.text(
@@ -1879,7 +2492,7 @@ impl GdiSurface {
             let u2 = self.text(self.font_bold, sx, 90, (right_lim - sx).max(0), &val, col);
             sx += u2 + 9;
         }
-        self.fill_rect(x0, 103, right_lim, 104, COL_RULE);
+        self.fill_rect(x0, 103, right_lim, 104, rule_col);
 
         // ── 2. GPU Activity Bar ──
         self.bar_header(
@@ -1983,7 +2596,7 @@ impl GdiSurface {
             Some((&format!("HUD {:.0}us", s.overlay_us), COL_DIM)),
             10,
         );
-        self.fill_rect(x0, 212, right_lim, 213, COL_RULE);
+        self.fill_rect(x0, 212, right_lim, 213, rule_col);
 
         // ── 5. VRAM Pool Stacked Meter ──
         let shr_tag = format!("Shr {:.1}G", gb(s.shared_used));
@@ -2059,7 +2672,7 @@ impl GdiSurface {
             Some((&format!("{:.1}G free", gb(s.sys_avail)), pcol)),
             10,
         );
-        self.fill_rect(x0, 288, right_lim, 289, COL_RULE);
+        self.fill_rect(x0, 288, right_lim, 289, rule_col);
 
         // ── 7. xmem Unified Pool Split Bar ──
         let um_col = if um_vram_pct >= 25.0 {
@@ -2096,7 +2709,7 @@ impl GdiSurface {
             Some((&map_status.0, map_status.1)),
             10,
         );
-        self.fill_rect(x0, 327, right_lim, 328, COL_RULE);
+        self.fill_rect(x0, 327, right_lim, 328, rule_col);
 
         // ── 8. Texture Streaming & Host Lists Micro-Strip ──
         let lists_w = self.text_right(
@@ -2143,13 +2756,13 @@ impl GdiSurface {
         );
 
         // ── Hardware Lines & Two-Row Keycap Footer ──
-        self.fill_rect(x0, 343, right_lim, 344, COL_RULE);
-        self.text(self.font_bold, x0, 347, 22, "CPU", COL_ORANGE);
+        self.fill_rect(x0, 343, right_lim, 344, rule_col);
+        self.text(self.font_bold, x0, 347, 22, "CPU", accent_col);
         self.text(self.font_reg, x0 + 25, 347, cw - 25, s.cpu, COL_TEXT);
-        self.text(self.font_bold, x0, 358, 22, "GPU", COL_ORANGE);
+        self.text(self.font_bold, x0, 358, 22, "GPU", accent_col);
         self.text(self.font_reg, x0 + 25, 358, cw - 25, &s.adapter, COL_TEXT);
 
-        self.fill_rect(x0, 371, right_lim, 372, COL_RULE);
+        self.fill_rect(x0, 371, right_lim, 372, rule_col);
         self.footer_hints(
             x0,
             375,
@@ -2178,11 +2791,22 @@ impl GdiSurface {
                 right: self.w as i32,
                 bottom: self.h as i32,
             },
-            COL_BG,
+            if self.console {
+                console::CONSOLE_BG
+            } else {
+                COL_BG
+            },
         );
         let room = wide - 20;
         let title = "First run: learning the game's pipelines";
-        self.text(self.font_bold, 10, 7, room, title, COL_ORANGE);
+        self.text(
+            self.font_bold,
+            10,
+            7,
+            room,
+            title,
+            if self.console { COL_WHITE } else { COL_ORANGE },
+        );
         let quiet = crate::pipeline::known::FIRST_RUN_QUIET.as_secs();
         let mut now = format!("{} found.", count(known as u64));
         // Once new ones stop for a moment: the time left.
@@ -2211,6 +2835,10 @@ impl GdiSurface {
     /// `MENU_ROWS`), the selected one marked and described below, and how
     /// to use it in the footer.
     fn paint_menu(&self, m: &menu::Menu, saved: bool) {
+        if self.console {
+            self.paint_menu_console(m, saved);
+            return;
+        }
         let wide = MENU_WIDE as i32;
         self.fill_px(
             RECT {
@@ -2322,6 +2950,197 @@ impl GdiSurface {
         );
     }
 
+    /// Pindu-inspired right-docked Quick Access Menu drawer.
+    fn paint_qam(&self, q: &qam::QamState, snap: Option<&Snapshot>) {
+        if self.console {
+            self.paint_qam_console(q, snap);
+            return;
+        }
+        let wide = QAM_SIZE.0 as i32;
+        let tall = QAM_SIZE.1 as i32;
+        self.fill_px(
+            RECT {
+                left: 0,
+                top: 0,
+                right: self.w as i32,
+                bottom: self.h as i32,
+            },
+            COL_BG,
+        );
+
+        // Header bar: title + live telemetry summary pill (and scroll counter when long).
+        self.fill_rect(10, 8, 13, 22, COL_ORANGE);
+        let title = if let Some(mid) = &q.active_bridge_mod {
+            format!("<- Mods / {mid}")
+        } else {
+            "Quick Access".to_owned()
+        };
+        self.text(self.font_head, 18, 7, wide - 150, &title, COL_WHITE);
+        let rows = q.rows();
+        let focused_idx = q.clamped_row_index(&rows);
+        let selectable = qam::QamState::selectable_indices(&rows);
+        let scroll_needed = rows.len() > QAM_VISIBLE_ROWS;
+        let mut right_edge = wide - 10;
+        if let Some(s) = snap {
+            let pill = format!(
+                "{:.0} fps · {:.1}G",
+                s.fps,
+                s.vram_used as f64 / (1u64 << 30) as f64
+            );
+            let pw = self.text_right(self.font_bold, right_edge, 10, 128, &pill, COL_TEAL);
+            right_edge -= pw + 8;
+        }
+        if scroll_needed && !selectable.is_empty() {
+            let pos = (q.current_selected() + 1).min(selectable.len());
+            let counter = format!("{pos}/{}", selectable.len());
+            self.text_right(self.font_reg, right_edge, 10, 56, &counter, COL_DIM);
+        }
+
+        // Top section tab strip (Pindu .panel-sections: switched via LB/RB, [/], or click).
+        let strip_y = QAM_STRIP_Y;
+        let tab_w = (wide - 20) / qam::QamTab::ALL.len() as i32;
+        for (i, tab) in qam::QamTab::ALL.iter().enumerate() {
+            let x0 = 10 + i as i32 * tab_w;
+            let x1 = x0 + tab_w - 3;
+            let active = q.active_bridge_mod.is_none() && *tab == q.tab;
+            if active {
+                self.fill_rect(x0, strip_y, x1, strip_y + 16, COL_TRACK);
+                self.fill_rect(x0, strip_y + 15, x1, strip_y + 17, COL_ORANGE);
+            }
+            let col = if active { COL_WHITE } else { COL_DIM };
+            self.text_center(self.font_bold, x0 + 2, strip_y + 2, tab_w - 7, tab.short_label(), col);
+        }
+        self.fill_rect(10, strip_y + 20, wide - 10, strip_y + 21, COL_RULE);
+
+        // Section rows with scrolling window around the focused selectable row.
+        let (first, shown) = qam_visible_window(rows.len(), focused_idx);
+        let content_right = if scroll_needed { wide - 14 } else { wide - 10 };
+
+        let mut y = QAM_LIST_Y;
+        for (offset, row) in rows[first..first + shown].iter().enumerate() {
+            let idx = first + offset;
+            let chosen = focused_idx == Some(idx);
+            match row.kind {
+                qam::RowKind::Header => {
+                    self.fill_rect(10, y + 3, 13, y + 11, COL_ORANGE);
+                    self.text(
+                        self.font_bold,
+                        18,
+                        y + 1,
+                        content_right - 18,
+                        &row.label,
+                        COL_ORANGE,
+                    );
+                }
+                qam::RowKind::Info | qam::RowKind::Choice | qam::RowKind::Action => {
+                    if chosen {
+                        self.fill_rect(6, y - 1, content_right + 2, y + 15, COL_TRACK);
+                        self.fill_rect(6, y - 1, 9, y + 15, COL_RED);
+                        self.text(self.font_bold, 11, y + 1, 10, ">", COL_ORANGE);
+                    }
+                    let label_col = if chosen {
+                        COL_WHITE
+                    } else if row.kind == qam::RowKind::Info {
+                        COL_DIM
+                    } else {
+                        COL_TEXT
+                    };
+
+                    let badge_text = match row.badge {
+                        qam::RowBadge::Live => Some(("LIVE", COL_TEAL)),
+                        qam::RowBadge::Restart => Some(("RST", COL_ORANGE)),
+                        qam::RowBadge::Warn => Some(("!", COL_RED)),
+                        qam::RowBadge::Bridge => Some(("MOD", COL_JADE)),
+                        qam::RowBadge::None => None,
+                    };
+                    let val_right = if let Some((bt, bc)) = badge_text {
+                        self.text_right(self.font_bold, content_right, y + 1, 32, bt, bc);
+                        content_right - 36
+                    } else {
+                        content_right
+                    };
+
+                    let val_display = if row.kind == qam::RowKind::Choice && chosen {
+                        format!("< {} >", row.value)
+                    } else {
+                        row.value.clone()
+                    };
+                    let val_col = if row.badge == qam::RowBadge::Warn {
+                        COL_RED
+                    } else if chosen {
+                        COL_TEAL
+                    } else if row.kind == qam::RowKind::Info {
+                        COL_DIM
+                    } else {
+                        COL_JADE
+                    };
+                    let max_val_w = (val_right - 135).clamp(64, 170);
+                    let val_w = self.text_right(
+                        self.font_reg,
+                        val_right,
+                        y + 1,
+                        max_val_w,
+                        &val_display,
+                        val_col,
+                    );
+                    let label_max = (val_right - val_w - 8 - 20).clamp(84, 210);
+                    self.text(self.font_reg, 20, y + 1, label_max, &row.label, label_col);
+                }
+            }
+            y += QAM_ROW_H;
+        }
+
+        // Slim right-edge scrollbar whenever rows exceed the visible viewport.
+        if scroll_needed {
+            let track_y0 = QAM_LIST_Y;
+            let track_h = (QAM_VISIBLE_ROWS as i32) * QAM_ROW_H - 2;
+            self.fill_rect(wide - 6, track_y0, wide - 4, track_y0 + track_h, COL_TRACK);
+            let thumb_h = ((track_h * shown as i32) / rows.len() as i32).max(16);
+            let max_first = rows.len().saturating_sub(shown).max(1) as i32;
+            let thumb_y = track_y0 + ((track_h - thumb_h) * first as i32) / max_first;
+            self.fill_rect(wide - 6, thumb_y, wide - 4, thumb_y + thumb_h, COL_ORANGE);
+        }
+
+        // Footer: focused help text, live toast, and Pindu-style contextual button hints.
+        let foot_y = tall - 112;
+        self.fill_rect(10, foot_y, wide - 10, foot_y + 1, COL_RULE);
+        let help = focused_idx
+            .and_then(|i| rows.get(i))
+            .map(|r| r.help.as_str())
+            .unwrap_or("");
+        let wrap_cols = (wide - 24) as usize / 6;
+        for (i, line) in menu::wrap(help, wrap_cols, 3).iter().enumerate() {
+            self.text(
+                self.font_reg,
+                12,
+                foot_y + 6 + 13 * i as i32,
+                wide - 24,
+                line,
+                COL_TEXT,
+            );
+        }
+
+        if let Some((msg, ok, _)) = &q.toast {
+            let tcol = if *ok { COL_JADE } else { COL_RED };
+            self.fill_rect(10, tall - 52, wide - 10, tall - 36, COL_TRACK);
+            self.text(self.font_bold, 14, tall - 50, wide - 28, msg, tcol);
+        }
+
+        self.fill_rect(10, tall - 31, wide - 10, tall - 30, COL_RULE);
+        let hint_line1 = if qam::pad_snapshot().connected {
+            "LB/RB Section   D-Pad Move   L/R Adjust"
+        } else {
+            "[/] Section   Up/Down Move   L/R Adjust"
+        };
+        let hint_line2 = if qam::pad_snapshot().connected {
+            "A Select   B Back/Close   F1 Classic Config"
+        } else {
+            "Enter/Click Select   Esc Close   F1 Classic"
+        };
+        self.text(self.font_bold, 12, tall - 26, wide - 24, hint_line1, COL_DIM);
+        self.text(self.font_reg, 12, tall - 14, wide - 24, hint_line2, COL_DIM);
+    }
+
     fn copy_to_upload(&self, dst: *mut u8, pitch: usize) {
         let row_bytes = (self.w as usize) * 4;
         // SAFETY: `self.bits` is a top-down `w * h * 4` BGRA DIB and `dst` is `pitch * h`.
@@ -2362,6 +3181,7 @@ struct GpuHud {
     format: DXGI_FORMAT,
     mode: u8,
     advance: i32,
+    console: bool,
     w: u32,
     h: u32,
     pitch: u32,
@@ -2380,12 +3200,21 @@ struct GpuHud {
 unsafe impl Send for GpuHud {}
 
 impl GpuHud {
-    fn new(host: &Host, format: DXGI_FORMAT, mode: u8, advance: i32) -> Option<Self> {
-        let (wide, tall) = match mode {
-            MODE_NOTICE => NOTICE_SIZE,
-            MODE_COMPACT => COMPACT_SIZE,
-            MODE_FPS => FPS_SIZE,
-            MODE_MENU => menu_size(
+    fn new(
+        host: &Host,
+        format: DXGI_FORMAT,
+        mode: u8,
+        advance: i32,
+        console: bool,
+    ) -> Option<Self> {
+        let (wide, tall) = match (mode, console) {
+            (MODE_NOTICE, _) => NOTICE_SIZE,
+            (MODE_COMPACT, _) => COMPACT_SIZE,
+            (MODE_FPS, _) => FPS_SIZE,
+            (MODE_QAM, true) => console::QAM_CONSOLE_SIZE,
+            (MODE_QAM, false) => QAM_SIZE,
+            (MODE_MENU, true) => console::MENU_CONSOLE_SIZE,
+            (MODE_MENU, false) => menu_size(
                 MENU.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
@@ -2393,7 +3222,8 @@ impl GpuHud {
             ),
             _ => FULL_SIZE,
         };
-        let gdi = GdiSurface::new(wide, tall, advance)?;
+        let exact_ten_chars = console && matches!(mode, MODE_QAM | MODE_MENU);
+        let gdi = GdiSurface::new_styled(wide, tall, advance, console, exact_ten_chars)?;
         let (w, h) = (gdi.w, gdi.h);
         let vs = compile_shader(s!("vs"), s!("vs_5_1")).ok()?;
         let ps = compile_shader(s!("ps"), s!("ps_5_1")).ok()?;
@@ -2495,6 +3325,7 @@ impl GpuHud {
                 format,
                 mode,
                 advance,
+                console,
                 w,
                 h,
                 pitch,
@@ -2512,7 +3343,12 @@ impl GpuHud {
     }
 
     fn update(&mut self, snapshot: Option<&Snapshot>) {
-        if self.mode == MODE_MENU {
+        if self.mode == MODE_QAM {
+            let guard = QAM.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(q) = guard.as_ref() {
+                self.gdi.paint_qam(q, snapshot);
+            }
+        } else if self.mode == MODE_MENU {
             let guard = MENU.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = guard.as_ref() {
                 self.gdi.paint_menu(m, menu_file().is_some());
@@ -2604,13 +3440,23 @@ fn blit(
         } else {
             0.0
         };
+        let style_mode: f32 = if !gpu.console {
+            0.0
+        } else if gpu.mode == MODE_QAM {
+            2.0
+        } else if gpu.mode == MODE_MENU {
+            3.0
+        } else {
+            1.0
+        };
         let dims = [
             draw_w as f32,
             draw_h as f32,
             gpu.gdi.ten_chars as f32 / 60.0,
             hdr_mode,
+            style_mode,
         ];
-        cmd.SetGraphicsRoot32BitConstants(0, 4, dims.as_ptr().cast(), 0);
+        cmd.SetGraphicsRoot32BitConstants(0, 5, dims.as_ptr().cast(), 0);
         cmd.SetGraphicsRootDescriptorTable(1, gpu.srv_heap.GetGPUDescriptorHandleForHeapStart());
         cmd.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: x as f32,
@@ -2654,12 +3500,14 @@ pub(super) struct Panel {
     gpu: Option<GpuHud>,
     /// Replaced HUDs and the presents since, released after `RETIRE_AFTER`.
     retired: Vec<(GpuHud, u32)>,
-    /// The (format, mode, scale) a HUD failed to build for; not retried.
-    failed: Option<(DXGI_FORMAT, u8, i32)>,
+    /// The (format, mode, scale, console) a HUD failed to build for; not retried.
+    failed: Option<(DXGI_FORMAT, u8, i32, bool)>,
     /// The first run's notice, and the second its text is of.
     notice: Option<(GpuHud, u64)>,
     keys: Hotkeys,
     menu_keys: MenuKeys,
+    qam: QamController,
+    qam_screen_rect: Option<QamScreenRect>,
 }
 
 /// The corner a `VICTORY_PANEL_LOCATION` value names: `top-left`, `top-right`,
@@ -2723,18 +3571,21 @@ impl Panel {
             notice: None,
             keys: Hotkeys::default(),
             menu_keys: MenuKeys::default(),
+            qam: QamController::default(),
+            qam_screen_rect: None,
         }
     }
 
     pub(super) fn frame(&mut self, line: bool) {
         self.keys.poll();
         self.menu_keys.poll();
+        self.qam.poll(self.snapshot.as_ref(), self.qam_screen_rect);
         if menu_open() {
             self.frames = 0;
             return;
         }
         let mode = mode_cell().load(Ordering::Relaxed);
-        if mode == MODE_HIDDEN {
+        if mode == MODE_HIDDEN && !qam_open() {
             self.frames = 0;
             return;
         }
@@ -2909,7 +3760,7 @@ impl Panel {
         let Some((known, idle)) = crate::pipeline::known::learning() else {
             return;
         };
-        if menu_open() {
+        if menu_open() || qam_open() {
             return;
         }
         if crate::pipeline::known::first_run_over(known, idle) {
@@ -2917,15 +3768,17 @@ impl Panel {
             return;
         }
         let advance = advance_for(height);
+        let is_console = qam::overlay_style() == qam::OverlayStyle::Console;
         if self
             .notice
             .as_ref()
-            .is_none_or(|(g, _)| (g.format, g.advance) != (format, advance))
+            .is_none_or(|(g, _)| (g.format, g.advance, g.console) != (format, advance, is_console))
         {
             if let Some((old, _)) = self.notice.take() {
                 self.retired.push((old, 0));
             }
-            self.notice = GpuHud::new(host, format, MODE_NOTICE, advance).map(|g| (g, u64::MAX));
+            self.notice =
+                GpuHud::new(host, format, MODE_NOTICE, advance, is_console).map(|g| (g, u64::MAX));
         }
         let Some((gpu, shown)) = &mut self.notice else {
             return;
@@ -2961,8 +3814,11 @@ impl Panel {
         }
         self.retired
             .retain(|(_, presents)| *presents <= RETIRE_AFTER);
-        let in_menu = menu_open();
-        let mode = if in_menu {
+        let in_qam = qam_open();
+        let in_menu = !in_qam && menu_open();
+        let mode = if in_qam {
+            MODE_QAM
+        } else if in_menu {
             MODE_MENU
         } else {
             mode_cell().load(Ordering::Relaxed)
@@ -2971,14 +3827,21 @@ impl Panel {
             return;
         }
         let snapshot = self.snapshot.as_ref();
-        if snapshot.is_none() && !in_menu {
+        if snapshot.is_none() && !in_menu && !in_qam {
             return;
         }
         let began = Instant::now();
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
 
-        let advance = if in_menu {
+        let is_console = qam::overlay_style() == qam::OverlayStyle::Console;
+        let advance = if in_qam && is_console {
+            console::console_drawer_ten_chars(width, height, console::QAM_CONSOLE_SIZE.0)
+        } else if in_menu && is_console {
+            console::console_drawer_ten_chars(width, height, console::MENU_CONSOLE_SIZE.0)
+        } else if in_qam {
+            qam_advance(width, height)
+        } else if in_menu {
             let rows = MENU
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2988,33 +3851,32 @@ impl Panel {
         } else {
             advance_for(height)
         };
-        let key = (format, mode, advance);
+        let key = (format, mode, advance, is_console);
         if self.failed == Some(key) {
             return;
         }
         if self
             .gpu
             .as_ref()
-            .is_none_or(|g| (g.format, g.mode, g.advance) != key)
+            .is_none_or(|g| (g.format, g.mode, g.advance, g.console) != key)
         {
             if let Some(old) = self.gpu.take() {
                 self.retired.push((old, 0));
             }
-            self.gpu = GpuHud::new(host, format, mode, advance);
+            self.gpu = GpuHud::new(host, format, mode, advance, is_console);
             self.failed = self.gpu.is_none().then_some(key);
             self.changed = true;
         }
         let Some(gpu) = &mut self.gpu else { return };
         let menu_changed = MENU_CHANGED.swap(false, Ordering::Relaxed);
-        if std::mem::take(&mut self.changed) || menu_changed || !gpu.initialized {
+        let qam_changed = QAM_CHANGED.swap(false, Ordering::Relaxed);
+        if std::mem::take(&mut self.changed) || menu_changed || qam_changed || !gpu.initialized {
             gpu.update(snapshot);
         }
 
         // The edge gap follows the resolution only, so it stays the same in
         // every corner and at every F3 +/- size.
         let margin = (MARGIN * base_advance(height) + 3) / 6;
-        let draw_w = gpu.w.min(width.saturating_sub(margin as u32 * 2).max(1));
-        let draw_h = gpu.h.min(height.saturating_sub(margin as u32 * 2).max(1));
         let corner = CORNER.load(Ordering::Relaxed);
         let place = |size: u32, room: u32, far: bool| {
             let slack = room.saturating_sub(size) as i32;
@@ -3024,17 +3886,62 @@ impl Panel {
                 margin.min(slack)
             }
         };
-        let (x, y) = if in_menu {
-            // Centred in the window.
-            (
-                (width.saturating_sub(draw_w) / 2) as i32,
-                (height.saturating_sub(draw_h) / 2) as i32,
-            )
+        let (x, y, draw_w, draw_h) = if in_qam && is_console {
+            // Full-height right-docked Pindu Lobby QAM drawer (edge-to-edge).
+            let dw = gpu.w.min(width);
+            let dh = gpu.h.min(height);
+            let qx = width.saturating_sub(dw) as i32;
+            let qy = (height.saturating_sub(dh) / 2) as i32;
+            self.qam_screen_rect = Some(QamScreenRect {
+                rt_w: width,
+                rt_h: height,
+                x: qx,
+                y: qy,
+                w: dw,
+                h: dh,
+            });
+            (qx, qy, dw, dh)
+        } else if in_menu && is_console {
+            // Full-height left-docked Pindu Lobby Menu drawer (edge-to-edge).
+            self.qam_screen_rect = None;
+            let dw = gpu.w.min(width);
+            let dh = gpu.h.min(height);
+            let my = (height.saturating_sub(dh) / 2) as i32;
+            (0, my, dw, dh)
         } else {
-            (
-                place(draw_w, width, corner & CORNER_RIGHT != 0),
-                place(draw_h, height, corner & CORNER_BOTTOM != 0),
-            )
+            let dw = gpu.w.min(width.saturating_sub(margin as u32 * 2).max(1));
+            let dh = gpu.h.min(height.saturating_sub(margin as u32 * 2).max(1));
+            if in_qam {
+                // Right-docked Quick Access drawer (PC mode).
+                let qx = (width.saturating_sub(dw) as i32 - margin).max(0);
+                let qy = (height.saturating_sub(dh) / 2) as i32;
+                self.qam_screen_rect = Some(QamScreenRect {
+                    rt_w: width,
+                    rt_h: height,
+                    x: qx,
+                    y: qy,
+                    w: dw,
+                    h: dh,
+                });
+                (qx, qy, dw, dh)
+            } else if in_menu {
+                self.qam_screen_rect = None;
+                // Centred in the window.
+                (
+                    (width.saturating_sub(dw) / 2) as i32,
+                    (height.saturating_sub(dh) / 2) as i32,
+                    dw,
+                    dh,
+                )
+            } else {
+                self.qam_screen_rect = None;
+                (
+                    place(dw, width, corner & CORNER_RIGHT != 0),
+                    place(dh, height, corner & CORNER_BOTTOM != 0),
+                    dw,
+                    dh,
+                )
+            }
         };
 
         blit(gpu, host, list, back, (x, y), (draw_w, draw_h));
@@ -3323,6 +4230,195 @@ mod tests {
                 surf.paint_menu(&m, true);
                 write_bmp(&dir.join("1440p-menu.bmp"), &surf);
             }
+            let mut q = qam::QamState::load(defs, None, std::path::Path::new(""), None, 1, 0, 0);
+            // Populate rich realistic host & bridge data so all 6 tabs + bridge sub-view
+            // can be audited visually for spacing, badges, scrolling, and truncation.
+            q.host.daemon_alive = true;
+            q.host.audio.available = true;
+            q.host.audio.volume_pct = 85;
+            q.host.audio.active_sink = "alsa_output.hdmi".into();
+            q.host.audio.sinks = vec![
+                ("alsa_output.hdmi".into(), "HDMI Stereo Extra 1".into()),
+                ("alsa_output.headphones".into(), "USB-C Headphones".into()),
+            ];
+            q.host.audio.media_status = "Playing".into();
+            q.host.audio.media_artist = "Kavinsky".into();
+            q.host.audio.media_title = "Nightcall".into();
+            q.host.saves.active_profile = "Story Main".into();
+            q.host.saves.slot_count = 5;
+            q.host.saves.backup_count = 12;
+            q.host.saves.last_backup = "2026-12-15 18:10".into();
+            q.host.mangoapp.available = true;
+            q.host.mangoapp.enabled = false;
+            q.host.steam_overlay.mode = "Wayland GE Layer + Preload".into();
+            q.host.steam_overlay.wayland_layer = true;
+            q.host.steam_overlay.preload_active = true;
+            q.host.keybinds.file_exists = true;
+            q.host.keybinds.override_count = 4;
+            q.host.mods.active_profile = "Story + Kerosene".into();
+            q.host.mods.profiles = vec![
+                "Story + Kerosene".into(),
+                "Vanilla (All Mods Off)".into(),
+            ];
+            q.host.mods.catalog_hotkeys = vec![
+                ("Kerosene".into(), "F7".into()),
+                ("GPS HUD".into(), "F7".into()),
+                ("Home Sweet Home".into(), "Ctrl+Shift+F8".into()),
+            ];
+            q.host.mods.configs = vec![
+                qam::ipc::EditableModConfig {
+                    mod_id: "gta6-custom-radio".into(),
+                    mod_name: "Custom Radio".into(),
+                    rel_path: "vise/plugins/gta6-custom-radio/radio.ini".into(),
+                    section: String::new(),
+                    key: "mute_game_radio".into(),
+                    label: "mute game radio".into(),
+                    value: "1".into(),
+                    choices: vec!["0".into(), "1".into()],
+                },
+                qam::ipc::EditableModConfig {
+                    mod_id: "gta6-custom-radio".into(),
+                    mod_name: "Custom Radio".into(),
+                    rel_path: "vise/plugins/gta6-custom-radio/radio.ini".into(),
+                    section: String::new(),
+                    key: "shuffle".into(),
+                    label: "shuffle".into(),
+                    value: "1".into(),
+                    choices: vec!["0".into(), "1".into()],
+                },
+            ];
+            q.bridge_mods = vec![qam::ModBridgeManifest {
+                id: "gps-hud".into(),
+                name: "GPS HUD".into(),
+                version: "1.2.0".into(),
+                hotkey: "F7".into(),
+                controls: vec![
+                    qam::ModControl {
+                        id: "enabled".into(),
+                        label: "Road Arrows".into(),
+                        kind: qam::ModControlKind::Toggle(true),
+                    },
+                    qam::ModControl {
+                        id: "style".into(),
+                        label: "Arrow Style".into(),
+                        kind: qam::ModControlKind::Choice {
+                            value: "glow".into(),
+                            choices: vec!["glow".into(), "flat-led".into(), "minimal".into()],
+                        },
+                    },
+                    qam::ModControl {
+                        id: "opacity".into(),
+                        label: "Brightness".into(),
+                        kind: qam::ModControlKind::Slider {
+                            value: 0.80,
+                            min: 0.1,
+                            max: 1.0,
+                            step: 0.1,
+                        },
+                    },
+                    qam::ModControl {
+                        id: "recalc".into(),
+                        label: "Recalculate Route".into(),
+                        kind: qam::ModControlKind::Action,
+                    },
+                    qam::ModControl {
+                        id: "route_len".into(),
+                        label: "Distance".into(),
+                        kind: qam::ModControlKind::Badge("1.4 km".into()),
+                    },
+                ],
+            }];
+            let qadv = qam_advance(2560, 1440);
+            let qsurf = GdiSurface::new(QAM_SIZE.0, QAM_SIZE.1, qadv).unwrap();
+            let smooth = sample_smooth();
+            for (tab, suffix) in [
+                (qam::QamTab::Quick, "quick"),
+                (qam::QamTab::Settings, "config"),
+                (qam::QamTab::Mods, "mods"),
+                (qam::QamTab::Audio, "audio"),
+                (qam::QamTab::Saves, "saves"),
+                (qam::QamTab::Controls, "input"),
+            ] {
+                q.active_bridge_mod = None;
+                q.tab = tab;
+                qsurf.paint_qam(&q, Some(&smooth));
+                write_bmp(&dir.join(format!("1440p-qam-{suffix}.bmp")), &qsurf);
+            }
+            q.tab = qam::QamTab::Mods;
+            q.active_bridge_mod = Some("gps-hud".into());
+            qsurf.paint_qam(&q, Some(&smooth));
+            write_bmp(&dir.join("1440p-qam-bridge.bmp"), &qsurf);
+
+            // Console (Pindu Lobby) mode previews: full-height QAM, F1 Menu, and F3 HUD.
+            qam::set_overlay_style(qam::OverlayStyle::Console);
+            let c_full = GdiSurface::new_styled(
+                FULL_SIZE.0,
+                FULL_SIZE.1,
+                base_advance(1440),
+                true,
+                false,
+            )
+            .unwrap();
+            c_full.paint(&smooth, MODE_FULL);
+            write_bmp(&dir.join("1440p-console-full.bmp"), &c_full);
+
+            let c_fps = GdiSurface::new_styled(
+                FPS_SIZE.0,
+                FPS_SIZE.1,
+                base_advance(1440),
+                true,
+                false,
+            )
+            .unwrap();
+            c_fps.paint(&smooth, MODE_FPS);
+            write_bmp(&dir.join("1440p-console-fps.bmp"), &c_fps);
+
+            if !m.lines().is_empty() {
+                let c_mscale = console::console_drawer_ten_chars(
+                    2560,
+                    1440,
+                    console::MENU_CONSOLE_SIZE.0,
+                );
+                let c_msurf = GdiSurface::new_styled(
+                    console::MENU_CONSOLE_SIZE.0,
+                    console::MENU_CONSOLE_SIZE.1,
+                    c_mscale,
+                    true,
+                    true,
+                )
+                .unwrap();
+                c_msurf.paint_menu(&m, true);
+                write_bmp(&dir.join("1440p-console-menu.bmp"), &c_msurf);
+            }
+
+            let c_qscale =
+                console::console_drawer_ten_chars(2560, 1440, console::QAM_CONSOLE_SIZE.0);
+            let c_qsurf = GdiSurface::new_styled(
+                console::QAM_CONSOLE_SIZE.0,
+                console::QAM_CONSOLE_SIZE.1,
+                c_qscale,
+                true,
+                true,
+            )
+            .unwrap();
+            for (tab, suffix) in [
+                (qam::QamTab::Quick, "quick"),
+                (qam::QamTab::Settings, "config"),
+                (qam::QamTab::Mods, "mods"),
+                (qam::QamTab::Audio, "audio"),
+                (qam::QamTab::Saves, "saves"),
+                (qam::QamTab::Controls, "input"),
+            ] {
+                q.active_bridge_mod = None;
+                q.tab = tab;
+                c_qsurf.paint_qam(&q, Some(&smooth));
+                write_bmp(&dir.join(format!("1440p-console-qam-{suffix}.bmp")), &c_qsurf);
+            }
+            q.tab = qam::QamTab::Mods;
+            q.active_bridge_mod = Some("gps-hud".into());
+            c_qsurf.paint_qam(&q, Some(&smooth));
+            write_bmp(&dir.join("1440p-console-qam-bridge.bmp"), &c_qsurf);
+            qam::set_overlay_style(qam::OverlayStyle::Pc);
         }
     }
 }

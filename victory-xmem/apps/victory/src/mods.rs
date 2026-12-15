@@ -79,11 +79,19 @@ fn file_stem(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+fn is_disabled_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('_'))
+}
+
 /// Loads the `.dll` and `.asi` files of each folder in search order with
-/// `load`, skipping filenames already seen in an earlier folder. In a folder
-/// holding a plugin host (`ASI_HOSTS`) that loads cleanly, `.asi` files in that
-/// same folder are left to the host; if the host fails to load, they are loaded
-/// directly after it.
+/// `load`, skipping filenames already seen in an earlier folder, symlinks,
+/// and `_`-prefixed disabled files. Within each folder, `.dll` cores load
+/// before `.asi` plugins so plugin imports resolve against their core. In a
+/// folder holding a plugin host (`ASI_HOSTS`) that loads cleanly, `.asi` files
+/// in that same folder are left to the host; if the host fails to load, they
+/// are loaded directly after it.
 fn load_folders(
     folders: Vec<Vec<PathBuf>>,
     mut load: impl FnMut(&Path) -> Result<(), u32>,
@@ -107,7 +115,13 @@ fn load_folders(
         }
     };
     for mut files in folders {
-        files.sort();
+        files.retain(|p| !is_disabled_name(p));
+        // Load all `.dll` cores before `.asi` plugins, sorted alphabetically within each group.
+        files.sort_by(|a, b| {
+            let a_rank = u8::from(!has_ext(a, "dll"));
+            let b_rank = u8::from(!has_ext(b, "dll"));
+            a_rank.cmp(&b_rank).then_with(|| a.cmp(b))
+        });
         let host = files
             .iter()
             .find(|p| {
@@ -319,6 +333,12 @@ fn load_vise(search_mods_dirs: &[PathBuf]) -> bool {
             "VISE did not bootstrap from {}: running without it.",
             vise_dir.display()
         );
+        victory_core::qam::record_runtime_mod(victory_core::qam::RuntimeModStatus {
+            name: "VISE (vise_core.dll)".into(),
+            path: core_dll.display().to_string(),
+            state: victory_core::qam::RuntimeModState::Failed(0),
+            detail: "vise_core_bootstrap returned 0".into(),
+        });
         return false;
     }
     if let Some(poll_status) = get_status {
@@ -381,6 +401,12 @@ fn load_vise(search_mods_dirs: &[PathBuf]) -> bool {
         tracing::info!(dir = %vise_dir.display(), "VISE bootstrapped");
     }
     eprintln!("Mod framework VISE loaded ({}).", vise_dir.display());
+    victory_core::qam::record_runtime_mod(victory_core::qam::RuntimeModStatus {
+        name: "VISE (vise_core.dll)".into(),
+        path: core_dll.display().to_string(),
+        state: victory_core::qam::RuntimeModState::ViseCore,
+        detail: format!("Bootstrapped from {}", vise_dir.display()),
+    });
     true
 }
 
@@ -390,6 +416,7 @@ fn load_vise(_search_mods_dirs: &[PathBuf]) -> bool {
 }
 
 /// Loads `.dll` and `.asi` mods from the configured `mods/` folders.
+/// Skips symlinks and `_`-prefixed filenames (disabled in place).
 pub fn load_mods_from(dirs: &[PathBuf]) {
     let folders: Vec<Vec<PathBuf>> = dirs
         .iter()
@@ -397,8 +424,9 @@ pub fn load_mods_from(dirs: &[PathBuf]) {
         .map(|entries| {
             entries
                 .flatten()
+                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
                 .map(|e| e.path())
-                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+                .filter(|p| !is_disabled_name(p) && (has_ext(p, "dll") || has_ext(p, "asi")))
                 .collect()
         })
         .collect();
@@ -408,6 +436,12 @@ pub fn load_mods_from(dirs: &[PathBuf]) {
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
             eprintln!("Mod {name} loaded ({}).", dll.display());
+            victory_core::qam::record_runtime_mod(victory_core::qam::RuntimeModStatus {
+                name,
+                path: dll.display().to_string(),
+                state: victory_core::qam::RuntimeModState::Loaded,
+                detail: "Loaded directly by victory.exe".into(),
+            });
         }
         ModEvent::Failed(dll, code) => {
             let name = file_stem(&dll);
@@ -418,6 +452,12 @@ pub fn load_mods_from(dirs: &[PathBuf]) {
                 "mod failed to load"
             );
             eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+            victory_core::qam::record_runtime_mod(victory_core::qam::RuntimeModStatus {
+                name,
+                path: dll.display().to_string(),
+                state: victory_core::qam::RuntimeModState::Failed(code),
+                detail: format!("Windows error {code}"),
+            });
         }
         ModEvent::LeftToHost { asi, host } => {
             let name = file_stem(&asi);
@@ -429,6 +469,12 @@ pub fn load_mods_from(dirs: &[PathBuf]) {
                 "mod left to its plugin host"
             );
             eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
+            victory_core::qam::record_runtime_mod(victory_core::qam::RuntimeModStatus {
+                name,
+                path: asi.display().to_string(),
+                state: victory_core::qam::RuntimeModState::HostDelegated,
+                detail: format!("Delegated to {host_file}"),
+            });
         }
     });
 }
@@ -620,5 +666,19 @@ mod tests {
         assert!(vise_attach_finished(VISE_CORE_ACTIVE));
         assert!(vise_attach_finished(VISE_CORE_FAILED));
         assert!(vise_attach_finished(VISE_CORE_STOPPED));
+    }
+
+    #[test]
+    fn dll_cores_load_before_asi_plugins_and_underscore_prefix_is_skipped() {
+        let mods = folder(
+            "/mods",
+            &["Alpha.asi", "_Disabled.asi", "ZCore.dll", "_DisabledCore.dll"],
+        );
+        let (asked, events) = run(vec![mods], &[]);
+        assert_eq!(asked, paths(&["/mods/ZCore.dll", "/mods/Alpha.asi"]));
+        assert_eq!(
+            events,
+            [loaded("/mods/ZCore.dll"), loaded("/mods/Alpha.asi")]
+        );
     }
 }

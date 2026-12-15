@@ -2311,12 +2311,43 @@ mod host {
                     self.hid_slots[slot].store(0, Ordering::Release);
                     pad
                 }
-                None => self.hid(slot)?,
+                None => match self.hid(slot) {
+                    Some(pad) => pad,
+                    None => {
+                        if slot == 0 {
+                            victory_core::qam::publish_pad_snapshot(
+                                victory_core::qam::PadSnapshot::default(),
+                            );
+                        }
+                        return None;
+                    }
+                },
             };
+            if slot == 0 {
+                let snap = if focused() {
+                    victory_core::qam::PadSnapshot {
+                        connected: true,
+                        buttons: pad.buttons,
+                        left_x: (pad.left_x.clamp(-1.0, 1.0) * 100.0).round() as i8,
+                        left_y: (pad.left_y.clamp(-1.0, 1.0) * 100.0).round() as i8,
+                    }
+                } else {
+                    victory_core::qam::PadSnapshot {
+                        connected: true,
+                        ..victory_core::qam::PadSnapshot::default()
+                    }
+                };
+                victory_core::qam::publish_pad_snapshot(snap);
+            }
             // Without focus a pad reads as connected and untouched
             // (`VICTORY_PAD_FOCUS=1`): avoids ghost inputs when unfocused
             // without triggering the title's controller-lost screen.
             if pad_needs_focus() && !focused() {
+                return Some(PadState::default());
+            }
+            // While classic F1 or the Quick Access Menu is open, suppress all
+            // controller input to the title while keeping the pad connected.
+            if victory_core::menu::is_open() {
                 return Some(PadState::default());
             }
             // The scripted keys (`VICTORY_KEYS`) also press the first

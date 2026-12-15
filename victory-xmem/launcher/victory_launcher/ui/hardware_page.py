@@ -11,7 +11,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gtk
 
-from victory_launcher.core.hardware import RebarStatus
+from victory_launcher.core.hardware import MIN_RECOMMENDED_MAP_COUNT, RebarStatus
 from victory_launcher.core.recommendations import RecommendationPlan
 from victory_launcher.core.settings_catalog import DisplaySetting, lookup_setting
 from victory_launcher.ui.markup import esc, make_action_row
@@ -64,6 +64,13 @@ class HardwarePage(Gtk.Box):
 
         self._display_row = make_action_row("Display Resolution", "Detecting…")
         hw_group.add(self._display_row)
+
+        self._kernel_row = make_action_row("Linux Kernel & Sync", "Detecting…")
+        self._kernel_pill = Gtk.Label(label="", valign=Gtk.Align.CENTER)
+        self._kernel_pill.add_css_class("status-pill")
+        self._kernel_pill.set_visible(False)
+        self._kernel_row.add_suffix(self._kernel_pill)
+        hw_group.add(self._kernel_row)
         page.add(hw_group)
 
         # --- Advisories ---
@@ -103,7 +110,10 @@ class HardwarePage(Gtk.Box):
         gpu = hw.gpu
         cpu = hw.cpu
 
-        self._gpu_row.set_subtitle(f"{gpu.model} · {gpu.arch.value} · {gpu.vram_gb_label}")
+        gpu_parts = [gpu.model, gpu.arch.value, gpu.vram_gb_label]
+        if gpu.pcie_label:
+            gpu_parts.append(gpu.pcie_label)
+        self._gpu_row.set_subtitle(" · ".join(gpu_parts))
         for cls in ("pill-ok", "pill-warning", "pill-neutral"):
             self._rebar_pill.remove_css_class(cls)
         if gpu.rebar is RebarStatus.ENABLED:
@@ -123,6 +133,31 @@ class HardwarePage(Gtk.Box):
         )
         self._ram_row.set_subtitle(hw.ram_gb_label)
         self._display_row.set_subtitle(hw.display_resolution or "Not detected (defaulting to 1440p)")
+
+        kernel_parts: list[str] = []
+        if hw.ntsync_available is True:
+            kernel_parts.append("/dev/ntsync active")
+        elif hw.ntsync_available is False:
+            kernel_parts.append("fsync/esync (/dev/ntsync not loaded)")
+        if hw.vm_max_map_count > 0:
+            kernel_parts.append(f"vm.max_map_count: {hw.vm_max_map_count:,}")
+        self._kernel_row.set_subtitle(" · ".join(kernel_parts) if kernel_parts else "Not probed")
+        for cls in ("pill-ok", "pill-warning", "pill-neutral"):
+            self._kernel_pill.remove_css_class(cls)
+        if 0 < hw.vm_max_map_count < MIN_RECOMMENDED_MAP_COUNT:
+            self._kernel_pill.set_label("Low map_count")
+            self._kernel_pill.add_css_class("pill-warning")
+            self._kernel_pill.set_visible(True)
+        elif hw.ntsync_available is True:
+            self._kernel_pill.set_label("NTSYNC")
+            self._kernel_pill.add_css_class("pill-ok")
+            self._kernel_pill.set_visible(True)
+        elif hw.vm_max_map_count >= MIN_RECOMMENDED_MAP_COUNT:
+            self._kernel_pill.set_label("OK")
+            self._kernel_pill.add_css_class("pill-ok")
+            self._kernel_pill.set_visible(True)
+        else:
+            self._kernel_pill.set_visible(False)
 
         # Advisories
         for old in self._advisory_rows:

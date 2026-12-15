@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import gi
@@ -13,22 +13,29 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gtk, Pango
 
 from victory_launcher import config
+from victory_launcher.core.log_filter import strip_ansi
+from victory_launcher.core.mod_profiles import ModProfile
 from victory_launcher.core.mods import (
+    EnablePlan,
     InstalledModRecord,
     InstallPlan,
+    LocalModRecord,
     ModCategory,
     ModEntry,
     ModsCatalog,
+    ModUpdateInfo,
     UninstallPlan,
     active_frameworks,
     filter_mods,
     mods_dir_path,
+    plan_mod_enable,
     plan_mod_install,
     plan_mod_uninstall,
     satisfied_capabilities,
 )
+from victory_launcher.core.spotify_bridge import SpotifyBridgeStatus
 from victory_launcher.ui import dialogs
-from victory_launcher.ui.markup import esc, make_action_row
+from victory_launcher.ui.markup import esc, make_action_row, make_switch_row
 from victory_launcher.ui.responsive import ResponsivePage
 
 
@@ -138,6 +145,15 @@ class ModsPage(Gtk.Box):
         on_choose_game_dir: Callable[[], None],
         on_refresh: Callable[[], None],
         on_toggle_bypass: Callable[[bool], None],
+        on_toggle_mod: Callable[[str, bool, list[str]], None] | None = None,
+        on_toggle_local_mod: Callable[[Path, bool], None] | None = None,
+        on_delete_local_mod: Callable[[Path], None] | None = None,
+        on_import_local_mod: Callable[[], None] | None = None,
+        on_check_mod_updates: Callable[[], None] | None = None,
+        on_save_mod_profile: Callable[[str], None] | None = None,
+        on_apply_mod_profile: Callable[[str], None] | None = None,
+        on_delete_mod_profile: Callable[[str], None] | None = None,
+        on_toggle_spotify_bridge: Callable[[bool], None] | None = None,
         on_toast: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
@@ -150,11 +166,25 @@ class ModsPage(Gtk.Box):
         self._on_choose_game_dir = on_choose_game_dir
         self._on_refresh = on_refresh
         self._on_toggle_bypass = on_toggle_bypass
+        self._on_toggle_mod = on_toggle_mod
+        self._on_toggle_local_mod = on_toggle_local_mod
+        self._on_delete_local_mod = on_delete_local_mod
+        self._on_import_local_mod = on_import_local_mod
+        self._on_check_mod_updates = on_check_mod_updates
+        self._on_save_mod_profile = on_save_mod_profile
+        self._on_apply_mod_profile = on_apply_mod_profile
+        self._on_delete_mod_profile = on_delete_mod_profile
+        self._on_toggle_spotify_bridge = on_toggle_spotify_bridge
         self._on_toast = on_toast
 
         self._repo: Path | None = None
         self._catalog: ModsCatalog = ModsCatalog(schema_version=1, categories=(), mods=())
         self._installed: dict[str, InstalledModRecord] = {}
+        self._local_mods: list[LocalModRecord] = []
+        self._mod_updates: dict[str, ModUpdateInfo] = {}
+        self._mod_profiles: list[ModProfile] = []
+        self._spotify_status: SpotifyBridgeStatus | None = None
+        self._checking_updates: bool = False
         self._mods_bypassed: bool = False
         self._game_dir_valid: bool = False
         self._game_running: bool = False
@@ -171,13 +201,18 @@ class ModsPage(Gtk.Box):
         self._active_detail_dialog: Adw.Dialog | None = None
         self._active_detail_mod_id: str = ""
         self._is_narrow: bool = False
+        self._hero_stacked: bool = False
 
-        # Responsive outer BreakpointBin so narrow windows collapse search controls and 2-col grids cleanly.
+        # Responsive outer BreakpointBin:
+        # - <= 1240px (default & compact windows): stack hero actions below title so the
+        #   4 pill buttons (~804 px natural width) wrap cleanly instead of crushing the title.
+        # - <= 720px (compact mode): also stack search controls and switch grids to 1 column.
         self._bp_bin = Adw.BreakpointBin(width_request=360, height_request=200, hexpand=True, vexpand=True)
-        bp_narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 720px"))
-        bp_narrow.connect("apply", lambda _b: self._set_narrow_layout(True))
-        bp_narrow.connect("unapply", lambda _b: self._set_narrow_layout(False))
-        self._bp_bin.add_breakpoint(bp_narrow)
+        self._bp_hero_stack = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 1240px"))
+        self._bp_narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 720px"))
+        self._bp_bin.add_breakpoint(self._bp_hero_stack)
+        self._bp_bin.add_breakpoint(self._bp_narrow)
+        self._bp_bin.connect("notify::current-breakpoint", self._on_breakpoint_changed)
 
         self._page = ResponsivePage(min_margin=20, max_width=1440)
         self._page.content_box.set_spacing(18)
@@ -202,6 +237,12 @@ class ModsPage(Gtk.Box):
         self._hero_card.add_css_class("mods-hero-card")
 
         self._hero_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        hero_header = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=14,
+            hexpand=True,
+            valign=Gtk.Align.CENTER,
+        )
         emblem = Adw.Bin(
             width_request=48,
             height_request=48,
@@ -232,8 +273,14 @@ class ModsPage(Gtk.Box):
         self._hero_subtitle.add_css_class("dimmed")
         title_col.append(hero_title)
         title_col.append(self._hero_subtitle)
+        hero_header.append(emblem)
+        hero_header.append(title_col)
 
-        self._hero_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+        self._hero_actions = _make_wrap_box(child_spacing=8, line_spacing=8)
+        self._hero_actions.set_valign(Gtk.Align.CENTER)
+        self._hero_actions.set_hexpand(False)
+        self._hero_actions.set_halign(Gtk.Align.END)
+
         self._request_mod_btn = Gtk.Button()
         self._request_mod_btn.set_child(
             Adw.ButtonContent(icon_name="list-add-symbolic", label="Request a Mod")
@@ -245,6 +292,30 @@ class ModsPage(Gtk.Box):
         )
         self._request_mod_btn.connect("clicked", lambda _b: self.open_mod_request())
 
+        self._add_local_btn = Gtk.Button()
+        self._add_local_btn.set_child(
+            Adw.ButtonContent(icon_name="document-open-symbolic", label="Add Local Mod…")
+        )
+        self._add_local_btn.add_css_class("pill")
+        self._add_local_btn.add_css_class("mods-hero-btn")
+        self._add_local_btn.set_tooltip_text("Validate and import a local .asi, .dll, or .luau mod file")
+        self._add_local_btn.connect(
+            "clicked",
+            lambda _b: self._on_import_local_mod() if self._on_import_local_mod is not None else None,
+        )
+
+        self._check_updates_btn = Gtk.Button()
+        self._check_updates_btn.set_child(
+            Adw.ButtonContent(icon_name="software-update-available-symbolic", label="Check Updates")
+        )
+        self._check_updates_btn.add_css_class("pill")
+        self._check_updates_btn.add_css_class("mods-hero-btn")
+        self._check_updates_btn.set_tooltip_text("Check GitHub for newer versions of installed catalog mods")
+        self._check_updates_btn.connect(
+            "clicked",
+            lambda _b: self._on_check_mod_updates() if self._on_check_mod_updates is not None else None,
+        )
+
         self._open_dir_btn = Gtk.Button()
         self._open_dir_btn.set_child(
             Adw.ButtonContent(icon_name="folder-open-symbolic", label="Mods Folder")
@@ -253,11 +324,13 @@ class ModsPage(Gtk.Box):
         self._open_dir_btn.add_css_class("mods-hero-btn")
         self._open_dir_btn.set_tooltip_text("Open local/mods in your file manager")
         self._open_dir_btn.connect("clicked", lambda _b: self._on_open_mods_dir())
-        self._hero_actions.append(self._request_mod_btn)
-        self._hero_actions.append(self._open_dir_btn)
 
-        self._hero_top.append(emblem)
-        self._hero_top.append(title_col)
+        _wrap_append(self._hero_actions, self._request_mod_btn)
+        _wrap_append(self._hero_actions, self._add_local_btn)
+        _wrap_append(self._hero_actions, self._check_updates_btn)
+        _wrap_append(self._hero_actions, self._open_dir_btn)
+
+        self._hero_top.append(hero_header)
         self._hero_top.append(self._hero_actions)
         self._hero_card.append(self._hero_top)
 
@@ -430,6 +503,7 @@ class ModsPage(Gtk.Box):
         self._log_view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
         self._log_view.add_css_class("log-view")
         self._log_buf = self._log_view.get_buffer()
+        self._log_end_mark = self._log_buf.create_mark("mod-log-end", self._log_buf.get_end_iter(), False)
         log_scroll.set_child(self._log_view)
         self._log_revealer.set_child(log_scroll)
         card.append(self._log_revealer)
@@ -488,18 +562,37 @@ class ModsPage(Gtk.Box):
         catalog: ModsCatalog,
         installed: Mapping[str, InstalledModRecord],
         *,
+        local_mods: list[LocalModRecord] | None = None,
+        mod_updates: Mapping[str, ModUpdateInfo] | None = None,
+        mod_profiles: list[ModProfile] | None = None,
+        spotify_status: SpotifyBridgeStatus | None = None,
         mods_bypassed: bool = False,
         game_dir_valid: bool = False,
     ) -> None:
-        """Refresh catalog metadata and on-disk installed mod state."""
+        """Refresh catalog metadata and on-disk installed/local mod state."""
         self._repo = repo
         self._catalog = catalog
         self._installed = dict(installed)
+        if local_mods is not None:
+            self._local_mods = list(local_mods)
+        if mod_updates is not None:
+            self._mod_updates = dict(mod_updates)
+        if mod_profiles is not None:
+            self._mod_profiles = list(mod_profiles)
+        if spotify_status is not None:
+            self._spotify_status = spotify_status
         self._mods_bypassed = mods_bypassed
         self._game_dir_valid = game_dir_valid
 
         self._open_dir_btn.set_sensitive(repo is not None)
-        self._bypass_revealer.set_reveal_child(bool(mods_bypassed and self._installed))
+        self._add_local_btn.set_sensitive(repo is not None and not self._game_running)
+        self._check_updates_btn.set_sensitive(
+            repo is not None and bool(self._installed) and not self._checking_updates
+        )
+        has_any_enabled = any(r.enabled for r in self._installed.values()) or any(
+            m.enabled for m in self._local_mods
+        )
+        self._bypass_revealer.set_reveal_child(bool(mods_bypassed and has_any_enabled))
         self._update_hero_summary()
         self._rebuild_category_chips()
         self._rebuild_visible_content()
@@ -510,6 +603,18 @@ class ModsPage(Gtk.Box):
             if mod is not None:
                 self._active_detail_dialog.close()
                 self.open_mod_detail(mod.id)
+
+    def set_checking_updates(self, checking: bool) -> None:
+        self._checking_updates = checking
+        self._check_updates_btn.set_sensitive(
+            self._repo is not None and bool(self._installed) and not checking
+        )
+
+    def set_mod_updates(self, updates: Mapping[str, ModUpdateInfo]) -> None:
+        self._mod_updates = dict(updates)
+        self._checking_updates = False
+        self._check_updates_btn.set_sensitive(self._repo is not None and bool(self._installed))
+        self._rebuild_visible_content()
 
     def set_game_running(self, running: bool) -> None:
         self._game_running = running
@@ -527,15 +632,32 @@ class ModsPage(Gtk.Box):
         self._rebuild_visible_content()
 
     def append_task_log(self, line: str) -> None:
+        if line:
+            self.append_task_logs((line,))
+
+    def append_task_logs(self, lines: Sequence[str]) -> None:
+        if not lines:
+            return
+        chunk = strip_ansi("".join(lines).replace("\x00", ""))
+        if not chunk:
+            return
         end_iter = self._log_buf.get_end_iter()
-        self._log_buf.insert(end_iter, line)
-        cleaned = line.strip()
-        if cleaned:
-            shown = cleaned.removeprefix("[mods]").strip()
-            if shown:
-                self._activity_detail.set_label(shown)
-        end_mark = self._log_buf.create_mark(None, self._log_buf.get_end_iter(), False)
-        self._log_view.scroll_to_mark(end_mark, 0.0, False, 0.0, 0.0)
+        self._log_buf.insert(end_iter, chunk)
+        if self._log_buf.get_line_count() > 4000:
+            cut_start = self._log_buf.get_start_iter()
+            ok, cut_end = self._log_buf.get_iter_at_line(1000)
+            if ok:
+                self._log_buf.delete(cut_start, cut_end)
+        for line in reversed(lines):
+            cleaned = line.strip()
+            if cleaned:
+                shown = cleaned.removeprefix("[mods]").strip()
+                if shown:
+                    self._activity_detail.set_label(shown)
+                    break
+        if self._log_view.get_mapped():
+            self._log_buf.move_mark(self._log_end_mark, self._log_buf.get_end_iter())
+            self._log_view.scroll_mark_onscreen(self._log_end_mark)
 
     def focus_search(self) -> None:
         self._search_text.grab_focus()
@@ -571,16 +693,32 @@ class ModsPage(Gtk.Box):
     # Responsive Breakpoint Handling
     # ------------------------------------------------------------------
 
-    def _set_narrow_layout(self, narrow: bool) -> None:
+    def _on_breakpoint_changed(self, bp_bin: Adw.BreakpointBin, _pspec: object) -> None:
+        cur = bp_bin.get_current_breakpoint()
+        self._set_responsive_layout(
+            hero_stacked=cur in (self._bp_hero_stack, self._bp_narrow),
+            narrow=cur is self._bp_narrow,
+        )
+
+    def _set_responsive_layout(self, *, hero_stacked: bool, narrow: bool) -> None:
+        self._hero_stacked = hero_stacked
         self._is_narrow = narrow
-        if narrow:
+        if hero_stacked:
             self._hero_top.set_orientation(Gtk.Orientation.VERTICAL)
-            self._hero_actions.set_halign(Gtk.Align.START)
+            self._hero_actions.set_hexpand(True)
+            self._hero_actions.set_halign(Gtk.Align.FILL)
+            if hasattr(self._hero_actions, "set_align"):
+                self._hero_actions.set_align(0.0)
+        else:
+            self._hero_top.set_orientation(Gtk.Orientation.HORIZONTAL)
+            self._hero_actions.set_hexpand(False)
+            self._hero_actions.set_halign(Gtk.Align.END)
+            if hasattr(self._hero_actions, "set_align"):
+                self._hero_actions.set_align(1.0)
+        if narrow:
             self._search_row.set_orientation(Gtk.Orientation.VERTICAL)
             self._view_toggle.set_halign(Gtk.Align.START)
         else:
-            self._hero_top.set_orientation(Gtk.Orientation.HORIZONTAL)
-            self._hero_actions.set_halign(Gtk.Align.END)
             self._search_row.set_orientation(Gtk.Orientation.HORIZONTAL)
             self._view_toggle.set_halign(Gtk.Align.END)
         cols = 1 if narrow else 2
@@ -594,10 +732,18 @@ class ModsPage(Gtk.Box):
 
     def _update_hero_summary(self) -> None:
         total = len(self._catalog.mods)
-        inst_count = len(self._installed)
+        inst_count = len(self._installed) + len(self._local_mods)
+        disabled_count = sum(1 for r in self._installed.values() if not r.enabled) + sum(
+            1 for m in self._local_mods if not m.enabled
+        )
         verified_count = sum(1 for m in self._catalog.mods if m.status == "verified")
         self._catalog_count_pill.set_label(f"{total} Open-Source Mods")
-        self._installed_count_pill.set_label(f"{inst_count} Installed")
+        inst_label = (
+            f"{inst_count} Installed ({disabled_count} Disabled)"
+            if disabled_count
+            else f"{inst_count} Installed"
+        )
+        self._installed_count_pill.set_label(inst_label)
         self._verified_count_lbl.set_label(f"{verified_count} Verified")
         self._verified_count_pill.set_visible(verified_count > 0)
         self._installed_toggle.set_label(f"Installed ({inst_count})")
@@ -911,8 +1057,21 @@ class ModsPage(Gtk.Box):
         _wrap_append(pills, _make_status_pill(mod))
 
         if is_installed and rec is not None:
-            ver_tag = f"Installed · {rec.version}" if rec.version and rec.version not in ("installed", "manual") else "Installed"
-            _wrap_append(pills, _make_pill(ver_tag, css_class="mod-pill-installed", icon_name="object-select-symbolic"))
+            if not rec.enabled:
+                _wrap_append(pills, _make_pill("Disabled", css_class="mod-pill-warn", icon_name="media-playback-pause-symbolic"))
+            else:
+                ver_tag = f"Installed · {rec.version}" if rec.version and rec.version not in ("installed", "manual") else "Installed"
+                _wrap_append(pills, _make_pill(ver_tag, css_class="mod-pill-installed", icon_name="object-select-symbolic"))
+            upd = self._mod_updates.get(mod.id)
+            if upd is not None and upd.has_update:
+                _wrap_append(
+                    pills,
+                    _make_pill(
+                        f"Update: {upd.latest_version}",
+                        css_class="mod-pill-warn",
+                        icon_name="software-update-available-symbolic",
+                    ),
+                )
 
         if mod.is_framework:
             _wrap_append(pills, _make_pill("Framework · Exclusive", css_class="mod-pill-framework"))
@@ -985,94 +1144,294 @@ class ModsPage(Gtk.Box):
             category=self._selected_category,
             installed_only=True,
         )
-        if not self._installed:
+        q_tokens = [t for t in self._search_query.strip().lower().split() if t]
+        local_matches = [
+            m
+            for m in self._local_mods
+            if (self._selected_category == "all")
+            and all(
+                tok in f"{m.display_name} {m.location} {m.kind} {m.inspection.badge_label if m.inspection else ''}".lower()
+                for tok in q_tokens
+            )
+        ]
+
+        if not self._installed and not self._local_mods:
             status = Adw.StatusPage(
                 icon_name="application-x-addon-symbolic",
                 title="No Mods Installed Yet",
-                description="Browse open-source frameworks, character mods, radio stations, and world expansions to install them cleanly into local/mods.",
+                description="Browse open-source frameworks, character mods, radio stations, and world expansions, or import a local .asi/.dll/.luau file.",
             )
-            btn = Gtk.Button(label="Browse All Mods", halign=Gtk.Align.CENTER)
+            btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.CENTER)
+            btn = Gtk.Button(label="Browse All Mods")
             btn.add_css_class("pill")
             btn.add_css_class("suggested-action")
             btn.connect("clicked", self._reset_filters)
-            status.set_child(btn)
+            btn_row.append(btn)
+            if self._on_import_local_mod is not None and self._repo is not None:
+                imp_btn = Gtk.Button(label="Add Local Mod…")
+                imp_btn.add_css_class("pill")
+                imp_btn.connect("clicked", lambda _b: self._on_import_local_mod())
+                btn_row.append(imp_btn)
+            status.set_child(btn_row)
             self._installed_box.append(status)
             self._content_stack.set_visible_child_name("installed")
             return
 
-        if not matches:
+        if not matches and not local_matches:
             self._empty_status.set_title("No Installed Mods Match Filter")
             self._empty_status.set_description("Clear your search or category filter to view all installed mods.")
             self._content_stack.set_visible_child_name("empty")
             return
 
         can_act = (self._repo is not None) and (not self._busy) and (not self._game_running)
-        group = Adw.PreferencesGroup(
-            title=esc("Installed Mods"),
-            description=esc(
-                f"Stored under {mods_dir_path(self._repo)}"
-                if self._repo is not None
-                else "Installed mods tracked in local/mods/manifests."
+
+        if matches:
+            group = Adw.PreferencesGroup(
+                title=esc("Installed Catalog Mods"),
+                description=esc(
+                    f"Stored under {mods_dir_path(self._repo)} — toggle switches to disable without losing configs."
+                    if self._repo is not None
+                    else "Installed mods tracked in local/mods/manifests."
+                ),
+            )
+
+            for mod in matches:
+                rec = self._installed[mod.id]
+                cat = self._catalog.category_by_id(mod.category)
+                accent = cat.accent if cat else "blue"
+                upd = self._mod_updates.get(mod.id)
+
+                sub_parts = []
+                if not rec.enabled:
+                    sub_parts.append("Disabled")
+                if rec.version:
+                    sub_parts.append(f"Version {rec.version}")
+                if upd is not None and upd.has_update:
+                    sub_parts.append(f"Update available: {upd.latest_version}")
+                if rec.file_count:
+                    noun = "file" if rec.file_count == 1 else "files"
+                    sub_parts.append(f"{rec.file_count} {noun}")
+                elif rec.manual:
+                    sub_parts.append("Detected on disk")
+                sub_parts.append(mod.install_location_label)
+                if cat is not None:
+                    sub_parts.append(cat.short_title)
+
+                row = make_action_row(mod.name, " · ".join(sub_parts))
+                row.set_activatable(True)
+                row.connect("activated", lambda _r, mid=mod.id: self.open_mod_detail(mid))
+                row.add_prefix(_make_icon_badge(mod.icon, accent))
+
+                controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+                controls.append(_make_status_pill(mod))
+                if rec.can_toggle and self._on_toggle_mod is not None:
+                    sw = Gtk.Switch(active=rec.enabled, valign=Gtk.Align.CENTER, sensitive=can_act)
+                    sw.set_tooltip_text(
+                        f"Disable {mod.name} (keeps configs)" if rec.enabled else f"Enable {mod.name}"
+                    )
+                    sw.connect("state-set", self._on_catalog_switch_toggled, mod.id)
+                    controls.append(sw)
+
+                details_btn = Gtk.Button(label="Details", valign=Gtk.Align.CENTER)
+                details_btn.add_css_class("flat")
+                details_btn.connect("clicked", lambda _b, mid=mod.id: self.open_mod_detail(mid))
+
+                if upd is not None and upd.has_update:
+                    upd_btn = Gtk.Button(
+                        label="Update",
+                        tooltip_text=f"Update {mod.name} to {upd.latest_version}",
+                        sensitive=can_act,
+                        valign=Gtk.Align.CENTER,
+                    )
+                    upd_btn.add_css_class("pill")
+                    upd_btn.add_css_class("suggested-action")
+                else:
+                    upd_btn = Gtk.Button(
+                        icon_name="view-refresh-symbolic",
+                        tooltip_text=f"Update / reinstall {mod.name}",
+                        sensitive=can_act,
+                        valign=Gtk.Align.CENTER,
+                    )
+                    upd_btn.add_css_class("flat")
+                    upd_btn.add_css_class("circular")
+                upd_btn.connect("clicked", lambda _b, mid=mod.id: self.request_install(mid))
+
+                rm_btn = Gtk.Button(
+                    icon_name="user-trash-symbolic",
+                    tooltip_text=f"Uninstall {mod.name}",
+                    sensitive=can_act,
+                    valign=Gtk.Align.CENTER,
+                )
+                rm_btn.add_css_class("flat")
+                rm_btn.add_css_class("circular")
+                rm_btn.add_css_class("mod-remove-btn")
+                rm_btn.connect("clicked", lambda _b, mid=mod.id: self.request_uninstall(mid))
+
+                controls.append(details_btn)
+                controls.append(upd_btn)
+                controls.append(rm_btn)
+                row.add_suffix(controls)
+                group.add(row)
+
+            self._installed_box.append(group)
+
+        # Mod Profiles & Optional PipeWire Spotify Bridge
+        if self._repo is not None and (self._mod_profiles or self._spotify_status is not None):
+            prof_group = Adw.PreferencesGroup(
+                title=esc("Mod Profiles & Companion Bridges"),
+                description=esc(
+                    "Switch whole sets of enabled mods in one click (keeping configs intact) or enable the "
+                    "managed Linux PipeWire bridge for Spotify Radio."
+                ),
+            )
+            if self._on_save_mod_profile is not None:
+                save_prof_btn = Gtk.Button(label="Save Current as Profile…", valign=Gtk.Align.CENTER)
+                save_prof_btn.add_css_class("flat")
+                save_prof_btn.set_sensitive(can_act)
+                save_prof_btn.connect("clicked", lambda _b: self._prompt_save_mod_profile())
+                prof_group.set_header_suffix(save_prof_btn)
+
+            for prof in self._mod_profiles:
+                n_en = len(prof.enabled_catalog_ids) + len(prof.enabled_local_paths)
+                sub = "Disables all mods cleanly without deleting files" if prof.builtin else f"{n_en} enabled mod(s)"
+                prow = make_action_row(prof.name, sub)
+                pbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+                apply_btn = Gtk.Button(label="Apply", sensitive=can_act)
+                if self._on_apply_mod_profile is not None:
+                    apply_btn.connect("clicked", lambda _b, slug=prof.slug: self._on_apply_mod_profile(slug))
+                pbox.append(apply_btn)
+                if not prof.builtin and self._on_delete_mod_profile is not None:
+                    del_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text=f"Delete {prof.name}", sensitive=can_act)
+                    del_btn.add_css_class("flat")
+                    del_btn.connect("clicked", lambda _b, slug=prof.slug: self._on_delete_mod_profile(slug))
+                    pbox.append(del_btn)
+                prow.add_suffix(pbox)
+                prof_group.add(prow)
+
+            if self._spotify_status is not None and self._on_toggle_spotify_bridge is not None:
+                sp = self._spotify_status
+                sp_row = make_switch_row("Spotify Radio PipeWire Bridge", sp.summary_text)
+                sp_row.set_active(sp.enabled)
+                sp_row.set_sensitive(can_act and sp.tools_ready)
+                sp_row.connect(
+                    "notify::active",
+                    lambda r, _p: self._on_toggle_spotify_bridge(bool(r.get_active())),
+                )
+                prof_group.add(sp_row)
+
+            self._installed_box.append(prof_group)
+
+        if local_matches:
+            local_group = Adw.PreferencesGroup(
+                title=esc("Local & Unmanaged Mods"),
+                description=esc(
+                    "Discovered directly in local/mods (outside the catalog) and checked with PE64 preflight."
+                ),
+            )
+            for lmod in local_matches:
+                sub_parts = []
+                if not lmod.enabled:
+                    sub_parts.append("Disabled")
+                sub_parts.append(lmod.location)
+                if lmod.inspection is not None:
+                    sub_parts.append(lmod.inspection.badge_label)
+                else:
+                    sub_parts.append(f"{lmod.kind.upper()} script")
+                if lmod.missing_framework:
+                    sub_parts.append(f"⚠ Missing {lmod.missing_framework}")
+                if lmod.size_bytes > 0:
+                    kb = max(1, lmod.size_bytes // 1024)
+                    sub_parts.append(f"{kb} KiB")
+
+                accent = "orange" if (lmod.missing_framework or (lmod.inspection and not lmod.inspection.valid)) else "slate"
+                icon = "dialog-warning-symbolic" if (lmod.inspection and not lmod.inspection.valid) else "application-x-addon-symbolic"
+                row = make_action_row(lmod.display_name, " · ".join(sub_parts))
+                row.add_prefix(_make_icon_badge(icon, accent))
+
+                controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+                if self._on_toggle_local_mod is not None:
+                    can_enable = lmod.enabled or (lmod.inspection is None or lmod.inspection.valid)
+                    sw = Gtk.Switch(
+                        active=lmod.enabled,
+                        valign=Gtk.Align.CENTER,
+                        sensitive=can_act and can_enable,
+                    )
+                    sw.set_tooltip_text(
+                        "Cannot enable invalid binary"
+                        if not can_enable
+                        else (f"Disable {lmod.display_name}" if lmod.enabled else f"Enable {lmod.display_name}")
+                    )
+                    sw.connect(
+                        "state-set",
+                        lambda _sw, state, p=lmod.path: self._on_local_switch_toggled(p, bool(state)),
+                    )
+                    controls.append(sw)
+
+                if self._on_delete_local_mod is not None:
+                    rm_btn = Gtk.Button(
+                        icon_name="user-trash-symbolic",
+                        tooltip_text=f"Delete {lmod.display_name}",
+                        sensitive=can_act,
+                        valign=Gtk.Align.CENTER,
+                    )
+                    rm_btn.add_css_class("flat")
+                    rm_btn.add_css_class("circular")
+                    rm_btn.add_css_class("mod-remove-btn")
+                    rm_btn.connect(
+                        "clicked",
+                        lambda _b, p=lmod.path: self._on_delete_local_mod(p)
+                        if self._on_delete_local_mod is not None
+                        else None,
+                    )
+                    controls.append(rm_btn)
+
+                row.add_suffix(controls)
+                local_group.add(row)
+            self._installed_box.append(local_group)
+
+        self._content_stack.set_visible_child_name("installed")
+
+    def _on_catalog_switch_toggled(self, switch: Gtk.Switch, state: bool, mod_id: str) -> bool:
+        if self._on_toggle_mod is None:
+            return False
+        if not state:
+            self._on_toggle_mod(mod_id, False, [])
+            return False
+        plan = plan_mod_enable(mod_id, self._catalog, self._installed)
+        parent = self._parent_window()
+        if plan.conflicts and parent is not None:
+            switch.set_active(False)
+            self._show_enable_conflict_dialog(parent, plan)
+            return True
+        self._on_toggle_mod(mod_id, True, [c.id for c in plan.conflicts])
+        return False
+
+    def _show_enable_conflict_dialog(self, parent: Gtk.Window, plan: EnablePlan) -> None:
+        conflict_names = ", ".join(c.name for c in plan.conflicts)
+        dlg = Adw.AlertDialog(
+            heading="Switch Active Framework?",
+            body=(
+                f"{plan.mod.name} conflicts with your currently enabled {conflict_names}.\n\n"
+                f"Enabling {plan.mod.name} will automatically disable {conflict_names} (keeping its files and configs on disk)."
             ),
         )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("switch", f"Disable Conflict & Enable {plan.mod.name.split(' (', 1)[0]}")
+        dlg.set_response_appearance("switch", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("switch")
+        dlg.set_close_response("cancel")
 
-        for mod in matches:
-            rec = self._installed[mod.id]
-            cat = self._catalog.category_by_id(mod.category)
-            accent = cat.accent if cat else "blue"
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp == "switch" and self._on_toggle_mod is not None:
+                self._on_toggle_mod(plan.mod.id, True, [c.id for c in plan.conflicts])
 
-            sub_parts = []
-            if rec.version:
-                sub_parts.append(f"Version {rec.version}")
-            if rec.file_count:
-                noun = "file" if rec.file_count == 1 else "files"
-                sub_parts.append(f"{rec.file_count} {noun}")
-            elif rec.manual:
-                sub_parts.append("Detected on disk")
-            sub_parts.append(mod.install_location_label)
-            if cat is not None:
-                sub_parts.append(cat.short_title)
+        dlg.connect("response", _on_resp)
+        dlg.present(parent)
 
-            row = make_action_row(mod.name, " · ".join(sub_parts))
-            row.set_activatable(True)
-            row.connect("activated", lambda _r, mid=mod.id: self.open_mod_detail(mid))
-            row.add_prefix(_make_icon_badge(mod.icon, accent))
-
-            controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-            controls.append(_make_status_pill(mod))
-            details_btn = Gtk.Button(label="Details", valign=Gtk.Align.CENTER)
-            details_btn.add_css_class("flat")
-            details_btn.connect("clicked", lambda _b, mid=mod.id: self.open_mod_detail(mid))
-
-            upd_btn = Gtk.Button(
-                icon_name="view-refresh-symbolic",
-                tooltip_text=f"Update / reinstall {mod.name}",
-                sensitive=can_act,
-                valign=Gtk.Align.CENTER,
-            )
-            upd_btn.add_css_class("flat")
-            upd_btn.add_css_class("circular")
-            upd_btn.connect("clicked", lambda _b, mid=mod.id: self.request_install(mid))
-
-            rm_btn = Gtk.Button(
-                icon_name="user-trash-symbolic",
-                tooltip_text=f"Uninstall {mod.name}",
-                sensitive=can_act,
-                valign=Gtk.Align.CENTER,
-            )
-            rm_btn.add_css_class("flat")
-            rm_btn.add_css_class("circular")
-            rm_btn.add_css_class("mod-remove-btn")
-            rm_btn.connect("clicked", lambda _b, mid=mod.id: self.request_uninstall(mid))
-
-            controls.append(details_btn)
-            controls.append(upd_btn)
-            controls.append(rm_btn)
-            row.add_suffix(controls)
-            group.add(row)
-
-        self._installed_box.append(group)
-        self._content_stack.set_visible_child_name("installed")
+    def _on_local_switch_toggled(self, path: Path, state: bool) -> bool:
+        if self._on_toggle_local_mod is not None:
+            self._on_toggle_local_mod(path, state)
+        return False
 
     # ------------------------------------------------------------------
     # Pre-Flight Dependency / Conflict / Uninstall Flows
@@ -1534,3 +1893,26 @@ class ModsPage(Gtk.Box):
         dlg.set_child(toolbar)
         dlg.present(parent)
         return dlg
+
+    def _prompt_save_mod_profile(self) -> None:
+        if self._on_save_mod_profile is None:
+            return
+        dlg = Adw.AlertDialog.new(
+            "Save Mod Profile",
+            "Save your currently enabled catalog and local mods as a reusable one-click profile.",
+        )
+        entry = Gtk.Entry(placeholder_text="e.g., QOL Only or Full Modded")
+        entry.set_activates_default(True)
+        dlg.set_extra_child(entry)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("save", "Save Profile")
+        dlg.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("save")
+        dlg.set_close_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp == "save" and self._on_save_mod_profile is not None:
+                self._on_save_mod_profile(entry.get_text().strip())
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self)

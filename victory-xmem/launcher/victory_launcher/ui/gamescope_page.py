@@ -11,6 +11,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gtk, Pango
 
+from victory_launcher.core.commands import build_play_wrapper
 from victory_launcher.core.gamescope import (
     CATALOG,
     PRESETS,
@@ -34,16 +35,27 @@ _PRESET_CHOICES: tuple[Choice, ...] = (
 
 
 class GamescopePage(Gtk.Box):
-    """Instant-apply preferences for wrapping `./run.sh play` in gamescope."""
+    """Instant-apply preferences for Gamescope, Linux launch wrappers, and window behavior."""
 
-    def __init__(self, *, on_changed: Callable[[GamescopeOptions], None]) -> None:
+    def __init__(
+        self,
+        *,
+        on_changed: Callable[[GamescopeOptions], None],
+        on_launch_prefs_changed: Callable[[bool, bool, bool], None] | None = None,
+    ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
         self._on_changed = on_changed
+        self._on_launch_prefs_changed = on_launch_prefs_changed
         self._opts = GamescopeOptions()
         self._game_output = ""
         self._loading = False
         self._installed: bool | None = None
         self._version = ""
+        self._gamemode_installed: bool | None = None
+        self._mangohud_installed: bool | None = None
+        self._use_gamemode = False
+        self._use_mangohud = False
+        self._minimize_while_playing = False
 
         page = ResponsivePage()
         self.append(page)
@@ -88,6 +100,35 @@ class GamescopePage(Gtk.Box):
         self._preset_row.connect("notify::selected", self._on_preset_selected)
         main_group.add(self._preset_row)
         page.add(main_group)
+
+        # --- Launch Wrappers & Window Behavior (work with or without Gamescope) ---
+        wrappers_group = Adw.PreferencesGroup(
+            title=esc("Launch Wrappers & Window Behavior"),
+            description=esc(
+                "Optional Linux game-launch helpers applied to Play and --play shortcuts even when Gamescope is off."
+            ),
+        )
+        self._gamemode_row = make_switch_row(
+            "Feral GameMode (gamemoderun)",
+            "Checking host availability…",
+        )
+        self._gamemode_row.connect("notify::active", self._on_launch_pref_toggled)
+        wrappers_group.add(self._gamemode_row)
+
+        self._mangohud_row = make_switch_row(
+            "MangoHud Overlay (mangohud)",
+            "Checking host availability…",
+        )
+        self._mangohud_row.connect("notify::active", self._on_launch_pref_toggled)
+        wrappers_group.add(self._mangohud_row)
+
+        self._minimize_row = make_switch_row(
+            "Minimize Launcher While Playing",
+            "Minimize Xmemlauncher when Play starts and restore it automatically when the game exits.",
+        )
+        self._minimize_row.connect("notify::active", self._on_launch_pref_toggled)
+        wrappers_group.add(self._minimize_row)
+        page.add(wrappers_group)
 
         # --- Display ---
         self._options_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
@@ -151,23 +192,32 @@ class GamescopePage(Gtk.Box):
         self._extra_row.set_show_apply_button(True)
         self._extra_row.connect("apply", self._on_any_changed)
         adv_group.add(self._extra_row)
+        self._options_box.append(adv_group)
+        page.add(self._options_box)
 
+        # --- Effective Launch Command Preview (always visible) ---
+        preview_group = Adw.PreferencesGroup(title="Effective Play Command")
         self._preview = Gtk.Label(xalign=0, wrap=True, selectable=True)
         self._preview.set_wrap_mode(Pango.WrapMode.CHAR)
         self._preview.add_css_class("monospace")
         self._preview.add_css_class("command-preview")
         preview_row = Adw.PreferencesRow(activatable=False, focusable=False)
-        preview_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=12,
-                              margin_bottom=12, margin_start=12, margin_end=12)
+        preview_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=6,
+            margin_top=12,
+            margin_bottom=12,
+            margin_start=12,
+            margin_end=12,
+        )
         caption = Gtk.Label(label="Command", xalign=0)
         caption.add_css_class("caption-heading")
         caption.add_css_class("dimmed")
         preview_box.append(caption)
         preview_box.append(self._preview)
         preview_row.set_child(preview_box)
-        adv_group.add(preview_row)
-        self._options_box.append(adv_group)
-        page.add(self._options_box)
+        preview_group.add(preview_row)
+        page.add(preview_group)
 
         self._refresh_derived()
 
@@ -273,6 +323,67 @@ class GamescopePage(Gtk.Box):
             self._avail_icon.remove_css_class("success")
             self._avail_icon.add_css_class("error")
 
+    def load_launch_prefs(
+        self,
+        *,
+        use_gamemode: bool,
+        use_mangohud: bool,
+        minimize_while_playing: bool,
+    ) -> None:
+        self._loading = True
+        try:
+            self._use_gamemode = bool(use_gamemode)
+            self._use_mangohud = bool(use_mangohud)
+            self._minimize_while_playing = bool(minimize_while_playing)
+            self._gamemode_row.set_active(self._use_gamemode)
+            self._mangohud_row.set_active(self._use_mangohud)
+            self._minimize_row.set_active(self._minimize_while_playing)
+        finally:
+            self._loading = False
+        self._refresh_derived()
+
+    def set_wrapper_availability(self, *, gamemode: bool, mangohud: bool) -> None:
+        self._gamemode_installed = gamemode
+        self._mangohud_installed = mangohud
+        self._update_wrapper_subtitles()
+
+    def _update_wrapper_subtitles(self) -> None:
+        if self._gamemode_installed is True:
+            self._gamemode_row.set_subtitle(
+                "Installed on host. Requests CPU performance governor and I/O priority while playing."
+            )
+        elif self._gamemode_installed is False:
+            self._gamemode_row.set_subtitle(
+                "Not found on host PATH. Install the “gamemode” package to enable gamemoderun."
+            )
+        if self._mangohud_installed is True:
+            if self._opts.enabled and self._opts.mangoapp:
+                self._mangohud_row.set_subtitle(
+                    "Installed on host. Gamescope --mangoapp is already active (skipping duplicate mangohud)."
+                )
+            else:
+                self._mangohud_row.set_subtitle(
+                    "Installed on host. Displays Vulkan FPS, frametime graph, and GPU telemetry."
+                )
+        elif self._mangohud_installed is False:
+            self._mangohud_row.set_subtitle(
+                "Not found on host PATH. Install the “mangohud” package to enable the performance overlay."
+            )
+
+    def _on_launch_pref_toggled(self, *_args: object) -> None:
+        if self._loading:
+            return
+        self._use_gamemode = bool(self._gamemode_row.get_active())
+        self._use_mangohud = bool(self._mangohud_row.get_active())
+        self._minimize_while_playing = bool(self._minimize_row.get_active())
+        self._refresh_derived()
+        if self._on_launch_prefs_changed is not None:
+            self._on_launch_prefs_changed(
+                self._use_gamemode,
+                self._use_mangohud,
+                self._minimize_while_playing,
+            )
+
     # --- signal handlers ---
 
     def _on_preset_selected(self, *_args: object) -> None:
@@ -321,5 +432,12 @@ class GamescopePage(Gtk.Box):
         else:
             self._extra_row.remove_css_class("error")
             self._extra_row.set_tooltip_text("Passed to gamescope as written, before “--”.")
-        argv = build_gamescope_argv(opts, game_output=self._game_output)
-        self._preview.set_label(describe_command([*argv, "./run.sh", "play"]))
+        self._update_wrapper_subtitles()
+        gs_argv = build_gamescope_argv(opts, game_output=self._game_output) if opts.enabled else []
+        wrapper = build_play_wrapper(
+            gs_argv,
+            use_gamemode=self._use_gamemode,
+            use_mangohud=self._use_mangohud,
+            gamescope_has_mangoapp=bool(opts.enabled and opts.mangoapp),
+        )
+        self._preview.set_label(describe_command([*wrapper, "./run.sh", "play"]))

@@ -1397,6 +1397,50 @@ _CURATED: dict[str, SettingMeta] = {
             "off": "Hidden — Off at startup",
         },
     ),
+    "VICTORY_QAM": SettingMeta(
+        key="VICTORY_QAM",
+        title="In-Game Quick Access Menu (QAM)",
+        group="Controls, Audio & UI",
+        summary=(
+            "Right-docked overlay drawer (F11, Ctrl+2, or controller LB+RB+View) for live HUD/FPS/FSR controls, "
+            "Mods Hub, PipeWire audio, and quick save backups. Classic F1 menu stays available."
+        ),
+        default_label="Default (On)",
+        choice_labels={
+            "1": "Enabled (1) — Open with F11 / Ctrl+2 / LB+RB+View",
+            "0": "Disabled (0) — Classic F1 menu only",
+        },
+    ),
+    "VICTORY_QAM_KEY": SettingMeta(
+        key="VICTORY_QAM_KEY",
+        title="Quick Access Menu Toggle Key",
+        group="Controls, Audio & UI",
+        summary="Keyboard key that opens and closes the Quick Access Menu (Ctrl+2 always works as well).",
+        default_label="Default (F11)",
+        choice_labels={
+            "F11": "F11 (Default)",
+            "F6": "F6",
+            "F7": "F7",
+            "F8": "F8",
+            "F9": "F9",
+            "HOME": "Home",
+        },
+    ),
+    "VICTORY_OVERLAY_STYLE": SettingMeta(
+        key="VICTORY_OVERLAY_STYLE",
+        title="In-Game Overlay Style",
+        group="Controls, Audio & UI",
+        summary=(
+            "Switches all in-game overlays (QAM, F1 settings menu, and F3 performance HUD) between "
+            "the compact PC monospace theme and the Console (Pindu Lobby) dark-glass theme with "
+            "full-height drawers, 3×2 Quick tiles, and controller glyphs. Can also be toggled live in-game."
+        ),
+        default_label="Default (pc — Monospace tactical HUD)",
+        choice_labels={
+            "pc": "PC — Monospace obsidian HUD (KB&M setups)",
+            "console": "Console — Pindu Lobby dark glass drawers & tiles",
+        },
+    ),
     "VICTORY_LOG": SettingMeta(
         key="VICTORY_LOG",
         title="Log Verbosity",

@@ -171,6 +171,7 @@ def collect_report(
     in_flatpak: bool,
     hardware_summary: Sequence[tuple[str, str]] = (),
     readiness_lines: Sequence[str] = (),
+    mod_lines: Sequence[str] = (),
     gamescope_command: str = "",
     live_log: str = "",
     os_release_paths: Sequence[Path] = (Path("/run/host/os-release"), Path("/etc/os-release")),
@@ -292,6 +293,8 @@ def collect_report(
     ))
     if readiness_lines:
         parts.append(_section("Readiness checklist", "\n".join(readiness_lines)))
+    if mod_lines:
+        parts.append(_section("Active & Installed Mods", "\n".join(mod_lines)))
     parts.append(_section("Repository", "\n".join(repo_lines)))
     if repo is not None:
         conf = repo / "run.conf"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import gi
 
@@ -12,6 +12,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk
 
 from victory_launcher.core.readiness import ReadinessReport, StepStatus
+from victory_launcher.ui.log_viewer import FilterableLogView
 from victory_launcher.ui.markup import (
     esc,
     make_action_row,
@@ -203,27 +204,10 @@ class PreparePage(Gtk.Box):
         # --- Live Console Output ---
         console_group = Adw.PreferencesGroup(
             title="Live Progress Output",
-            description="Streams output from the active setup, build, shader, or warm command.",
+            description="Filter and search live output from setup, build, shader, or warm commands.",
         )
-        clear_btn = Gtk.Button(icon_name="edit-clear-symbolic", tooltip_text="Clear Output", valign=Gtk.Align.CENTER)
-        clear_btn.add_css_class("flat")
-        clear_btn.connect("clicked", lambda _b: self.clear_log())
-        console_group.set_header_suffix(clear_btn)
-
-        self._log_buffer = Gtk.TextBuffer()
-        self._log_view = Gtk.TextView(
-            buffer=self._log_buffer,
-            editable=False,
-            cursor_visible=False,
-            wrap_mode=Gtk.WrapMode.WORD_CHAR,
-            monospace=True,
-        )
-        self._log_view.add_css_class("log-view")
-        scroller = Gtk.ScrolledWindow(min_content_height=210, max_content_height=340, hexpand=True)
-        scroller.add_css_class("log-frame")
-        scroller.set_child(self._log_view)
-        self._scroller = scroller
-        console_group.add(scroller)
+        self._log_viewer = FilterableLogView(min_height=210)
+        console_group.add(self._log_viewer)
         page.add(console_group)
 
     def set_nix_shell(self, value: str) -> None:
@@ -387,17 +371,14 @@ class PreparePage(Gtk.Box):
         if running:
             self._prepare_all_btn.set_sensitive(False)
 
+    def focus_log_search(self) -> None:
+        self._log_viewer.focus_search()
+
     def append_log(self, line: str) -> None:
-        end_iter = self._log_buffer.get_end_iter()
-        self._log_buffer.insert(end_iter, line)
-        if self._log_buffer.get_line_count() > 4000:
-            start = self._log_buffer.get_start_iter()
-            ok, cut = self._log_buffer.get_iter_at_line(1000)
-            if ok:
-                self._log_buffer.delete(start, cut)
-        adj = self._scroller.get_vadjustment()
-        if adj is not None:
-            adj.set_value(adj.get_upper() - adj.get_page_size())
+        self._log_viewer.append_line(line)
+
+    def append_logs(self, lines: Sequence[str]) -> None:
+        self._log_viewer.append_lines(lines)
 
     def clear_log(self) -> None:
-        self._log_buffer.set_text("")
+        self._log_viewer.clear()

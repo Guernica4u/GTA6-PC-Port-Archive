@@ -50,6 +50,13 @@ class LauncherConfig:
     gamescope: dict[str, object] = field(default_factory=dict)
     benchmark: dict[str, object] = field(default_factory=dict)
     revert_origin_branches: dict[str, str] = field(default_factory=dict)
+    use_gamemode: bool = False
+    use_mangohud: bool = False
+    minimize_while_playing: bool = False
+    auto_backup_saves_on_play: bool = False
+    save_sync_dir: str = ""
+    onboarding_completed: bool = False
+    enable_spotify_bridge: bool = False
     ignored_hotkey_conflicts: list[str] = field(default_factory=list)
     extra: dict[str, object] = field(default_factory=dict)
 
@@ -82,6 +89,13 @@ class LauncherConfig:
             "gamescope",
             "benchmark",
             "revert_origin_branches",
+            "use_gamemode",
+            "use_mangohud",
+            "minimize_while_playing",
+            "auto_backup_saves_on_play",
+            "save_sync_dir",
+            "onboarding_completed",
+            "enable_spotify_bridge",
             "ignored_hotkey_conflicts",
         }
         extra = {k: v for k, v in raw.items() if k not in known_keys}
@@ -118,6 +132,13 @@ class LauncherConfig:
             gamescope=dict(raw["gamescope"]) if isinstance(raw.get("gamescope"), dict) else {},
             benchmark=dict(raw["benchmark"]) if isinstance(raw.get("benchmark"), dict) else {},
             revert_origin_branches=revert_map,
+            use_gamemode=bool(raw.get("use_gamemode", False)),
+            use_mangohud=bool(raw.get("use_mangohud", False)),
+            minimize_while_playing=bool(raw.get("minimize_while_playing", False)),
+            auto_backup_saves_on_play=bool(raw.get("auto_backup_saves_on_play", False)),
+            save_sync_dir=str(raw.get("save_sync_dir", "") or ""),
+            onboarding_completed=bool(raw.get("onboarding_completed", False)),
+            enable_spotify_bridge=bool(raw.get("enable_spotify_bridge", False)),
             ignored_hotkey_conflicts=ignored_list,
             extra=extra,
         )
@@ -144,6 +165,20 @@ class LauncherConfig:
             payload["benchmark"] = dict(self.benchmark)
         if self.revert_origin_branches:
             payload["revert_origin_branches"] = dict(self.revert_origin_branches)
+        if self.use_gamemode:
+            payload["use_gamemode"] = True
+        if self.use_mangohud:
+            payload["use_mangohud"] = True
+        if self.minimize_while_playing:
+            payload["minimize_while_playing"] = True
+        if self.auto_backup_saves_on_play:
+            payload["auto_backup_saves_on_play"] = True
+        if self.save_sync_dir:
+            payload["save_sync_dir"] = self.save_sync_dir
+        if self.onboarding_completed:
+            payload["onboarding_completed"] = True
+        if self.enable_spotify_bridge:
+            payload["enable_spotify_bridge"] = True
         if self.ignored_hotkey_conflicts:
             payload["ignored_hotkey_conflicts"] = sorted(
                 {str(x).strip() for x in self.ignored_hotkey_conflicts if str(x).strip()}

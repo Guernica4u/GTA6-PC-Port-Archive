@@ -52,6 +52,11 @@
   <releases>
     <release version="@VERSION@" date="2026-12-15">
       <description>
+        <p>Add the in-game Quick Access Menu (QAM) with live PC and Console (Pindu Lobby) overlay styles, Mod Hub bridge, and GE-Proton Wayland Steam Overlay integration; add a native Saves and Profiles tab with atomic backups, cross-emulator import, and sync-folder checks; add Add to Steam, Quick Play desktop shortcut, inline crash recovery, play session history, filterable logs, keybinds editor, mod profiles, PipeWire Spotify bridge, and launch wrappers; ship matching DXVK d3d10core.dll for Direct2D mods; and fix startup log burst UI freezes and compact-width Mods hero layout.</p>
+      </description>
+    </release>
+    <release version="0.3.6" date="2026-12-15">
+      <description>
         <p>Discover benchmark routes dynamically from the active repository checkout (run.sh and config/routes) so main-built Flatpak releases automatically expose scripted camera and tour routes on unstable without hiding them on update, remember the preferred route across branch switches, and guard against running unsupported routes after external branch changes.</p>
       </description>
     </release>

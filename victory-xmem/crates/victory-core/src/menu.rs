@@ -192,9 +192,15 @@ pub fn read_attention(path: &Path) -> Vec<(String, String)> {
 
 static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the menu is open: the title gets no keyboard or mouse input then.
-pub fn is_open() -> bool {
+/// Whether the classic `F1` menu specifically is open.
+pub fn f1_open() -> bool {
     OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether any VIctory overlay (`F1` menu or Quick Access Menu) is open: the
+/// title gets no keyboard, mouse, or controller input then.
+pub fn is_open() -> bool {
+    f1_open() || crate::qam::is_open()
 }
 
 pub fn set_open(open: bool) {

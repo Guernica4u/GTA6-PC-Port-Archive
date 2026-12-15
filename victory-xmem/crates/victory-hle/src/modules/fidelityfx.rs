@@ -424,6 +424,9 @@ fn parse_sharpness(raw: Option<&str>) -> f32 {
 }
 
 fn fsr_sharpness() -> f32 {
+    if let Some(live) = victory_core::qam::live_fsr_sharpness() {
+        return live;
+    }
     static SHARPNESS: OnceLock<f32> = OnceLock::new();
     *SHARPNESS.get_or_init(|| {
         let s = parse_sharpness(std::env::var("VICTORY_FSR_SHARPNESS").ok().as_deref());

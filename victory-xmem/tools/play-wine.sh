@@ -15,7 +15,18 @@ export WINESERVER="$wineserver_cmd"
 # Report the actual pair on startup; these paths help diagnose protocol mismatches.
 printf 'Wine client: %s | wineserver: %s\n' "$wine_cmd" "$wineserver_cmd"
 trap 'timeout -k 1s 4s "$wineserver_cmd" -k >/dev/null 2>&1 || true' EXIT
-"$wine_cmd" "$@"
+if [ -n "${VICTORY_WINE_LD_PRELOAD:-}" ] && [ "${DISABLE_VK_LAYER_VALVE_steam_overlay_1:-0}" != 1 ]; then
+  case ":${LD_PRELOAD:-}:" in
+    *":${VICTORY_WINE_LD_PRELOAD}:"*)
+      "$wine_cmd" "$@"
+      ;;
+    *)
+      LD_PRELOAD="${VICTORY_WINE_LD_PRELOAD}${LD_PRELOAD:+:$LD_PRELOAD}" "$wine_cmd" "$@"
+      ;;
+  esac
+else
+  "$wine_cmd" "$@"
+fi
 code=$?
 if (( code != 0 )); then
   printf 'Wine exited with code %s (client: %s; server: %s)\n' "$code" "$wine_cmd" "$wineserver_cmd" >&2

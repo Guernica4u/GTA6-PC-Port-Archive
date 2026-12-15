@@ -113,7 +113,7 @@ case "$preset" in
   *) echo "warning: unknown preset '$preset' (potato, low, medium, high, ultra, custom)" >&2;;
 esac
 mkdir -p "$state/cache" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
-export WINEDLLOVERRIDES='mmdevapi=b;d3d11,d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
+export WINEDLLOVERRIDES='mmdevapi=b;d3d10core,d3d11,d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 # Word of a pad plugged in during play comes from udev by a socket, which does
 # not reach the network namespace below: SDL is to watch /dev/input instead.
 export SDL_JOYSTICK_DISABLE_UDEV=1
@@ -138,6 +138,7 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 export VICTORY_MENU_FILE=$(win "$root/run.conf") VICTORY_MENU_STATE=$(win "$root/local") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
+export VICTORY_OVERLAY_DIR=$(win "$state/overlay")
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
 # Resolve DATA_DIR (or a POSIX VICTORY_DATA_DIR) through realpath before passing
 # Z:\... to Wine: Wine's GetFinalPathNameByHandleW does not dereference POSIX
@@ -396,6 +397,16 @@ case "${STEAM_UID_MAP:-auto}" in
     ;;
   *) echo "STEAM_UID_MAP must be auto, 0 or 1." >&2; exit 1;;
 esac
+overlay_ipc_pid=
+if [ "$mode" = play ] && [ -z "$bench" ] && [ "${VICTORY_QAM:-1}" != 0 ] &&
+   [ "${VICTORY_OVERLAY_IPC:-1}" != 0 ] && [ -f "$root/launcher/victory_launcher/core/overlay_ipc.py" ] &&
+   command -v python3 >/dev/null; then
+  mkdir -p "$state/overlay"
+  PYTHONPATH="$root/launcher${PYTHONPATH:+:$PYTHONPATH}" \
+    python3 -m victory_launcher.core.overlay_ipc --repo "$root" --overlay-dir "$state/overlay" --watch-pid "$$" >/dev/null 2>&1 &
+  overlay_ipc_pid=$!
+  trap '[ -n "${overlay_ipc_pid:-}" ] && kill "$overlay_ipc_pid" 2>/dev/null || true' EXIT
+fi
 if [ "${VICTORY_WARM_REST_CHILD:-0}" = 1 ]; then
   unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 else
@@ -403,6 +414,11 @@ else
     unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 fi
 code=$?
+if [ -n "${overlay_ipc_pid:-}" ]; then
+  kill "$overlay_ipc_pid" 2>/dev/null || true
+  wait "$overlay_ipc_pid" 2>/dev/null || true
+  overlay_ipc_pid=
+fi
 if [ "$code" -eq 53 ]; then
   echo "exit code 53 (STATUS_DLL_NOT_FOUND): Wine/Proton (${PROTON_DIR:-$WINE_BIN}) is missing a required Windows 10 DLL or the prefix is incomplete." >&2
   echo "  Install a newer GE-Proton / Proton Experimental, set PROTON=/path/to/proton in run.conf, or re-run with VERBOSE=1." >&2
