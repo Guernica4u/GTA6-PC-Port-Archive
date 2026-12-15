@@ -68,6 +68,11 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
                 title: "Mods";
                 icon-name: "application-x-addon-symbolic";
               }
+
+              Adw.SidebarItem hotkeys_item {
+                title: "Hotkeys";
+                icon-name: "input-keyboard-symbolic";
+              }
             }
 
             Adw.SidebarSection {
@@ -185,6 +190,13 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
             StackPage {
               name: "mods";
               child: Box mods_slot {
+                orientation: vertical;
+              };
+            }
+
+            StackPage {
+              name: "hotkeys";
+              child: Box hotkeys_slot {
                 orientation: vertical;
               };
             }

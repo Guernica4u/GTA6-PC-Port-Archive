@@ -1,0 +1,95 @@
+name: Mod Catalog Request
+description: Suggest an open-source mod to add to the VIctory-xmem Mods catalog (or report a tested mod).
+title: "Mod request: "
+labels:
+  - mod-request
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to request adding an **open-source** mod to Xmemlauncher's Community Mods catalog (`config/mods-catalog.json`).
+        Only publicly available open-source repositories (GitHub, Codefloe, GitLab, etc.) are eligible — no closed-source binaries or rehosted dumps.
+
+  - type: input
+    id: mod_name
+    attributes:
+      label: Mod Name
+      placeholder: e.g. Vice Traffic Manager
+    validations:
+      required: true
+
+  - type: input
+    id: repo_url
+    attributes:
+      label: Source Repository URL
+      description: Direct link to the mod's public open-source repository.
+      placeholder: https://github.com/author/mod-repo
+    validations:
+      required: true
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Frameworks & Trainers
+        - Player & Character
+        - Gameplay & Features
+        - World & Activities
+    validations:
+      required: true
+
+  - type: dropdown
+    id: framework
+    attributes:
+      label: Framework / Requirement
+      description: Which script hook or install target does this mod require?
+      options:
+        - Standalone (no framework required)
+        - VISE (VI Script Extender)
+        - ViceHook
+        - Kerosene
+        - Game Dump Folder (GAME)
+        - Other / Unsure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: tested_status
+    attributes:
+      label: Testing Status on VIctory-xmem
+      description: Have you already tested this mod on VIctory-xmem?
+      options:
+        - Untested
+        - Tested — works cleanly
+        - Tested — works with quirks
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What does this mod do?
+      description: Brief summary of features and any in-game controls/hotkeys.
+      placeholder: Describe what the mod adds and how players use it in-game.
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Install notes, conflicts, license, or test details
+      description: Optional — release asset names, known conflicts with other mods, config files to preserve, or your GPU/distro/branch if tested.
+      placeholder: Optional notes for maintainers.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Submission Checklist
+      options:
+        - label: The mod's source code is publicly available under an open-source license.
+          required: true
+        - label: I checked the existing Community Mods catalog to confirm this mod is not already listed.
+          required: true

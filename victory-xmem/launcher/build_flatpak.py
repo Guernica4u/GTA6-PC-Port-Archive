@@ -18,7 +18,7 @@ from pathlib import Path
 
 APP_ID = "io.github.tim_van_oudheusden.Xmemlauncher"
 PREFIX_PATH = "/io/github/tim_van_oudheusden/Xmemlauncher"
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 
 
 def _render(src: Path, dst: Path) -> None:

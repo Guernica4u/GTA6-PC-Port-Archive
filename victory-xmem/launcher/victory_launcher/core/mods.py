@@ -8,13 +8,39 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from victory_launcher.core.diagnostics import ISSUES_NEW_URL, MAX_ISSUE_URL
+
 _BUNDLED_CATALOG = Path(__file__).resolve().parent / "mods_catalog.json"
 _MOD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+VALID_MOD_STATUSES: tuple[str, ...] = ("verified", "tested", "untested")
+
+MOD_STATUS_META: dict[str, tuple[str, str]] = {
+    "verified": (
+        "Verified",
+        "Verified working on VIctory-xmem by maintainers.",
+    ),
+    "tested": (
+        "Tested",
+        "Reported working in playtesting on VIctory-xmem; minor quirks may remain.",
+    ),
+    "untested": (
+        "Untested",
+        "Not yet tested on VIctory-xmem; install at your own risk and report results.",
+    ),
+}
+
+
+def normalize_mod_status(value: object) -> str:
+    """Normalize a catalog status value to one of `VALID_MOD_STATUSES`."""
+    raw = str(value or "").strip().lower()
+    return raw if raw in MOD_STATUS_META else "untested"
 
 
 def is_valid_mod_id(mod_id: str) -> bool:
@@ -38,6 +64,21 @@ class ModCategory:
     icon: str
     accent: str
     order: int
+
+
+@dataclass(frozen=True)
+class ModHotkeySpec:
+    """Optional structured hotkey metadata for one mod action."""
+
+    action: str
+    default_key: str = ""
+    context: str = "global"
+    config_file: str = ""
+    config_key: str = ""
+    value_format: str = "auto"
+    allow_unbind: bool = True
+    allowed_keys: tuple[str, ...] = ()
+    notes: str = ""
 
 
 @dataclass(frozen=True)
@@ -65,6 +106,16 @@ class ModEntry:
     install_mode: str
     preserve_files: tuple[str, ...]
     tags: tuple[str, ...]
+    status: str = "untested"
+    hotkeys: tuple[ModHotkeySpec, ...] = ()
+
+    @property
+    def status_label(self) -> str:
+        return MOD_STATUS_META.get(self.status, MOD_STATUS_META["untested"])[0]
+
+    @property
+    def status_description(self) -> str:
+        return MOD_STATUS_META.get(self.status, MOD_STATUS_META["untested"])[1]
 
     @property
     def is_framework(self) -> bool:
@@ -180,6 +231,23 @@ def _parse_catalog(raw: Mapping[str, Any]) -> ModsCatalog:
     for item in raw.get("mods", []):
         if not isinstance(item, dict) or not item.get("id"):
             continue
+        raw_hotkeys: list[ModHotkeySpec] = []
+        for hk in item.get("hotkeys", []):
+            if not isinstance(hk, dict) or not hk.get("action"):
+                continue
+            raw_hotkeys.append(
+                ModHotkeySpec(
+                    action=str(hk["action"]),
+                    default_key=str(hk.get("default_key", "")),
+                    context=str(hk.get("context", "global") or "global"),
+                    config_file=str(hk.get("config_file", "")),
+                    config_key=str(hk.get("config_key", "")),
+                    value_format=str(hk.get("value_format", "auto") or "auto"),
+                    allow_unbind=bool(hk.get("allow_unbind", True)),
+                    allowed_keys=tuple(str(k) for k in hk.get("allowed_keys", []) if str(k).strip()),
+                    notes=str(hk.get("notes", "")),
+                )
+            )
         mods.append(
             ModEntry(
                 id=str(item["id"]),
@@ -203,6 +271,8 @@ def _parse_catalog(raw: Mapping[str, Any]) -> ModsCatalog:
                 install_mode=str(item.get("install_mode", "files")),
                 preserve_files=tuple(str(x) for x in item.get("preserve_files", [])),
                 tags=tuple(str(x) for x in item.get("tags", [])),
+                status=normalize_mod_status(item.get("status")),
+                hotkeys=tuple(raw_hotkeys),
             )
         )
     return ModsCatalog(
@@ -414,6 +484,8 @@ def filter_mods(
                     mod.name,
                     mod.author,
                     mod.category,
+                    mod.status,
+                    mod.status_label,
                     mod.summary,
                     mod.description,
                     mod.language,
@@ -426,3 +498,162 @@ def filter_mods(
                 continue
         out.append(mod)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Mod Catalog Request (GitHub Issue Form & Clipboard Markdown)
+# ---------------------------------------------------------------------------
+
+MOD_REQUEST_TEMPLATE = "mod-request.yml"
+MOD_REQUEST_LABEL = "mod-request"
+
+MOD_REQUEST_CATEGORIES: tuple[str, ...] = (
+    "Frameworks & Trainers",
+    "Player & Character",
+    "Gameplay & Features",
+    "World & Activities",
+)
+
+MOD_REQUEST_FRAMEWORKS: tuple[str, ...] = (
+    "Standalone (no framework required)",
+    "VISE (VI Script Extender)",
+    "ViceHook",
+    "Kerosene",
+    "Game Dump Folder (GAME)",
+    "Other / Unsure",
+)
+
+MOD_REQUEST_TESTED_OPTIONS: tuple[str, ...] = (
+    "Untested",
+    "Tested — works cleanly",
+    "Tested — works with quirks",
+)
+
+
+@dataclass(frozen=True)
+class ModRequest:
+    """User-submitted request to add an open-source mod to the catalog."""
+
+    name: str
+    repo_url: str
+    category: str
+    framework: str
+    tested_status: str
+    summary: str
+    notes: str = ""
+    launcher_version: str = ""
+
+
+def _normalize_repo_url(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4]
+    return cleaned.lower()
+
+
+def find_duplicate_catalog_mod(
+    name: str,
+    repo_url: str,
+    catalog: ModsCatalog | None,
+) -> ModEntry | None:
+    """Return an existing catalog mod matching `repo_url` or `name` (case-insensitive), if any."""
+    if catalog is None:
+        return None
+    norm_url = _normalize_repo_url(repo_url)
+    norm_name = name.strip().lower()
+    for mod in catalog.mods:
+        if norm_url and mod.repo_url and _normalize_repo_url(mod.repo_url) == norm_url:
+            return mod
+        if norm_name and (mod.name.strip().lower() == norm_name or mod.id.lower() == norm_name):
+            return mod
+    return None
+
+
+def validate_mod_request(
+    req: ModRequest,
+    catalog: ModsCatalog | None = None,
+) -> list[str]:
+    """Return human-readable validation issues for `req` (empty list means ready to submit)."""
+    issues: list[str] = []
+    name = req.name.strip()
+    repo_url = req.repo_url.strip()
+    summary = req.summary.strip()
+
+    if not name:
+        issues.append("Enter the mod's name.")
+    if not repo_url:
+        issues.append("Enter the public source repository URL (e.g. https://github.com/author/mod).")
+    else:
+        parsed = urllib.parse.urlparse(repo_url)
+        if parsed.scheme not in ("https", "http") or not parsed.netloc or "." not in parsed.netloc:
+            issues.append("Repository URL must be a valid https:// link to a public repository.")
+    if not summary:
+        issues.append("Add a short description of what the mod does.")
+
+    dup = find_duplicate_catalog_mod(name, repo_url, catalog)
+    if dup is not None:
+        issues.append(f"'{dup.name}' is already in the Community Mods catalog.")
+    return issues
+
+
+def format_mod_request_markdown(req: ModRequest) -> str:
+    """Render a clean Markdown summary of `req` for clipboard copy or manual posting."""
+    lines = [
+        f"## Mod Request: {req.name.strip()}",
+        "",
+        f"- **Repository:** {req.repo_url.strip()}",
+        f"- **Category:** {req.category.strip()}",
+        f"- **Framework / Requirement:** {req.framework.strip()}",
+        f"- **Testing Status:** {req.tested_status.strip()}",
+        "",
+        "### What does this mod do?",
+        req.summary.strip(),
+    ]
+    notes = req.notes.strip()
+    if notes:
+        lines += ["", "### Install notes, conflicts, or test details", notes]
+    if req.launcher_version:
+        lines += ["", f"_Submitted via Xmemlauncher {req.launcher_version}._"]
+    else:
+        lines += ["", "_Submitted via Xmemlauncher._"]
+    return "\n".join(lines)
+
+
+def build_mod_request_issue_url(req: ModRequest) -> str:
+    """Build a GitHub Issue Form URL prefilling `.github/ISSUE_TEMPLATE/mod-request.yml`."""
+    name = req.name.strip()
+    repo_url = req.repo_url.strip()
+    title = f"Mod request: {name}" if name else "Mod request: "
+    notes = req.notes.strip()
+    footer = (
+        f"_Submitted via Xmemlauncher {req.launcher_version}._"
+        if req.launcher_version
+        else "_Submitted via Xmemlauncher._"
+    )
+    full_notes = f"{notes}\n\n{footer}" if notes else footer
+    summary = req.summary.strip()
+
+    for max_summary, max_notes in ((2000, 1500), (1000, 600), (400, 200), (200, 0)):
+        s_val = summary[:max_summary]
+        n_val = full_notes[:max_notes] if max_notes else ""
+        params = {
+            "template": MOD_REQUEST_TEMPLATE,
+            "labels": MOD_REQUEST_LABEL,
+            "title": title,
+            "mod_name": name,
+            "repo_url": repo_url,
+            "category": req.category,
+            "framework": req.framework,
+            "tested_status": req.tested_status,
+            "summary": s_val,
+        }
+        if n_val:
+            params["notes"] = n_val
+        url = f"{ISSUES_NEW_URL}?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+        if len(url) <= MAX_ISSUE_URL:
+            return url
+
+    return f"{ISSUES_NEW_URL}?" + urllib.parse.urlencode(
+        {"template": MOD_REQUEST_TEMPLATE, "labels": MOD_REQUEST_LABEL, "title": title},
+        quote_via=urllib.parse.quote,
+    )

@@ -10,10 +10,21 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gio, GLib, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from victory_launcher import host
 from victory_launcher.core.cache_status import PipelineCacheFolder, format_bytes
+from victory_launcher.core.mods import (
+    MOD_REQUEST_CATEGORIES,
+    MOD_REQUEST_FRAMEWORKS,
+    MOD_REQUEST_TESTED_OPTIONS,
+    ModRequest,
+    ModsCatalog,
+    build_mod_request_issue_url,
+    find_duplicate_catalog_mod,
+    format_mod_request_markdown,
+    validate_mod_request,
+)
 from victory_launcher.core.recommendations import RecommendationPlan
 from victory_launcher.core.settings_catalog import DisplaySetting, lookup_setting
 from victory_launcher.core.updates import UpdateState, UpdateStatus, diagnostic_update_warning
@@ -560,3 +571,260 @@ def ask_clone_location(
 
     dialog.connect("response", _on_resp)
     dialog.present(parent)
+
+
+def show_mod_request_dialog(
+    parent: Gtk.Window,
+    *,
+    catalog: ModsCatalog,
+    initial_name: str = "",
+    launcher_version: str = "",
+    on_copy: Callable[[str], None] | None = None,
+    on_submitted: Callable[[str], None] | None = None,
+) -> Adw.Dialog:
+    """Present a native Libadwaita form to request adding an open-source mod via GitHub Issues."""
+    dialog = Adw.Dialog(
+        title="Request a Mod",
+        content_width=640,
+        content_height=680,
+    )
+
+    toolbar = Adw.ToolbarView()
+    toolbar.add_top_bar(Adw.HeaderBar())
+
+    scroll = Gtk.ScrolledWindow(
+        hscrollbar_policy=Gtk.PolicyType.NEVER,
+        vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+        hexpand=True,
+        vexpand=True,
+    )
+    clamp = Adw.Clamp(maximum_size=600, tightening_threshold=480)
+    body = Gtk.Box(
+        orientation=Gtk.Orientation.VERTICAL,
+        spacing=16,
+        margin_top=16,
+        margin_bottom=20,
+        margin_start=20,
+        margin_end=20,
+    )
+
+    # 1. Policy / workflow info callout
+    info_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    info_card.add_css_class("mod-callout-info")
+    info_card.append(Gtk.Image(icon_name="dialog-information-symbolic", pixel_size=20, valign=Gtk.Align.START))
+    info_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True)
+    info_title = Gtk.Label(label="Open-Source Mods Only", xalign=0, wrap=True)
+    info_title.add_css_class("heading")
+    info_body = Gtk.Label(
+        label=(
+            "Submit any public open-source mod repository (GitHub, Codefloe, GitLab). "
+            "Open on GitHub launches a prefilled Mod Catalog Request issue, or use Copy Request "
+            "to share the formatted request on Fluxer."
+        ),
+        xalign=0,
+        wrap=True,
+        wrap_mode=Pango.WrapMode.WORD_CHAR,
+    )
+    info_body.add_css_class("caption")
+    info_col.append(info_title)
+    info_col.append(info_body)
+    info_card.append(info_col)
+    body.append(info_card)
+
+    # 2. Inline duplicate / URL warning banner
+    warn_revealer = Gtk.Revealer(
+        transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN,
+        reveal_child=False,
+    )
+    warn_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    warn_card.add_css_class("mod-callout-warn")
+    warn_card.append(Gtk.Image(icon_name="dialog-warning-symbolic", pixel_size=20, valign=Gtk.Align.CENTER))
+    warn_lbl = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, hexpand=True)
+    warn_lbl.add_css_class("caption")
+    warn_card.append(warn_lbl)
+    warn_revealer.set_child(warn_card)
+    body.append(warn_revealer)
+
+    # 3. Mod details group
+    details_group = Adw.PreferencesGroup(title="Mod Details")
+    name_row = Adw.EntryRow(title="Mod Name")
+    if initial_name.strip():
+        name_row.set_text(initial_name.strip())
+
+    url_row = Adw.EntryRow(title="Source Repository URL (https://…)")
+
+    cat_row = Adw.ComboRow(title="Category")
+    cat_row.set_model(Gtk.StringList.new(list(MOD_REQUEST_CATEGORIES)))
+    cat_row.set_selected(2)  # Gameplay & Features
+
+    fw_row = Adw.ComboRow(title="Framework")
+    fw_row.set_model(Gtk.StringList.new(list(MOD_REQUEST_FRAMEWORKS)))
+    fw_row.set_selected(0)
+
+    tested_row = Adw.ComboRow(title="Testing Status")
+    tested_row.set_model(Gtk.StringList.new(list(MOD_REQUEST_TESTED_OPTIONS)))
+    tested_row.set_selected(0)
+
+    details_group.add(name_row)
+    details_group.add(url_row)
+    details_group.add(cat_row)
+    details_group.add(fw_row)
+    details_group.add(tested_row)
+    body.append(details_group)
+
+    # 4. Description & optional notes text fields
+    desc_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    desc_title = Gtk.Label(label="What does this mod do?", xalign=0)
+    desc_title.add_css_class("heading")
+    desc_hint = Gtk.Label(
+        label="Required — briefly describe features and any in-game controls or hotkeys.",
+        xalign=0,
+        wrap=True,
+        wrap_mode=Pango.WrapMode.WORD_CHAR,
+    )
+    desc_hint.add_css_class("caption")
+    desc_hint.add_css_class("dimmed")
+    summary_scroll = Gtk.ScrolledWindow(
+        hscrollbar_policy=Gtk.PolicyType.NEVER,
+        vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+        min_content_height=82,
+        max_content_height=140,
+    )
+    summary_scroll.add_css_class("mod-request-frame")
+    summary_view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False)
+    summary_view.add_css_class("mod-request-view")
+    summary_buf = summary_view.get_buffer()
+    summary_scroll.set_child(summary_view)
+    desc_box.append(desc_title)
+    desc_box.append(desc_hint)
+    desc_box.append(summary_scroll)
+    body.append(desc_box)
+
+    notes_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    notes_title = Gtk.Label(label="Install notes, conflicts, or test details (optional)", xalign=0)
+    notes_title.add_css_class("heading")
+    notes_hint = Gtk.Label(
+        label="Optional — release asset names, conflicting mods, or your GPU/distro if you tested it.",
+        xalign=0,
+        wrap=True,
+        wrap_mode=Pango.WrapMode.WORD_CHAR,
+    )
+    notes_hint.add_css_class("caption")
+    notes_hint.add_css_class("dimmed")
+    notes_scroll = Gtk.ScrolledWindow(
+        hscrollbar_policy=Gtk.PolicyType.NEVER,
+        vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+        min_content_height=64,
+        max_content_height=120,
+    )
+    notes_scroll.add_css_class("mod-request-frame")
+    notes_view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False)
+    notes_view.add_css_class("mod-request-view")
+    notes_buf = notes_view.get_buffer()
+    notes_scroll.set_child(notes_view)
+    notes_box.append(notes_title)
+    notes_box.append(notes_hint)
+    notes_box.append(notes_scroll)
+    body.append(notes_box)
+
+    clamp.set_child(body)
+    scroll.set_child(clamp)
+    toolbar.set_content(scroll)
+
+    # 5. Bottom action bar (Copy Request | Cancel | Open on GitHub)
+    bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    bottom.add_css_class("unsaved-bar")
+
+    copy_btn = Gtk.Button(sensitive=False)
+    copy_btn.add_css_class("flat")
+    copy_content = Adw.ButtonContent(icon_name="edit-copy-symbolic", label="Copy Request")
+    copy_btn.set_child(copy_content)
+
+    spacer = Gtk.Box(hexpand=True)
+
+    cancel_btn = Gtk.Button(label="Cancel")
+    cancel_btn.add_css_class("pill")
+    cancel_btn.connect("clicked", lambda _b: dialog.close())
+
+    submit_btn = Gtk.Button(sensitive=False)
+    submit_btn.add_css_class("pill")
+    submit_btn.add_css_class("suggested-action")
+    submit_btn.set_child(Adw.ButtonContent(icon_name="web-browser-symbolic", label="Open on GitHub"))
+
+    bottom.append(copy_btn)
+    bottom.append(spacer)
+    bottom.append(cancel_btn)
+    bottom.append(submit_btn)
+    toolbar.add_bottom_bar(bottom)
+
+    def _buf_text(buf: Gtk.TextBuffer) -> str:
+        return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+
+    def _current_request() -> ModRequest:
+        return ModRequest(
+            name=name_row.get_text(),
+            repo_url=url_row.get_text(),
+            category=MOD_REQUEST_CATEGORIES[cat_row.get_selected()],
+            framework=MOD_REQUEST_FRAMEWORKS[fw_row.get_selected()],
+            tested_status=MOD_REQUEST_TESTED_OPTIONS[tested_row.get_selected()],
+            summary=_buf_text(summary_buf),
+            notes=_buf_text(notes_buf),
+            launcher_version=launcher_version,
+        )
+
+    def _refresh_validation(*_args: object) -> None:
+        req = _current_request()
+        issues = validate_mod_request(req, catalog)
+        ready = len(issues) == 0
+        submit_btn.set_sensitive(ready)
+        copy_btn.set_sensitive(ready)
+        copy_content.set_label("Copy Request")
+
+        dup = find_duplicate_catalog_mod(req.name, req.repo_url, catalog)
+        if dup is not None:
+            warn_lbl.set_label(
+                f"'{dup.name}' is already in the Community Mods catalog — no need to request it again."
+            )
+            warn_revealer.set_reveal_child(True)
+        elif req.repo_url.strip() and any("valid https://" in msg for msg in issues):
+            warn_lbl.set_label("Repository URL should be a full https:// link (e.g. https://github.com/author/mod).")
+            warn_revealer.set_reveal_child(True)
+        else:
+            warn_revealer.set_reveal_child(False)
+
+    def _on_copy(_btn: Gtk.Button) -> None:
+        req = _current_request()
+        if validate_mod_request(req, catalog):
+            return
+        md = format_mod_request_markdown(req)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            display.get_clipboard().set(md)
+        copy_content.set_label("Copied")
+        if on_copy is not None:
+            on_copy(md)
+
+    def _on_submit(_btn: Gtk.Button) -> None:
+        req = _current_request()
+        if validate_mod_request(req, catalog):
+            return
+        url = build_mod_request_issue_url(req)
+        open_uri(parent, url)
+        dialog.close()
+        if on_submitted is not None:
+            on_submitted(url)
+
+    name_row.connect("changed", _refresh_validation)
+    url_row.connect("changed", _refresh_validation)
+    cat_row.connect("notify::selected", _refresh_validation)
+    fw_row.connect("notify::selected", _refresh_validation)
+    tested_row.connect("notify::selected", _refresh_validation)
+    summary_buf.connect("changed", _refresh_validation)
+    notes_buf.connect("changed", _refresh_validation)
+    copy_btn.connect("clicked", _on_copy)
+    submit_btn.connect("clicked", _on_submit)
+
+    _refresh_validation()
+    dialog.set_child(toolbar)
+    dialog.present(parent)
+    return dialog

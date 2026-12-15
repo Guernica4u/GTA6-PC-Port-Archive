@@ -506,6 +506,10 @@ toggle-group.mods-view-toggle > toggle {
   border-color: color-mix(in srgb, var(--accent-color) 35%, var(--border-color));
 }
 
+.mod-tile:active {
+  background-color: color-mix(in srgb, currentColor 7%, var(--card-bg-color));
+}
+
 .mod-tile-installed {
   border-color: color-mix(in srgb, var(--success-bg-color) 42%, var(--border-color));
 }
@@ -595,6 +599,27 @@ toggle-group.mods-view-toggle > toggle {
   font-weight: 700;
 }
 
+.mod-pill-verified {
+  background-color: color-mix(in srgb, var(--success-bg-color) 22%, transparent);
+  color: var(--success-color);
+  border: 1px solid color-mix(in srgb, var(--success-bg-color) 38%, transparent);
+  font-weight: 700;
+}
+
+.mod-pill-tested {
+  background-color: color-mix(in srgb, var(--warning-bg-color) 26%, transparent);
+  color: var(--warning-color);
+  border: 1px solid color-mix(in srgb, var(--warning-bg-color) 42%, transparent);
+  font-weight: 700;
+}
+
+.mod-pill-untested {
+  background-color: color-mix(in srgb, var(--error-bg-color) 20%, transparent);
+  color: var(--error-color);
+  border: 1px solid color-mix(in srgb, var(--error-bg-color) 38%, transparent);
+  font-weight: 700;
+}
+
 .mod-pill-warn {
   background-color: color-mix(in srgb, var(--warning-bg-color) 22%, transparent);
   color: var(--warning-color);
@@ -660,11 +685,55 @@ toggle-group.mods-view-toggle > toggle {
   color: var(--warning-color);
 }
 
+.mod-context-lozenge-error {
+  background-color: color-mix(in srgb, var(--error-bg-color) 22%, transparent);
+  color: var(--error-color);
+}
+
 .mod-callout-warn {
   padding: 12px 14px;
   border-radius: 12px;
   background-color: color-mix(in srgb, var(--warning-bg-color) 16%, var(--card-bg-color));
   border: 1px solid color-mix(in srgb, var(--warning-bg-color) 42%, transparent);
+}
+
+.mod-callout-error {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background-color: color-mix(in srgb, var(--error-bg-color) 13%, var(--card-bg-color));
+  border: 1px solid color-mix(in srgb, var(--error-bg-color) 40%, transparent);
+}
+
+.mod-callout-error image {
+  color: var(--error-color);
+}
+
+.mod-callout-info {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background-color: color-mix(in srgb, var(--accent-bg-color) 12%, var(--card-bg-color));
+  border: 1px solid color-mix(in srgb, var(--accent-bg-color) 36%, transparent);
+}
+
+.mod-callout-info image {
+  color: var(--accent-color);
+}
+
+.mod-request-frame {
+  border-radius: 10px;
+  background-color: var(--card-bg-color);
+  border: 1px solid var(--border-color);
+  transition: border-color 160ms ease;
+}
+
+.mod-request-frame:focus-within {
+  border-color: var(--accent-color);
+}
+
+.mod-request-view {
+  padding: 8px 10px;
+  font-size: 0.95em;
+  background-color: transparent;
 }
 
 .mods-activity-card {
@@ -674,11 +743,148 @@ toggle-group.mods-view-toggle > toggle {
   border: 1px solid color-mix(in srgb, var(--accent-bg-color) 40%, transparent);
 }
 
+/* --- Dynamic Hotkeys page --- */
+.hotkeys-hero {
+  padding: 18px 20px;
+  border-radius: 16px;
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--accent-bg-color) 10%, var(--card-bg-color)) 0%,
+    var(--card-bg-color) 70%
+  );
+  border: 1px solid var(--border-color);
+}
+
+.hotkey-accent-error {
+  background-color: color-mix(in srgb, var(--error-bg-color) 20%, transparent);
+  color: var(--error-color);
+}
+
+.hotkey-cap {
+  min-width: 28px;
+  padding: 3px 9px;
+  border-radius: 7px;
+  font-family: monospace;
+  font-size: 0.86em;
+  font-weight: 700;
+  background-color: color-mix(in srgb, currentColor 8%, var(--card-bg-color));
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  box-shadow: 0 2px 0 color-mix(in srgb, currentColor 16%, transparent);
+}
+
+.hotkey-cap-lg {
+  min-width: 36px;
+  padding: 5px 13px;
+  border-radius: 9px;
+  font-size: 1.02em;
+}
+
+.hotkey-cap-error {
+  background-color: color-mix(in srgb, var(--error-bg-color) 18%, var(--card-bg-color));
+  color: var(--error-color);
+  border-color: color-mix(in srgb, var(--error-bg-color) 52%, transparent);
+  box-shadow: 0 2px 0 color-mix(in srgb, var(--error-bg-color) 32%, transparent);
+}
+
+.hotkey-cap-warn {
+  background-color: color-mix(in srgb, var(--warning-bg-color) 22%, var(--card-bg-color));
+  color: var(--warning-color);
+  border-color: color-mix(in srgb, var(--warning-bg-color) 52%, transparent);
+  box-shadow: 0 2px 0 color-mix(in srgb, var(--warning-bg-color) 32%, transparent);
+}
+
+.hotkey-cap-info {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 16%, var(--card-bg-color));
+  color: var(--accent-color);
+  border-color: color-mix(in srgb, var(--accent-bg-color) 48%, transparent);
+  box-shadow: 0 2px 0 color-mix(in srgb, var(--accent-bg-color) 28%, transparent);
+}
+
+.hotkey-cap-unbound {
+  padding: 3px 9px;
+  border-radius: 7px;
+  font-size: 0.82em;
+  font-weight: 600;
+  opacity: 0.65;
+  border: 1px dashed color-mix(in srgb, currentColor 26%, transparent);
+}
+
+.hotkey-conflict-card {
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--border-color);
+}
+
+.hotkey-conflict-error {
+  background-color: color-mix(in srgb, var(--error-bg-color) 9%, var(--card-bg-color));
+  border-color: color-mix(in srgb, var(--error-bg-color) 38%, transparent);
+}
+
+.hotkey-conflict-warn {
+  background-color: color-mix(in srgb, var(--warning-bg-color) 10%, var(--card-bg-color));
+  border-color: color-mix(in srgb, var(--warning-bg-color) 38%, transparent);
+}
+
+.hotkey-conflict-info {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 9%, var(--card-bg-color));
+  border-color: color-mix(in srgb, var(--accent-bg-color) 34%, transparent);
+}
+
+.hotkey-conflict-ignored {
+  background-color: color-mix(in srgb, currentColor 3%, var(--card-bg-color));
+  border-color: var(--border-color);
+}
+
+.hotkey-capture-box {
+  min-height: 92px;
+  padding: 16px 20px;
+  border-radius: 14px;
+  background-color: color-mix(in srgb, var(--accent-bg-color) 7%, var(--card-bg-color));
+  border: 2px dashed color-mix(in srgb, var(--accent-bg-color) 42%, transparent);
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.hotkey-capture-box:focus {
+  border-style: solid;
+  border-color: var(--accent-color);
+  background-color: color-mix(in srgb, var(--accent-bg-color) 13%, var(--card-bg-color));
+}
+
+.hotkey-suggest-btn {
+  font-family: monospace;
+  font-weight: 700;
+  font-size: 0.86em;
+  padding: 4px 12px;
+  min-height: 28px;
+}
+
+.hotkey-row-btn {
+  padding: 5px 14px;
+  min-height: 30px;
+  border-radius: 9999px;
+  font-weight: 600;
+  font-size: 0.88em;
+}
+
+.sidebar-conflict-badge {
+  min-width: 20px;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  font-size: 0.78em;
+  font-weight: 700;
+  background-color: var(--error-bg-color);
+  color: var(--error-fg-color);
+}
+
 @media (prefers-contrast: more) {
   .mod-tile,
   .mods-search-box,
   .mods-cat-chip,
-  .mod-context-tile {
+  .mod-context-tile,
+  .hotkeys-hero,
+  .hotkey-cap,
+  .hotkey-conflict-card,
+  .hotkey-capture-box {
     box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 45%, transparent);
   }
 }

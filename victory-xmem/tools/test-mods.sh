@@ -36,9 +36,14 @@ assert catalog_path.read_bytes() == bundled_path.read_bytes(), (
     "launcher/victory_launcher/core/mods_catalog.json drifted from config/mods-catalog.json"
 )
 
-# 2. Catalog lists all 23 mods with valid categories, dependencies, and conflicts.
+# 2. Catalog lists all 23 mods with valid categories, statuses, dependencies, and conflicts.
 items = json.loads((tmp / "list.json").read_text(encoding="utf-8"))
 assert len(items) == 23, f"expected 23 mods, got {len(items)}"
+for m in items:
+    expected_status = "verified" if m["id"] == "vise" else "untested"
+    assert m.get("status") == expected_status, (
+        f"unexpected status on {m['id']}: {m.get('status')!r} (expected {expected_status!r})"
+    )
 ids = {m["id"] for m in items}
 for required in (
     "vise", "kerosene", "vicehook",

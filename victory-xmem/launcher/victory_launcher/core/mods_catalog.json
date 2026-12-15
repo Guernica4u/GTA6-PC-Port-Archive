@@ -43,6 +43,7 @@
       "id": "vise",
       "name": "VISE (VI Script Extender)",
       "category": "frameworks",
+      "status": "verified",
       "author": "letilav0",
       "license": "MIT",
       "language": "C++ / Luau",
@@ -105,12 +106,181 @@
         "trainer",
         "vfs",
         "dependency"
+      ],
+      "hotkeys": [
+        {
+          "action": "Open VISE Menu",
+          "default_key": "Insert",
+          "context": "global",
+          "config_file": "vise/plugins/vise-menu-settings.json",
+          "config_key": "ui.toggle_vk",
+          "value_format": "vk_int",
+          "allow_unbind": false,
+          "notes": "VISE Menu only accepts Insert, F4 (also keeps Insert active), F5, or Home; any other key resets to Insert on launch.",
+          "allowed_keys": [
+            "Insert",
+            "F4",
+            "F5",
+            "Home"
+          ]
+        },
+        {
+          "action": "Noclip Toggle",
+          "default_key": "",
+          "context": "global",
+          "config_file": "vise/plugins/vise-menu-settings.json",
+          "config_key": "tuning.noclip_hotkey_vk",
+          "value_format": "vk_int",
+          "allow_unbind": true,
+          "notes": "Optional VISE quick hotkey (F5–F12 or Numpad 0–9; 0 = unbound). Unsupported keys reset to Off on launch.",
+          "allowed_keys": [
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F10",
+            "F11",
+            "F12",
+            "Numpad0",
+            "Numpad1",
+            "Numpad2",
+            "Numpad3",
+            "Numpad4",
+            "Numpad5",
+            "Numpad6",
+            "Numpad7",
+            "Numpad8",
+            "Numpad9"
+          ]
+        },
+        {
+          "action": "Free Camera Toggle",
+          "default_key": "",
+          "context": "global",
+          "config_file": "vise/plugins/vise-menu-settings.json",
+          "config_key": "tuning.freecam_hotkey_vk",
+          "value_format": "vk_int",
+          "allow_unbind": true,
+          "notes": "Optional VISE quick hotkey (F5–F12 or Numpad 0–9; 0 = unbound). Unsupported keys reset to Off on launch.",
+          "allowed_keys": [
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F10",
+            "F11",
+            "F12",
+            "Numpad0",
+            "Numpad1",
+            "Numpad2",
+            "Numpad3",
+            "Numpad4",
+            "Numpad5",
+            "Numpad6",
+            "Numpad7",
+            "Numpad8",
+            "Numpad9"
+          ]
+        },
+        {
+          "action": "Waypoint Teleport",
+          "default_key": "",
+          "context": "global",
+          "config_file": "vise/plugins/vise-menu-settings.json",
+          "config_key": "tuning.waypoint_tp_hotkey_vk",
+          "value_format": "vk_int",
+          "allow_unbind": true,
+          "notes": "Optional VISE quick hotkey (F5–F12 or Numpad 0–9; 0 = unbound). Unsupported keys reset to Off on launch.",
+          "allowed_keys": [
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F10",
+            "F11",
+            "F12",
+            "Numpad0",
+            "Numpad1",
+            "Numpad2",
+            "Numpad3",
+            "Numpad4",
+            "Numpad5",
+            "Numpad6",
+            "Numpad7",
+            "Numpad8",
+            "Numpad9"
+          ]
+        },
+        {
+          "action": "Instant Heal",
+          "default_key": "",
+          "context": "global",
+          "config_file": "vise/plugins/vise-menu-settings.json",
+          "config_key": "tuning.heal_hotkey_vk",
+          "value_format": "vk_int",
+          "allow_unbind": true,
+          "notes": "Optional VISE quick hotkey (F5–F12 or Numpad 0–9; 0 = unbound). Unsupported keys reset to Off on launch.",
+          "allowed_keys": [
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F10",
+            "F11",
+            "F12",
+            "Numpad0",
+            "Numpad1",
+            "Numpad2",
+            "Numpad3",
+            "Numpad4",
+            "Numpad5",
+            "Numpad6",
+            "Numpad7",
+            "Numpad8",
+            "Numpad9"
+          ]
+        },
+        {
+          "action": "First-Person Toggle",
+          "default_key": "",
+          "context": "global",
+          "config_file": "vise/plugins/vise-menu-settings.json",
+          "config_key": "tuning.firstperson_hotkey_vk",
+          "value_format": "vk_int",
+          "allow_unbind": true,
+          "notes": "Optional VISE quick hotkey (F5–F12 or Numpad 0–9; 0 = unbound). Unsupported keys reset to Off on launch.",
+          "allowed_keys": [
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F10",
+            "F11",
+            "F12",
+            "Numpad0",
+            "Numpad1",
+            "Numpad2",
+            "Numpad3",
+            "Numpad4",
+            "Numpad5",
+            "Numpad6",
+            "Numpad7",
+            "Numpad8",
+            "Numpad9"
+          ]
+        }
       ]
     },
     {
       "id": "kerosene",
       "name": "Kerosene",
       "category": "frameworks",
+      "status": "untested",
       "author": "ACDevkit",
       "license": "MIT",
       "language": "C++",
@@ -165,12 +335,22 @@
         "menu",
         "vicehook",
         "dependency"
+      ],
+      "hotkeys": [
+        {
+          "action": "Open Kerosene Menu",
+          "default_key": "F7",
+          "context": "global",
+          "config_file": "Kerosene/config.ini",
+          "notes": "Also opens with RB + D-pad Left on a controller."
+        }
       ]
     },
     {
       "id": "vicehook",
       "name": "ViceHook",
       "category": "frameworks",
+      "status": "untested",
       "author": "0x000NULL",
       "license": "MIT",
       "language": "C++",
@@ -219,12 +399,28 @@
         "trainer",
         "lua",
         "dependency"
+      ],
+      "hotkeys": [
+        {
+          "action": "Open ViceMenu",
+          "default_key": "F4",
+          "context": "global",
+          "config_file": "ViceMenu.ini",
+          "notes": "Also opens with RB + D-pad Right on a controller."
+        },
+        {
+          "action": "Hot-Reload .asi Plugins",
+          "default_key": "Insert",
+          "context": "global",
+          "config_file": "ViceMenu.ini"
+        }
       ]
     },
     {
       "id": "protagonist-swap",
       "name": "Protagonist Swap Mod",
       "category": "player",
+      "status": "untested",
       "author": "Sweet-Victory",
       "license": "GPL-3.0",
       "language": "Rust",
@@ -269,12 +465,21 @@
         "swap",
         "outfits",
         "standalone"
+      ],
+      "hotkeys": [
+        {
+          "action": "Open Protagonist Swap Menu",
+          "default_key": "F5",
+          "context": "global",
+          "config_file": "protagonist-swap.ini"
+        }
       ]
     },
     {
       "id": "modmee-character-editor",
       "name": "Modmee Character Editor",
       "category": "player",
+      "status": "untested",
       "author": "Modmee",
       "license": "GPL-3.0",
       "language": "C++",
@@ -318,12 +523,22 @@
         "editor",
         "wardrobe",
         "vise"
+      ],
+      "hotkeys": [
+        {
+          "action": "Open Character Editor",
+          "default_key": "F5",
+          "context": "global",
+          "config_file": "vise/plugins/modmee.ini",
+          "notes": "Also opens by holding RB + D-pad Right on a controller."
+        }
       ]
     },
     {
       "id": "mandy-love",
       "name": "Mandy Love",
       "category": "player",
+      "status": "untested",
       "author": "Cosatal",
       "license": "GPL-3.0",
       "language": "Rust",
@@ -374,6 +589,7 @@
       "id": "vicki-mod",
       "name": "The Vicki Mod",
       "category": "player",
+      "status": "untested",
       "author": "Sweet-Victory",
       "license": "GPL-3.0",
       "language": "Rust",
@@ -418,12 +634,21 @@
         "swap",
         "vicki",
         "standalone"
+      ],
+      "hotkeys": [
+        {
+          "action": "Switch Wardrobe / Vicki Outfits",
+          "default_key": "F5",
+          "context": "global",
+          "config_file": "vicki-mod.ini"
+        }
       ]
     },
     {
       "id": "heavy-weight",
       "name": "Heavy Weight",
       "category": "player",
+      "status": "untested",
       "author": "sweetbellly",
       "license": "GPL-3.0",
       "language": "C++",
@@ -470,6 +695,7 @@
       "id": "gta6-custom-radio",
       "name": "GTA6 Custom Radio",
       "category": "gameplay",
+      "status": "untested",
       "author": "kunaiss",
       "license": "Open Source",
       "language": "C++",
@@ -517,12 +743,117 @@
         "radio",
         "music",
         "vise"
+      ],
+      "hotkeys": [
+        {
+          "action": "Toggle Custom Radio",
+          "default_key": "",
+          "context": "global",
+          "config_file": "vise/plugins/gta6-custom-radio/radio.ini",
+          "config_key": "key_toggle",
+          "value_format": "radio_ini",
+          "allow_unbind": true,
+          "notes": "Only used when mode=hotkey in radio.ini."
+        },
+        {
+          "action": "Pause / Resume Track",
+          "default_key": "Pause",
+          "context": "global",
+          "config_file": "vise/plugins/gta6-custom-radio/radio.ini",
+          "config_key": "key_pause",
+          "value_format": "radio_ini",
+          "allow_unbind": true
+        },
+        {
+          "action": "Next Track",
+          "default_key": "End",
+          "context": "global",
+          "config_file": "vise/plugins/gta6-custom-radio/radio.ini",
+          "config_key": "key_next_track",
+          "value_format": "radio_ini",
+          "allow_unbind": true
+        },
+        {
+          "action": "Previous Track",
+          "default_key": "Home",
+          "context": "global",
+          "config_file": "vise/plugins/gta6-custom-radio/radio.ini",
+          "config_key": "key_prev_track",
+          "value_format": "radio_ini",
+          "allow_unbind": true
+        },
+        {
+          "action": "Volume Up",
+          "default_key": "Equals",
+          "context": "global",
+          "config_file": "vise/plugins/gta6-custom-radio/radio.ini",
+          "config_key": "key_vol_up",
+          "value_format": "radio_ini",
+          "allow_unbind": true
+        },
+        {
+          "action": "Volume Down",
+          "default_key": "Minus",
+          "context": "global",
+          "config_file": "vise/plugins/gta6-custom-radio/radio.ini",
+          "config_key": "key_vol_down",
+          "value_format": "radio_ini",
+          "allow_unbind": true
+        },
+        {
+          "action": "Toggle Shuffle",
+          "default_key": "",
+          "context": "global",
+          "config_file": "vise/plugins/gta6-custom-radio/radio.ini",
+          "config_key": "key_shuffle",
+          "value_format": "radio_ini",
+          "allow_unbind": true
+        },
+        {
+          "action": "Scrub Track Forward",
+          "default_key": "O",
+          "context": "modal",
+          "config_file": "vise/plugins/gta6-custom-radio/radio.ini",
+          "config_key": "key_scrub_fwd",
+          "value_format": "radio_ini",
+          "allow_unbind": true,
+          "notes": "Active only while the Custom radio wheel or speaker screen is open."
+        },
+        {
+          "action": "Scrub Track Backward",
+          "default_key": "U",
+          "context": "modal",
+          "config_file": "vise/plugins/gta6-custom-radio/radio.ini",
+          "config_key": "key_scrub_back",
+          "value_format": "radio_ini",
+          "allow_unbind": true,
+          "notes": "Active only while the Custom radio wheel or speaker screen is open."
+        },
+        {
+          "action": "Next Music Source",
+          "default_key": "PageDown",
+          "context": "global",
+          "config_file": "vise/plugins/gta6-custom-radio/radio.ini",
+          "config_key": "key_next_source",
+          "value_format": "radio_ini",
+          "allow_unbind": true
+        },
+        {
+          "action": "Previous Music Source",
+          "default_key": "PageUp",
+          "context": "global",
+          "config_file": "vise/plugins/gta6-custom-radio/radio.ini",
+          "config_key": "key_prev_source",
+          "value_format": "radio_ini",
+          "allow_unbind": true
+        }
       ]
     },
     {
       "id": "gps-hud",
       "name": "GPS HUD",
       "category": "gameplay",
+      "status": "untested",
       "author": "garuspl",
       "license": "Open Source",
       "language": "C++",
@@ -566,12 +897,21 @@
         "gps",
         "driving",
         "vise"
+      ],
+      "hotkeys": [
+        {
+          "action": "Toggle GPS Arrows",
+          "default_key": "F7",
+          "context": "global",
+          "config_file": "vise/plugins/GpsArrows.ini"
+        }
       ]
     },
     {
       "id": "lightbar",
       "name": "Lightbar",
       "category": "gameplay",
+      "status": "untested",
       "author": "keiranross",
       "license": "GPL-3.0",
       "language": "Luau",
@@ -618,6 +958,7 @@
       "id": "spotify-radio",
       "name": "GTA VI Spotify Radio",
       "category": "gameplay",
+      "status": "untested",
       "author": "c4k3ss",
       "license": "MIT",
       "language": "Rust",
@@ -669,6 +1010,7 @@
       "id": "truekeys",
       "name": "True Keys",
       "category": "gameplay",
+      "status": "untested",
       "author": "FiveNine",
       "license": "GPL-3.0",
       "language": "Rust",
@@ -705,6 +1047,7 @@
       "id": "drivelab",
       "name": "DriveLab",
       "category": "gameplay",
+      "status": "untested",
       "author": "eswrg1243124srg",
       "license": "Open Source",
       "language": "C++ / Python",
@@ -747,12 +1090,20 @@
         "hud",
         "codefloe",
         "standalone"
+      ],
+      "hotkeys": [
+        {
+          "action": "Open DriveLab Menu",
+          "default_key": "Delete",
+          "context": "global"
+        }
       ]
     },
     {
       "id": "open-all-interiors",
       "name": "Open All Interiors",
       "category": "world",
+      "status": "untested",
       "author": "AvixWinner",
       "license": "GPL-3.0",
       "language": "Luau",
@@ -800,6 +1151,7 @@
       "id": "larpfpv",
       "name": "LarpFPV",
       "category": "world",
+      "status": "untested",
       "author": "Printathan",
       "license": "GPL-3.0",
       "language": "Rust / C",
@@ -841,12 +1193,28 @@
         "fpv",
         "flying",
         "standalone"
+      ],
+      "hotkeys": [
+        {
+          "action": "Open LarpFPV Menu",
+          "default_key": "F4",
+          "context": "global",
+          "config_file": "LarpFPV/mods/larp_fpv.toml"
+        },
+        {
+          "action": "Cycle Outside / FPV Camera (Hold: Pilot View)",
+          "default_key": "F1",
+          "context": "global",
+          "config_file": "LarpFPV/mods/larp_fpv.toml",
+          "notes": "Directly overlaps VIctory-xmem's F1 Settings menu unless rebound or VICTORY_MENU=0."
+        }
       ]
     },
     {
       "id": "home-sweet-home",
       "name": "Home Sweet Home",
       "category": "world",
+      "status": "untested",
       "author": "sjackp",
       "license": "GPL-3.0",
       "language": "C++",
@@ -893,12 +1261,27 @@
         "safehouse",
         "interior",
         "vicehook"
+      ],
+      "hotkeys": [
+        {
+          "action": "Toggle Restoration Nearby",
+          "default_key": "Ctrl+Shift+F8",
+          "context": "global",
+          "config_file": "HomeSweetHome.early.ini"
+        },
+        {
+          "action": "Disable Restoration for Session",
+          "default_key": "Ctrl+Shift+F11",
+          "context": "global",
+          "config_file": "HomeSweetHome.early.ini"
+        }
       ]
     },
     {
       "id": "palmshift",
       "name": "Palmshift",
       "category": "world",
+      "status": "untested",
       "author": "Piixell",
       "license": "GPL-3.0",
       "language": "Luau",
@@ -949,6 +1332,7 @@
       "id": "pandamart",
       "name": "Panda Mart",
       "category": "world",
+      "status": "untested",
       "author": "Leering",
       "license": "MIT",
       "language": "C++",
@@ -995,6 +1379,7 @@
       "id": "ober-driver",
       "name": "Ober Driver",
       "category": "world",
+      "status": "untested",
       "author": "armaku-mods",
       "license": "MIT",
       "language": "Luau",
@@ -1043,6 +1428,7 @@
       "id": "vice-hustling",
       "name": "Vice Hustling",
       "category": "world",
+      "status": "untested",
       "author": "Sylvester404",
       "license": "GPL-3.0",
       "language": "Luau / C++",
@@ -1099,6 +1485,7 @@
       "id": "vicenet",
       "name": "ViceNet",
       "category": "world",
+      "status": "untested",
       "author": "trevaun23",
       "license": "MIT",
       "language": "C++",
@@ -1150,6 +1537,7 @@
       "id": "the-contractor",
       "name": "The Contractor",
       "category": "world",
+      "status": "untested",
       "author": "ZazaTsar",
       "license": "GPL-3.0",
       "language": "Luau / C++",

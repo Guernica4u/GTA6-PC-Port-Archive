@@ -53,6 +53,14 @@ from victory_launcher.core.diagnostics import (
 )
 from victory_launcher.core.gamescope import GamescopeOptions, build_gamescope_argv, describe_command
 from victory_launcher.core.hardware import HardwareProfile
+from victory_launcher.core.hotkeys import (
+    HotkeyBinding,
+    HotkeyConflict,
+    HotkeyReport,
+    KeyCombo,
+    apply_hotkey_edit,
+    scan_hotkeys,
+)
 from victory_launcher.core.install import (
     clone_command,
     create_distrobox_command,
@@ -119,6 +127,7 @@ from victory_launcher.ui.cache_page import CachePage
 from victory_launcher.ui.dashboard_page import DashboardPage
 from victory_launcher.ui.gamescope_page import GamescopePage
 from victory_launcher.ui.hardware_page import HardwarePage
+from victory_launcher.ui.hotkeys_page import HotkeysPage
 from victory_launcher.ui.mods_page import ModsPage
 from victory_launcher.ui.prepare_page import PreparePage
 from victory_launcher.ui.settings_page import SettingsPage
@@ -142,6 +151,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     settings_item: Adw.SidebarItem = Gtk.Template.Child()
     gamescope_item: Adw.SidebarItem = Gtk.Template.Child()
     mods_item: Adw.SidebarItem = Gtk.Template.Child()
+    hotkeys_item: Adw.SidebarItem = Gtk.Template.Child()
     prepare_item: Adw.SidebarItem = Gtk.Template.Child()
     cache_item: Adw.SidebarItem = Gtk.Template.Child()
     hardware_item: Adw.SidebarItem = Gtk.Template.Child()
@@ -158,6 +168,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     settings_slot: Gtk.Box = Gtk.Template.Child()
     gamescope_slot: Gtk.Box = Gtk.Template.Child()
     mods_slot: Gtk.Box = Gtk.Template.Child()
+    hotkeys_slot: Gtk.Box = Gtk.Template.Child()
     prepare_slot: Gtk.Box = Gtk.Template.Child()
     cache_slot: Gtk.Box = Gtk.Template.Child()
     hardware_slot: Gtk.Box = Gtk.Template.Child()
@@ -200,6 +211,11 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._mod_task: host.StreamingTask | None = None
         self._mods_catalog: ModsCatalog = load_mods_catalog(None)
         self._installed_mods: dict[str, InstalledModRecord] = {}
+        self._hotkey_report: HotkeyReport | None = None
+        self._hotkeys_badge: Gtk.Label = Gtk.Label(valign=Gtk.Align.CENTER, visible=False)
+        self._hotkeys_badge.add_css_class("sidebar-conflict-badge")
+        if hasattr(self.hotkeys_item, "set_suffix"):
+            self.hotkeys_item.set_suffix(self._hotkeys_badge)
         self._active_step_id: str = ""
         self._launch_pending: bool = False
         self._launch_pending_label: str = ""
@@ -231,6 +247,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             "settings": self.settings_item,
             "gamescope": self.gamescope_item,
             "mods": self.mods_item,
+            "hotkeys": self.hotkeys_item,
             "prepare": self.prepare_item,
             "cache": self.cache_item,
             "hardware": self.hardware_item,
@@ -241,6 +258,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             "settings": "Game Settings",
             "gamescope": "Gamescope",
             "mods": "Mods",
+            "hotkeys": "Hotkeys",
             "prepare": "Prepare & Build",
             "cache": "Shader & Pipeline Cache",
             "hardware": "Hardware & Tuning",
@@ -299,11 +317,26 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_cancel_task=self._cancel_mod_task,
             on_open_mods_dir=self.open_mods_dir,
             on_open_game_settings=lambda: self.select_section("settings"),
+            on_open_hotkeys=lambda: self.select_section("hotkeys"),
             on_choose_game_dir=self.prompt_choose_game_dir,
             on_refresh=self.refresh_all,
             on_toggle_bypass=self._set_mods_bypass,
+            on_toast=self.toast,
         )
         self._mods.update_state(None, self._mods_catalog, {})
+        self._hotkeys = HotkeysPage(
+            on_rescan=lambda: self._refresh_hotkeys(notify=True),
+            on_rebind=self._rebind_hotkey,
+            on_disable_switch=self._disable_hotkey_switch,
+            on_open_path=self._open_host_path,
+            on_open_mods_dir=self.open_mods_dir,
+            on_open_settings=lambda: self.select_section("settings"),
+            on_preview_toggled=lambda _enabled: self._refresh_hotkeys(notify=False),
+            on_ignore_conflict=self._ignore_hotkey_conflict,
+            on_ignore_all=self._ignore_all_hotkey_conflicts,
+            on_restore_conflict=self._restore_hotkey_conflict,
+            on_restore_all=self._restore_all_hotkey_conflicts,
+        )
         self._cache = CachePage(
             on_prune_clicked=self._prompt_prune_caches,
             on_run_shaders=lambda: self._run_prepare_step("shaders"),
@@ -321,6 +354,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.settings_slot.append(self._settings)
         self.gamescope_slot.append(self._gamescope)
         self.mods_slot.append(self._mods)
+        self.hotkeys_slot.append(self._hotkeys)
         self.prepare_slot.append(self._prepare)
         self.cache_slot.append(self._cache)
         self.hardware_slot.append(self._hardware)
@@ -370,6 +404,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             ("toggle-play", self._toggle_play_action),
             ("open-benchmarks", lambda: self.select_section("benchmark")),
             ("open-mods", lambda: self.select_section("mods")),
+            ("open-hotkeys", lambda: self.select_section("hotkeys")),
             ("save-settings", self._save_settings_shortcut),
             ("search-settings", self._search_settings_shortcut),
             ("diagnostic-report", self.create_diagnostic_report),
@@ -391,8 +426,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self._settings.commit_changes()
 
     def _search_settings_shortcut(self) -> None:
-        if self.content_stack.get_visible_child_name() == "mods":
+        visible = self.content_stack.get_visible_child_name()
+        if visible == "mods":
             self._mods.focus_search()
+            return
+        if visible == "hotkeys":
+            self._hotkeys.focus_search()
             return
         self.select_section("settings")
         self._settings.focus_search()
@@ -532,6 +571,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self._mods_catalog = load_mods_catalog(None)
             self._installed_mods = {}
             self._mods.update_state(None, self._mods_catalog, {})
+            self._hotkey_report = None
+            self._hotkeys.update_report(None, None)
+            self._update_hotkeys_sidebar_badge(None)
             self._sync_benchmark_context()
             return
 
@@ -639,6 +681,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             mods_bypassed=mods_bypassed,
             game_dir_valid=game_dir_ok,
         )
+        self._refresh_hotkeys(notify=False)
         self._sync_benchmark_context()
         self._refresh_benchmark_runs_async()
         self._sync_running_ui()
@@ -2280,3 +2323,140 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     def _cancel_mod_task(self) -> None:
         if self._mod_task is not None and self._mod_task.is_running:
             self._mod_task.terminate()
+
+    # --- Dynamic Hotkeys & Conflict Management ---
+
+    def _update_hotkeys_sidebar_badge(self, report: HotkeyReport | None) -> None:
+        count = report.hard_conflict_count if report is not None else 0
+        if count > 0:
+            self._hotkeys_badge.set_label(str(count))
+            self._hotkeys_badge.set_visible(True)
+            if hasattr(self.hotkeys_item, "set_tooltip"):
+                self.hotkeys_item.set_tooltip(
+                    f"{count} hotkey conflict{'s' if count != 1 else ''} detected"
+                )
+        else:
+            self._hotkeys_badge.set_visible(False)
+            if hasattr(self.hotkeys_item, "set_tooltip"):
+                self.hotkeys_item.set_tooltip("")
+
+    def _refresh_hotkeys(self, *, notify: bool = False) -> None:
+        if self._repo is None:
+            self._hotkey_report = None
+            self._hotkeys.update_report(None, None)
+            self._update_hotkeys_sidebar_badge(None)
+            return
+        repo = self._repo
+        doc = self._doc
+        catalog = self._mods_catalog
+        installed = dict(self._installed_mods)
+        preview = self._hotkeys.preview_catalog
+        ignored = tuple(self._cfg.ignored_hotkey_conflicts)
+
+        def _worker() -> None:
+            report = scan_hotkeys(
+                repo,
+                doc,
+                catalog,
+                installed,
+                include_catalog_preview=preview,
+                ignored_conflicts=ignored,
+            )
+            GLib.idle_add(self._apply_hotkey_report, repo, report, notify)
+
+        threading.Thread(target=_worker, name="scan-hotkeys", daemon=True).start()
+
+    def _apply_hotkey_report(
+        self,
+        repo: Path,
+        report: HotkeyReport,
+        notify: bool,
+    ) -> bool:
+        if self._repo != repo:
+            return GLib.SOURCE_REMOVE
+        self._hotkey_report = report
+        self._hotkeys.update_report(repo, report)
+        self._update_hotkeys_sidebar_badge(report)
+        if notify:
+            if report.hard_conflict_count > 0:
+                self.toast(
+                    f"Rescanned hotkeys — {report.hard_conflict_count} conflict"
+                    f"{'s' if report.hard_conflict_count != 1 else ''} found."
+                )
+            else:
+                self.toast(
+                    f"Rescanned {len(report.scanned_files)} config file"
+                    f"{'s' if len(report.scanned_files) != 1 else ''} — no conflicts."
+                )
+        return GLib.SOURCE_REMOVE
+
+    def _rebind_hotkey(self, binding: HotkeyBinding, new_combo: KeyCombo | None) -> None:
+        if self._repo is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        try:
+            message = apply_hotkey_edit(self._repo, self._doc, binding, new_combo)
+        except (OSError, KeyError, ValueError) as exc:
+            self.toast(f"Could not update hotkey: {exc}")
+            return
+        self.toast(message)
+        target = binding.edit_target
+        if target is not None and target.kind in ("run_conf_vk", "run_conf_switch", "native_keys"):
+            self._doc = RunConfDocument.load(self._repo)
+            self._settings.load_document(self._doc)
+            self.refresh_all()
+        else:
+            self._refresh_hotkeys(notify=False)
+
+    def _disable_hotkey_switch(self, binding: HotkeyBinding) -> None:
+        if self._repo is None or self._doc is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        try:
+            message = apply_hotkey_edit(self._repo, self._doc, binding, None)
+        except (OSError, KeyError, ValueError) as exc:
+            self.toast(f"Could not update run.conf: {exc}")
+            return
+        self.toast(message)
+        self._doc = RunConfDocument.load(self._repo)
+        self._settings.load_document(self._doc)
+        self.refresh_all()
+
+    def _ignore_hotkey_conflict(self, conflict: HotkeyConflict) -> None:
+        fp = conflict.fingerprint
+        if fp not in self._cfg.ignored_hotkey_conflicts:
+            self._cfg.ignored_hotkey_conflicts = sorted({*self._cfg.ignored_hotkey_conflicts, fp})
+            self._cfg.save()
+        self.toast(f"Ignored {conflict.key.display} conflict (manage in the Ignored tab).")
+        self._refresh_hotkeys(notify=False)
+
+    def _ignore_all_hotkey_conflicts(self, fingerprints: tuple[str, ...]) -> None:
+        if not fingerprints:
+            return
+        merged = sorted({*self._cfg.ignored_hotkey_conflicts, *fingerprints})
+        added = len(merged) - len(self._cfg.ignored_hotkey_conflicts)
+        self._cfg.ignored_hotkey_conflicts = merged
+        self._cfg.save()
+        count = added or len(fingerprints)
+        self.toast(
+            f"Ignored {count} hotkey item{'s' if count != 1 else ''} — restore anytime in the Ignored tab."
+        )
+        self._refresh_hotkeys(notify=False)
+
+    def _restore_hotkey_conflict(self, conflict: HotkeyConflict) -> None:
+        fp = conflict.fingerprint
+        if fp in self._cfg.ignored_hotkey_conflicts:
+            self._cfg.ignored_hotkey_conflicts = [
+                x for x in self._cfg.ignored_hotkey_conflicts if x != fp
+            ]
+            self._cfg.save()
+        self.toast(f"Restored {conflict.key.display} conflict.")
+        self._refresh_hotkeys(notify=False)
+
+    def _restore_all_hotkey_conflicts(self) -> None:
+        if not self._cfg.ignored_hotkey_conflicts:
+            return
+        self._cfg.ignored_hotkey_conflicts = []
+        self._cfg.save()
+        self.toast("Restored all ignored hotkey conflicts.")
+        self._refresh_hotkeys(notify=False)

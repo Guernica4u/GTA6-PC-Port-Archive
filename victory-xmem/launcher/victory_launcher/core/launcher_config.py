@@ -50,6 +50,7 @@ class LauncherConfig:
     gamescope: dict[str, object] = field(default_factory=dict)
     benchmark: dict[str, object] = field(default_factory=dict)
     revert_origin_branches: dict[str, str] = field(default_factory=dict)
+    ignored_hotkey_conflicts: list[str] = field(default_factory=list)
     extra: dict[str, object] = field(default_factory=dict)
 
     @classmethod
@@ -81,6 +82,7 @@ class LauncherConfig:
             "gamescope",
             "benchmark",
             "revert_origin_branches",
+            "ignored_hotkey_conflicts",
         }
         extra = {k: v for k, v in raw.items() if k not in known_keys}
         raw_reverts = raw.get("revert_origin_branches")
@@ -88,6 +90,12 @@ class LauncherConfig:
             {str(k): str(v) for k, v in raw_reverts.items() if str(k) and str(v)}
             if isinstance(raw_reverts, dict)
             else {}
+        )
+        raw_ignored = raw.get("ignored_hotkey_conflicts")
+        ignored_list = (
+            sorted({str(x).strip() for x in raw_ignored if isinstance(x, str) and x.strip()})
+            if isinstance(raw_ignored, list)
+            else []
         )
         def _int_field(name: str) -> int:
             val = raw.get(name, 0)
@@ -110,6 +118,7 @@ class LauncherConfig:
             gamescope=dict(raw["gamescope"]) if isinstance(raw.get("gamescope"), dict) else {},
             benchmark=dict(raw["benchmark"]) if isinstance(raw.get("benchmark"), dict) else {},
             revert_origin_branches=revert_map,
+            ignored_hotkey_conflicts=ignored_list,
             extra=extra,
         )
 
@@ -135,6 +144,10 @@ class LauncherConfig:
             payload["benchmark"] = dict(self.benchmark)
         if self.revert_origin_branches:
             payload["revert_origin_branches"] = dict(self.revert_origin_branches)
+        if self.ignored_hotkey_conflicts:
+            payload["ignored_hotkey_conflicts"] = sorted(
+                {str(x).strip() for x in self.ignored_hotkey_conflicts if str(x).strip()}
+            )
         tmp = cfg_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, cfg_path)

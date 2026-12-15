@@ -10,8 +10,9 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gtk, Pango
+from gi.repository import Adw, Gdk, Gtk, Pango
 
+from victory_launcher import config
 from victory_launcher.core.mods import (
     InstalledModRecord,
     InstallPlan,
@@ -96,6 +97,32 @@ def _make_pill(text: str, *, css_class: str = "", icon_name: str = "") -> Gtk.Bo
     return pill
 
 
+_STATUS_BADGE_STYLE: dict[str, tuple[str, str, str]] = {
+    "verified": ("mod-pill-verified", "security-high-symbolic", "mod-context-lozenge-ok"),
+    "tested": ("mod-pill-tested", "security-medium-symbolic", "mod-context-lozenge-warn"),
+    "untested": ("mod-pill-untested", "security-low-symbolic", "mod-context-lozenge-error"),
+}
+
+
+def _make_status_pill(mod: ModEntry) -> Gtk.Box:
+    css_class, icon_name, _lozenge = _STATUS_BADGE_STYLE.get(
+        mod.status, _STATUS_BADGE_STYLE["untested"]
+    )
+    pill = _make_pill(mod.status_label, css_class=css_class, icon_name=icon_name)
+    pill.set_tooltip_text(mod.status_description)
+    return pill
+
+
+def _is_inside_button(root: Gtk.Widget, x: float, y: float) -> bool:
+    """Return True if the widget at `(x, y)` inside `root` belongs to a `Gtk.Button`."""
+    widget = root.pick(x, y, Gtk.PickFlags.DEFAULT)
+    while widget is not None and widget is not root:
+        if isinstance(widget, Gtk.Button):
+            return True
+        widget = widget.get_parent()
+    return False
+
+
 class ModsPage(Gtk.Box):
     """Native Libadwaita Mods tab modelled after Bazaar's catalog & detail layout."""
 
@@ -107,9 +134,11 @@ class ModsPage(Gtk.Box):
         on_cancel_task: Callable[[], None],
         on_open_mods_dir: Callable[[], None],
         on_open_game_settings: Callable[[], None],
+        on_open_hotkeys: Callable[[], None] | None = None,
         on_choose_game_dir: Callable[[], None],
         on_refresh: Callable[[], None],
         on_toggle_bypass: Callable[[bool], None],
+        on_toast: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
         self._on_install_mod = on_install_mod
@@ -117,9 +146,11 @@ class ModsPage(Gtk.Box):
         self._on_cancel_task = on_cancel_task
         self._on_open_mods_dir = on_open_mods_dir
         self._on_open_game_settings = on_open_game_settings
+        self._on_open_hotkeys = on_open_hotkeys
         self._on_choose_game_dir = on_choose_game_dir
         self._on_refresh = on_refresh
         self._on_toggle_bypass = on_toggle_bypass
+        self._on_toast = on_toast
 
         self._repo: Path | None = None
         self._catalog: ModsCatalog = ModsCatalog(schema_version=1, categories=(), mods=())
@@ -203,6 +234,17 @@ class ModsPage(Gtk.Box):
         title_col.append(self._hero_subtitle)
 
         self._hero_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+        self._request_mod_btn = Gtk.Button()
+        self._request_mod_btn.set_child(
+            Adw.ButtonContent(icon_name="list-add-symbolic", label="Request a Mod")
+        )
+        self._request_mod_btn.add_css_class("pill")
+        self._request_mod_btn.add_css_class("suggested-action")
+        self._request_mod_btn.set_tooltip_text(
+            "Request adding an open-source mod to the Community Mods catalog via GitHub Issues"
+        )
+        self._request_mod_btn.connect("clicked", lambda _b: self.open_mod_request())
+
         self._open_dir_btn = Gtk.Button()
         self._open_dir_btn.set_child(
             Adw.ButtonContent(icon_name="folder-open-symbolic", label="Mods Folder")
@@ -211,6 +253,7 @@ class ModsPage(Gtk.Box):
         self._open_dir_btn.add_css_class("mods-hero-btn")
         self._open_dir_btn.set_tooltip_text("Open local/mods in your file manager")
         self._open_dir_btn.connect("clicked", lambda _b: self._on_open_mods_dir())
+        self._hero_actions.append(self._request_mod_btn)
         self._hero_actions.append(self._open_dir_btn)
 
         self._hero_top.append(emblem)
@@ -236,9 +279,20 @@ class ModsPage(Gtk.Box):
         self._catalog_count_pill.add_css_class("status-pill")
         self._catalog_count_pill.add_css_class("mods-hero-pill")
 
+        self._verified_count_pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5, valign=Gtk.Align.CENTER)
+        self._verified_count_pill.add_css_class("status-pill")
+        self._verified_count_pill.add_css_class("mods-hero-pill-ok")
+        self._verified_count_pill.set_tooltip_text(
+            "Mods verified working on VIctory-xmem by maintainers. All other mods are marked Untested until verified."
+        )
+        self._verified_count_pill.append(Gtk.Image(icon_name="security-high-symbolic", pixel_size=13))
+        self._verified_count_lbl = Gtk.Label(label="1 Verified", xalign=0)
+        self._verified_count_pill.append(self._verified_count_lbl)
+
         _wrap_append(self._hero_pills_wrap, self._framework_pill)
         _wrap_append(self._hero_pills_wrap, self._installed_count_pill)
         _wrap_append(self._hero_pills_wrap, self._catalog_count_pill)
+        _wrap_append(self._hero_pills_wrap, self._verified_count_pill)
         self._hero_card.append(self._hero_pills_wrap)
 
         self._page.add(self._hero_card)
@@ -402,12 +456,24 @@ class ModsPage(Gtk.Box):
         self._empty_status = Adw.StatusPage(
             icon_name="application-x-addon-symbolic",
             title="No Matching Mods",
-            description="Try a different search query or switch back to All categories.",
+            description="Try a different search query, switch back to All categories, or request a new open-source mod.",
+        )
+        empty_actions = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=10,
+            halign=Gtk.Align.CENTER,
         )
         empty_btn = Gtk.Button(label="Show All Mods", halign=Gtk.Align.CENTER)
         empty_btn.add_css_class("pill")
         empty_btn.connect("clicked", self._reset_filters)
-        self._empty_status.set_child(empty_btn)
+        empty_req_btn = Gtk.Button(halign=Gtk.Align.CENTER)
+        empty_req_btn.set_child(Adw.ButtonContent(icon_name="list-add-symbolic", label="Request This Mod…"))
+        empty_req_btn.add_css_class("pill")
+        empty_req_btn.add_css_class("suggested-action")
+        empty_req_btn.connect("clicked", lambda _b: self.open_mod_request(self._search_query.strip()))
+        empty_actions.append(empty_btn)
+        empty_actions.append(empty_req_btn)
+        self._empty_status.set_child(empty_actions)
         self._content_stack.add_named(self._empty_status, "empty")
 
         self._page.add(self._content_stack)
@@ -483,6 +549,24 @@ class ModsPage(Gtk.Box):
         if btn is not None:
             btn.set_active(True)
 
+    def open_mod_request(self, initial_name: str = "") -> Adw.Dialog | None:
+        """Open the native Request a Mod dialog prefilling GitHub's Mod Catalog Request issue form."""
+        parent = self._parent_window()
+        if parent is None:
+            return None
+        return dialogs.show_mod_request_dialog(
+            parent,
+            catalog=self._catalog,
+            initial_name=initial_name,
+            launcher_version=f"v{config.VERSION}",
+            on_copy=lambda _md: self._on_toast("Copied mod request Markdown to clipboard")
+            if self._on_toast
+            else None,
+            on_submitted=lambda _url: self._on_toast("Opened prefilled Mod Request on GitHub")
+            if self._on_toast
+            else None,
+        )
+
     # ------------------------------------------------------------------
     # Responsive Breakpoint Handling
     # ------------------------------------------------------------------
@@ -511,8 +595,11 @@ class ModsPage(Gtk.Box):
     def _update_hero_summary(self) -> None:
         total = len(self._catalog.mods)
         inst_count = len(self._installed)
+        verified_count = sum(1 for m in self._catalog.mods if m.status == "verified")
         self._catalog_count_pill.set_label(f"{total} Open-Source Mods")
         self._installed_count_pill.set_label(f"{inst_count} Installed")
+        self._verified_count_lbl.set_label(f"{verified_count} Verified")
+        self._verified_count_pill.set_visible(verified_count > 0)
         self._installed_toggle.set_label(f"Installed ({inst_count})")
 
         frameworks = active_frameworks(self._catalog, self._installed)
@@ -677,6 +764,7 @@ class ModsPage(Gtk.Box):
         cols = 1 if self._is_narrow else 2
         grid = Gtk.FlowBox(
             selection_mode=Gtk.SelectionMode.NONE,
+            activate_on_single_click=False,
             homogeneous=True,
             column_spacing=12,
             row_spacing=12,
@@ -685,9 +773,20 @@ class ModsPage(Gtk.Box):
             hexpand=True,
         )
         grid.add_css_class("mods-flow-grid")
+        child_mod_ids: dict[Gtk.FlowBoxChild, str] = {}
         for mod in mods:
             tile = self._build_mod_tile(mod, cat.accent, caps)
-            grid.insert(tile, -1)
+            child = Gtk.FlowBoxChild()
+            child.set_child(tile)
+            child_mod_ids[child] = mod.id
+            grid.insert(child, -1)
+
+        def _on_child_activated(_fb: Gtk.FlowBox, child: Gtk.FlowBoxChild) -> None:
+            mid = child_mod_ids.get(child)
+            if mid:
+                self.open_mod_detail(mid)
+
+        grid.connect("child-activated", _on_child_activated)
         self._flow_grids.append(grid)
         sec.append(grid)
         return sec
@@ -805,9 +904,11 @@ class ModsPage(Gtk.Box):
         summary_lbl.add_css_class("mod-tile-summary")
         card.append(summary_lbl)
 
-        # Footer: metadata pills + Details button
+        # Footer: verification badge + metadata pills + Details button
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_top=2)
         pills = _make_wrap_box(child_spacing=6, line_spacing=5)
+
+        _wrap_append(pills, _make_status_pill(mod))
 
         if is_installed and rec is not None:
             ver_tag = f"Installed · {rec.version}" if rec.version and rec.version not in ("installed", "manual") else "Installed"
@@ -856,10 +957,23 @@ class ModsPage(Gtk.Box):
         footer.append(details_btn)
         card.append(footer)
 
-        # Clicking the summary or title area opens Bazaar-style detail dialog without hijacking action buttons.
-        click_gesture = Gtk.GestureClick()
-        click_gesture.connect("released", lambda _g, _n, _x, _y, mid=mod.id: self.open_mod_detail(mid))
-        summary_lbl.add_controller(click_gesture)
+        # Clicking anywhere on the mod card opens the detail dialog (skipping clicks on inner buttons).
+        card.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        click_gesture = Gtk.GestureClick(button=1)
+
+        def _on_card_released(
+            _gesture: Gtk.GestureClick,
+            _n_press: int,
+            x: float,
+            y: float,
+            c: Gtk.Box = card,
+            mid: str = mod.id,
+        ) -> None:
+            if not _is_inside_button(c, x, y):
+                self.open_mod_detail(mid)
+
+        click_gesture.connect("released", _on_card_released)
+        card.add_controller(click_gesture)
 
         return card
 
@@ -920,9 +1034,12 @@ class ModsPage(Gtk.Box):
                 sub_parts.append(cat.short_title)
 
             row = make_action_row(mod.name, " · ".join(sub_parts))
+            row.set_activatable(True)
+            row.connect("activated", lambda _r, mid=mod.id: self.open_mod_detail(mid))
             row.add_prefix(_make_icon_badge(mod.icon, accent))
 
             controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+            controls.append(_make_status_pill(mod))
             details_btn = Gtk.Button(label="Details", valign=Gtk.Align.CENTER)
             details_btn.add_css_class("flat")
             details_btn.connect("clicked", lambda _b, mid=mod.id: self.open_mod_detail(mid))
@@ -1173,9 +1290,12 @@ class ModsPage(Gtk.Box):
         dev_lbl.add_css_class("dimmed")
         name_col.append(name_lbl)
         name_col.append(dev_lbl)
+        hdr_pills = _make_wrap_box(child_spacing=6, line_spacing=5)
+        _wrap_append(hdr_pills, _make_status_pill(mod))
         if is_installed and rec is not None:
             ver_txt = f"Installed ({rec.version})" if rec.version and rec.version != "installed" else "Installed"
-            name_col.append(_make_pill(ver_txt, css_class="mod-pill-installed", icon_name="object-select-symbolic"))
+            _wrap_append(hdr_pills, _make_pill(ver_txt, css_class="mod-pill-installed", icon_name="object-select-symbolic"))
+        name_col.append(hdr_pills)
 
         ctrl_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
         if is_installed:
@@ -1227,15 +1347,20 @@ class ModsPage(Gtk.Box):
             dep_summary = "GAME Folder ✓" if self._game_dir_valid else "Needs GAME"
             dep_css = "mod-context-lozenge-ok" if self._game_dir_valid else "mod-context-lozenge-warn"
 
+        _pill_cls, _status_icon, status_loz_css = _STATUS_BADGE_STYLE.get(
+            mod.status, _STATUS_BADGE_STYLE["untested"]
+        )
         tiles_data = [
-            ("Category", cat.short_title if cat else mod.category, ""),
-            ("License", mod.license or "Open Source", "mod-context-lozenge-ok"),
-            ("Channel", mod.source_label, ""),
-            ("Requirements", dep_summary, dep_css),
+            ("Status", mod.status_label, status_loz_css, mod.status_description),
+            ("Category", cat.short_title if cat else mod.category, "", ""),
+            ("License", mod.license or "Open Source", "mod-context-lozenge-ok", ""),
+            ("Requirements", dep_summary, dep_css, ""),
         ]
-        for label_txt, lozenge_txt, loz_css in tiles_data:
+        for label_txt, lozenge_txt, loz_css, tile_tip in tiles_data:
             tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, halign=Gtk.Align.FILL)
             tile.add_css_class("mod-context-tile")
+            if tile_tip:
+                tile.set_tooltip_text(tile_tip)
             loz_slot = Adw.Bin(halign=Gtk.Align.FILL, valign=Gtk.Align.CENTER, hexpand=True, vexpand=True)
             loz_pill = Adw.Bin(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
             loz_pill.add_css_class("mod-context-lozenge")
@@ -1260,6 +1385,25 @@ class ModsPage(Gtk.Box):
             tile.append(cap)
             ctx_bar.append(tile)
         body.append(ctx_bar)
+
+        # 2b. Untested status callout so users see compatibility status clearly before installing
+        if mod.status == "untested":
+            untested_callout = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            untested_callout.add_css_class("mod-callout-error")
+            untested_callout.append(Gtk.Image(icon_name="security-low-symbolic", pixel_size=20, valign=Gtk.Align.START))
+            u_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+            u_title = Gtk.Label(label="Untested on VIctory-xmem", xalign=0, wrap=True)
+            u_title.add_css_class("heading")
+            u_body = Gtk.Label(
+                label=mod.status_description,
+                xalign=0,
+                wrap=True,
+                wrap_mode=Pango.WrapMode.WORD_CHAR,
+            )
+            u_col.append(u_title)
+            u_col.append(u_body)
+            untested_callout.append(u_col)
+            body.append(untested_callout)
 
         # 3. Callout Card when missing dependencies or conflicts exist
         if plan.missing_dependencies or plan.conflicts or plan.has_blockers:
@@ -1304,6 +1448,14 @@ class ModsPage(Gtk.Box):
             if mod.controls:
                 ctrl_row = make_action_row("Controls & Usage", mod.controls)
                 ctrl_row.add_prefix(Gtk.Image(icon_name="input-gaming-symbolic"))
+                if mod.hotkeys and self._on_open_hotkeys is not None:
+                    hk_btn = Gtk.Button(label="Manage Hotkeys", valign=Gtk.Align.CENTER)
+                    hk_btn.add_css_class("flat")
+                    hk_btn.connect(
+                        "clicked",
+                        lambda _b: (dlg.close(), self._on_open_hotkeys()),  # type: ignore[misc]
+                    )
+                    ctrl_row.add_suffix(hk_btn)
                 usage_group.add(ctrl_row)
             if mod.compatibility_notes:
                 compat_row = make_action_row("Compatibility Notes", mod.compatibility_notes)
@@ -1367,7 +1519,7 @@ class ModsPage(Gtk.Box):
         info_group.add(loc_row)
 
         if mod.repo_url:
-            repo_row = make_action_row("Source Repository", mod.repo_url)
+            repo_row = make_action_row("Source Repository", f"{mod.source_label} · {mod.repo_url}")
             repo_row.add_prefix(Gtk.Image(icon_name="web-browser-symbolic"))
             open_url_btn = Gtk.Button(label="Open Page", valign=Gtk.Align.CENTER)
             open_url_btn.connect("clicked", lambda _b, url=mod.repo_url: dialogs.open_uri(parent, url))

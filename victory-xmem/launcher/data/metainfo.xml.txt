@@ -52,6 +52,11 @@
   <releases>
     <release version="@VERSION@" date="2026-12-15">
       <description>
+        <p>Add three-tier mod verification status badges (Verified, Tested, Untested) with full-card click-to-open details, an interactive Request a Mod dialog with live catalog duplicate checks and a GitHub issue template, and a dynamic Hotkeys page (Ctrl+K) that scans VIctory-xmem, Native PC keybindings, and mod configs on disk to detect overlaps, enforce per-mod allowed keys, rebind keys interactively, and manage ignored conflicts.</p>
+      </description>
+    </release>
+    <release version="0.3.4" date="2026-12-15">
+      <description>
         <p>Add a native Mods tab with a 23-mod catalog, one-click install/update/uninstall, dependency and conflict checks, and VISE bootstrap support; guard Series S outputs above 1080p across Game Settings and My Config benchmarks; and track DXVK d3d11.dll prefix sync for mods importing D3D11.</p>
       </description>
     </release>

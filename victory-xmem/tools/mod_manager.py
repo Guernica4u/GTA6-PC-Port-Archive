@@ -1063,6 +1063,7 @@ def main(argv: list[str] | None = None) -> int:
                             "id": mid,
                             "name": m["name"],
                             "category": m["category"],
+                            "status": m.get("status", "untested"),
                             "installed": mid in installed_ids,
                             "version": man.get("version") if man else ("manual" if mid in installed_ids else ""),
                             "dependencies": m.get("dependencies", []),
@@ -1074,12 +1075,13 @@ def main(argv: list[str] | None = None) -> int:
                 for m in catalog["mods"]:
                     mid = m["id"]
                     man = manifests.get(mid)
+                    status = m.get("status", "untested")
                     state = (
                         f"installed ({man['version']})"
                         if man
                         else ("installed (manual)" if mid in installed_ids else "available")
                     )
-                    print(f"{mid:<26} {m['category']:<12} {state:<22} {m['name']}")
+                    print(f"{mid:<26} {m['category']:<12} {status:<10} {state:<22} {m['name']}")
             return 0
     except ModError as exc:
         print(f"[mods] ERROR: {exc}", file=sys.stderr, flush=True)

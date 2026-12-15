@@ -5,18 +5,33 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 
 from victory_launcher.core.commands import mod_install_command, mod_uninstall_command
+from victory_launcher.core.diagnostics import MAX_ISSUE_URL
 from victory_launcher.core.mods import (
+    MOD_REQUEST_CATEGORIES,
+    MOD_REQUEST_FRAMEWORKS,
+    MOD_REQUEST_LABEL,
+    MOD_REQUEST_TEMPLATE,
+    MOD_REQUEST_TESTED_OPTIONS,
+    MOD_STATUS_META,
+    VALID_MOD_STATUSES,
     InstalledModRecord,
+    ModRequest,
     active_frameworks,
+    build_mod_request_issue_url,
     filter_mods,
+    find_duplicate_catalog_mod,
+    format_mod_request_markdown,
     is_valid_mod_id,
     load_mods_catalog,
+    normalize_mod_status,
     plan_mod_install,
     plan_mod_uninstall,
     scan_installed_mods,
+    validate_mod_request,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -41,6 +56,13 @@ class ModsCoreTests(unittest.TestCase):
             self.assertTrue(mod.summary)
             self.assertTrue(mod.description)
             self.assertTrue(mod.repo_url.startswith("https://"))
+            self.assertIn(mod.status, VALID_MOD_STATUSES, f"invalid status {mod.status} on {mod.id}")
+            if mod.id == "vise":
+                self.assertEqual(mod.status, "verified")
+                self.assertEqual(mod.status_label, "Verified")
+            else:
+                self.assertEqual(mod.status, "untested")
+                self.assertEqual(mod.status_label, "Untested")
             for dep in mod.dependencies:
                 self.assertIsNotNone(self.catalog.mod_by_id(dep), f"unknown dep {dep} on {mod.id}")
             for conf in mod.conflicts:
@@ -143,6 +165,116 @@ class ModsCoreTests(unittest.TestCase):
 
         res_inst = filter_mods(self.catalog, installed, installed_only=True)
         self.assertEqual([m.id for m in res_inst], ["vise"])
+
+        res_verified = filter_mods(self.catalog, installed, query="verified")
+        self.assertEqual([m.id for m in res_verified], ["vise"])
+
+        res_untested = filter_mods(self.catalog, installed, query="untested")
+        self.assertEqual(len(res_untested), 22)
+        self.assertNotIn("vise", {m.id for m in res_untested})
+
+    def test_status_normalization_and_labels(self) -> None:
+        self.assertEqual(VALID_MOD_STATUSES, ("verified", "tested", "untested"))
+        self.assertEqual(normalize_mod_status("verified"), "verified")
+        self.assertEqual(normalize_mod_status("TESTED"), "tested")
+        self.assertEqual(normalize_mod_status("untested"), "untested")
+        self.assertEqual(normalize_mod_status(""), "untested")
+        self.assertEqual(normalize_mod_status("bogus"), "untested")
+        self.assertEqual(normalize_mod_status(None), "untested")
+        for key in VALID_MOD_STATUSES:
+            label, desc = MOD_STATUS_META[key]
+            self.assertTrue(label)
+            self.assertTrue(desc)
+
+    def test_mod_request_validation_duplicate_detection_and_issue_url(self) -> None:
+        # Missing fields & invalid URL are caught cleanly.
+        bad = ModRequest(
+            name="",
+            repo_url="not-a-url",
+            category=MOD_REQUEST_CATEGORIES[2],
+            framework=MOD_REQUEST_FRAMEWORKS[0],
+            tested_status=MOD_REQUEST_TESTED_OPTIONS[0],
+            summary="",
+        )
+        issues = validate_mod_request(bad, self.catalog)
+        self.assertEqual(len(issues), 3)
+
+        # Duplicate detection catches normalized repo URLs (case, trailing slash, .git) and names.
+        dup_url = find_duplicate_catalog_mod(
+            "Some Alias",
+            "https://GITHUB.com/letilav0/VISE.git/",
+            self.catalog,
+        )
+        self.assertIsNotNone(dup_url)
+        assert dup_url is not None
+        self.assertEqual(dup_url.id, "vise")
+
+        dup_req = ModRequest(
+            name="VISE (VI Script Extender)",
+            repo_url="https://github.com/example/other",
+            category=MOD_REQUEST_CATEGORIES[0],
+            framework=MOD_REQUEST_FRAMEWORKS[0],
+            tested_status=MOD_REQUEST_TESTED_OPTIONS[0],
+            summary="Duplicate check",
+        )
+        self.assertTrue(any("already in the Community Mods catalog" in m for m in validate_mod_request(dup_req, self.catalog)))
+
+        # Valid request builds a bounded GitHub Issue Form prefill URL and Markdown body.
+        good = ModRequest(
+            name="Vice Traffic Manager",
+            repo_url="https://github.com/example/vice-traffic-manager",
+            category=MOD_REQUEST_CATEGORIES[3],
+            framework=MOD_REQUEST_FRAMEWORKS[1],
+            tested_status=MOD_REQUEST_TESTED_OPTIONS[1],
+            summary="Dynamic rush-hour traffic density and custom spawn presets (F6 menu).",
+            notes="Tested on RX 7900 XT, Bazzite, VISE v0.5.2.",
+            launcher_version="v0.3.4",
+        )
+        self.assertEqual(validate_mod_request(good, self.catalog), [])
+
+        url = build_mod_request_issue_url(good)
+        self.assertLessEqual(len(url), MAX_ISSUE_URL)
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        self.assertEqual(qs["template"], [MOD_REQUEST_TEMPLATE])
+        self.assertEqual(qs["labels"], [MOD_REQUEST_LABEL])
+        self.assertEqual(qs["title"], ["Mod request: Vice Traffic Manager"])
+        self.assertEqual(qs["mod_name"], ["Vice Traffic Manager"])
+        self.assertEqual(qs["repo_url"], ["https://github.com/example/vice-traffic-manager"])
+        self.assertEqual(qs["category"], [MOD_REQUEST_CATEGORIES[3]])
+        self.assertEqual(qs["framework"], [MOD_REQUEST_FRAMEWORKS[1]])
+        self.assertEqual(qs["tested_status"], [MOD_REQUEST_TESTED_OPTIONS[1]])
+        self.assertIn("Submitted via Xmemlauncher v0.3.4.", qs["notes"][0])
+
+        # Very long inputs stay cleanly under GitHub's URL limit.
+        huge = ModRequest(
+            name="Huge Mod",
+            repo_url="https://github.com/example/huge-mod",
+            category=MOD_REQUEST_CATEGORIES[2],
+            framework=MOD_REQUEST_FRAMEWORKS[0],
+            tested_status=MOD_REQUEST_TESTED_OPTIONS[0],
+            summary="A" * 5000,
+            notes="B" * 5000,
+        )
+        self.assertLessEqual(len(build_mod_request_issue_url(huge)), MAX_ISSUE_URL)
+
+        md = format_mod_request_markdown(good)
+        self.assertIn("## Mod Request: Vice Traffic Manager", md)
+        self.assertIn("https://github.com/example/vice-traffic-manager", md)
+        self.assertIn("Tested — works cleanly", md)
+        self.assertIn("v0.3.4", md)
+
+    def test_github_issue_template_matches_launcher_mod_request_options(self) -> None:
+        tpl_path = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / MOD_REQUEST_TEMPLATE
+        self.assertTrue(tpl_path.is_file(), f"missing {tpl_path}")
+        text = tpl_path.read_text(encoding="utf-8")
+        for field_id in ("id: mod_name", "id: repo_url", "id: category", "id: framework", "id: tested_status", "id: summary", "id: notes"):
+            self.assertIn(field_id, text)
+        for opt in (*MOD_REQUEST_CATEGORIES, *MOD_REQUEST_FRAMEWORKS, *MOD_REQUEST_TESTED_OPTIONS):
+            self.assertIn(f"- {opt}", text)
+        cfg_path = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "config.yml"
+        self.assertTrue(cfg_path.is_file())
+        self.assertIn("blank_issues_enabled: true", cfg_path.read_text(encoding="utf-8"))
 
     def test_mod_commands_validate_ids_and_build_safe_argv(self) -> None:
         repo = Path("/tmp/repo")
